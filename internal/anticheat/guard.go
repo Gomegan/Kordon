@@ -172,7 +172,7 @@ func (g *Guard) Watch(ctx context.Context, isEnabled func() bool, onPause func(a
 	if runtime.GOOS != "windows" {
 		return
 	}
-	ticker := time.NewTicker(4 * time.Second)
+	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
 	paused := false

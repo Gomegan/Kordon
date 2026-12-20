@@ -114,8 +114,21 @@ var nonGameExcludedProcesses = map[string]struct{}{
 	"mullvad-daemon.exe":  {},
 	"nordvpn-service.exe": {},
 	"protonvpnservice.exe": {},
-	"exitlag.exe":         {},
-	"gearup.exe":          {},
+	"exitlag.exe":          {},
+	"gearup.exe":           {},
+	// Strict kernel anti-cheats & Riot/FACEIT clients: never inject ACTIVE_GAME_UDP fakes into them
+	"vgc.exe":                     {},
+	"vgtray.exe":                  {},
+	"riotclientservices.exe":      {},
+	"riotclientux.exe":            {},
+	"riotclientcrashhandler.exe":  {},
+	"valorant-win64-shipping.exe": {},
+	"league of legends.exe":       {},
+	"faceitclient.exe":            {},
+	"faceitservice.exe":           {},
+	"easyanticheat.exe":           {},
+	"easyanticheat_eos.exe":       {},
+	"beservice.exe":               {},
 }
 
 // IsExcludedNonGameProcess reports whether exeName (lowercase) belongs to a browser, torrent client,

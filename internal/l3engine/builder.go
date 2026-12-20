@@ -306,6 +306,15 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		"download4.epicgames.com",
 		"epicgames-download1.akamaized.net",
 		"fastly-download.epicgames.com",
+		// Riot Games / Vanguard / Valorant attestation & session servers (never desync TLS)
+		"riotgames.com",
+		"riotgames.net",
+		"riotcdn.net",
+		"playvalorant.com",
+		"leagueoflegends.com",
+		"pvp.net",
+		"rgpub.io",
+		"rdatasrv.net",
 	}
 	if p.GamesStrategy == "direct_none" {
 		exclBase = append(exclBase,

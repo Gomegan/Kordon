@@ -416,9 +416,9 @@ func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
 	}
-	for _, dom := range []string{"steampipe.akamaized.net", "steamcontent.com", "fastly.steamstatic.com"} {
+	for _, dom := range []string{"steampipe.akamaized.net", "steamcontent.com", "fastly.steamstatic.com", "pvp.net", "rgpub.io", "riotgames.com"} {
 		if !strings.Contains(string(exclBytes), dom) {
-			t.Errorf("kordon-ru-exclude.txt missing Steam CDN %q", dom)
+			t.Errorf("kordon-ru-exclude.txt missing Steam/Riot exclusion %q", dom)
 		}
 	}
 

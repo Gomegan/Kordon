@@ -114,6 +114,11 @@ func TestPortOwnerResolverAndNonGameExclusion(t *testing.T) {
 			t.Fatalf("expected VPN client %s to be excluded from GameFilter UDP fake injection", vpnExe)
 		}
 	}
+	for _, acExe := range []string{"vgc.exe", "vgtray.exe", "riotclientservices.exe", "valorant-win64-shipping.exe", "faceitclient.exe", "faceitservice.exe"} {
+		if !IsExcludedNonGameProcess(acExe) {
+			t.Fatalf("expected anti-cheat/Riot process %s to be excluded from GameFilter UDP fake injection", acExe)
+		}
+	}
 	if IsExcludedNonGameProcess("fortniteclient-win64-shipping.exe") || IsExcludedNonGameProcess("new_indie_game.exe") {
 		t.Fatalf("expected non-SDR games to NOT be excluded from GameFilter")
 	}

@@ -1,15 +1,21 @@
 package updater
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestIsNewerVersionAndUnconfigured(t *testing.T) {
@@ -139,4 +145,142 @@ func TestMonitorAutoCheckWithTransientRetry(t *testing.T) {
 	if !snap.UpdateAvailable || snap.LatestVersion != "1.1.0" || snap.DownloadURL == "" {
 		t.Fatalf("expected cached update snapshot, got %+v", snap)
 	}
+}
+
+func TestParallelRangeDownloadWithECMPRetryAndSHA256(t *testing.T) {
+	// Tune chunking constants for fast deterministic unit testing
+	origChunk, origMin, origWorkers := parallelChunkSize, parallelMinFileSize, parallelWorkers
+	origFastAbort, origStall, origThresh := parallelFastAbortAfter, parallelStallTimeout, parallelFastThreshold
+	parallelChunkSize = 64 * 1024
+	parallelMinFileSize = 128 * 1024
+	parallelWorkers = 4
+	parallelFastAbortAfter = 180 * time.Millisecond
+	parallelStallTimeout = 250 * time.Millisecond
+	parallelFastThreshold = 10 * 1024
+	defer func() {
+		parallelChunkSize, parallelMinFileSize, parallelWorkers = origChunk, origMin, origWorkers
+		parallelFastAbortAfter, parallelStallTimeout, parallelFastThreshold = origFastAbort, origStall, origThresh
+	}()
+
+	// Build a 300 KiB deterministic payload (5 chunks: 4x64KiB + 44KiB)
+	payload := make([]byte, 300*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 17) & 0xff)
+	}
+	sum := sha256.Sum256(payload)
+	wantHash := hex.EncodeToString(sum[:])
+
+	var rangeCalls atomic.Int32
+	var slowChunk2Triggered atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/download" {
+			// Simulate GitHub 302 redirect to release-assets CDN
+			http.Redirect(w, r, "/cdn/asset.exe", http.StatusFound)
+			return
+		}
+		if r.URL.Path != "/cdn/asset.exe" {
+			http.NotFound(w, r)
+			return
+		}
+		rng := r.Header.Get("Range")
+		if !strings.HasPrefix(rng, "bytes=") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+		start, _ := strconv.Atoi(parts[0])
+		end, _ := strconv.Atoi(parts[1])
+		if end >= len(payload) {
+			end = len(payload) - 1
+		}
+		rangeCalls.Add(1)
+
+		// Simulate a bad ECMP branch on the FIRST attempt of chunk #2 (starts at 128KiB):
+		// trickle slowly so the adaptive ECMP watchdog cancels it and retries on a fresh socket!
+		if start == 128*1024 && end > start && slowChunk2Triggered.CompareAndSwap(false, true) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : start+1024])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(3 * time.Second):
+				return
+			}
+		}
+
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "Kordon-new.exe")
+	info := &UpdateInfo{
+		DownloadURL: srv.URL + "/download",
+		SHA256:      wantHash,
+	}
+
+	started := time.Now()
+	if err := DownloadAndVerify(context.Background(), info, dest); err != nil {
+		t.Fatalf("parallel DownloadAndVerify failed: %v", err)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatalf("expected slow ECMP chunk to abort and retry rapidly, took %v", time.Since(started))
+	}
+	if !slowChunk2Triggered.Load() {
+		t.Fatalf("expected slow ECMP branch simulation on chunk #2 to trigger")
+	}
+	// 1 probe + 5 chunks + 1 retry of chunk #2 = at least 7 Range requests
+	if got := rangeCalls.Load(); got < 7 {
+		t.Fatalf("expected >= 7 HTTP Range requests (probe + 5 chunks + retry), got %d", got)
+	}
+
+	gotBytes, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatalf("read downloaded file: %v", err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("parallel downloaded payload does not match source (%d vs %d bytes)", len(gotBytes), len(payload))
+	}
+
+	// Verify fast-fail on bad SHA-256 in parallel mode
+	badDest := filepath.Join(t.TempDir(), "Kordon-bad.exe")
+	badInfo := &UpdateInfo{
+		DownloadURL: srv.URL + "/download",
+		SHA256:      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+	}
+	if err := DownloadAndVerify(context.Background(), badInfo, badDest); err == nil {
+		t.Fatalf("expected SHA-256 mismatch error in parallel mode")
+	}
+	if _, err := os.Stat(badDest); err == nil {
+		t.Fatalf("tampered parallel file must not exist on disk")
+	}
+}
+
+func TestDownloadLiveBenchmarkOptional(t *testing.T) {
+	if os.Getenv("KORDON_LIVE_DL_BENCH") != "1" {
+		t.Skip("set KORDON_LIVE_DL_BENCH=1 to benchmark live GitHub parallel download")
+	}
+	info, err := CheckLatest(context.Background())
+	if err != nil {
+		t.Fatalf("CheckLatest: %v", err)
+	}
+	dest := filepath.Join(t.TempDir(), "Kordon-live.exe")
+	started := time.Now()
+	if err := DownloadAndVerify(context.Background(), info, dest); err != nil {
+		t.Fatalf("live DownloadAndVerify: %v", err)
+	}
+	st, err := os.Stat(dest)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	sec := time.Since(started).Seconds()
+	t.Logf("LIVE PARALLEL v%s: %.2f MB in %.2fs = %.2f MB/s (SHA-256 verified=%v)",
+		info.LatestVersion, float64(st.Size())/(1<<20), sec, (float64(st.Size())/(1<<20))/sec, info.SHA256 != "")
 }
