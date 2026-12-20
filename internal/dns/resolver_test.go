@@ -611,4 +611,25 @@ func TestTwitchPinnedRAMFastPath(t *testing.T) {
 			t.Fatalf("unexpected pinned IP for %s: ips=%v err=%v", host, ips, err)
 		}
 	}
+
+	// Verify Twitch GQL probe strictly uses HTTP POST with Client-Id & JSON body (Twitch tarpits GET /gql)
+	req, err := buildTwitchGQLProbeRequest(context.Background())
+	if err != nil {
+		t.Fatalf("buildTwitchGQLProbeRequest: %v", err)
+	}
+	if req.Method != http.MethodPost || req.Header.Get("Client-Id") == "" || req.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("unexpected Twitch GQL probe request: method=%s headers=%v", req.Method, req.Header)
+	}
+}
+
+func TestLiveTwitchProxyProbeOptional(t *testing.T) {
+	if os.Getenv("KORDON_LIVE_TWITCH_TEST") != "1" {
+		t.Skip("set KORDON_LIVE_TWITCH_TEST=1 to run live Twitch SNI-proxy verification")
+	}
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	ip, latMs, reason, ok := srv.probeTwitchUpstream(context.Background(), "https://xbox-dns.ru/dns-query")
+	if !ok {
+		t.Fatalf("live xbox-dns.ru Twitch probe failed: %s", reason)
+	}
+	t.Logf("LIVE TWITCH PROBE OK: xbox-dns.ru -> %s (%d ms)", ip, latMs)
 }

@@ -627,6 +627,18 @@ func (s *LocalServer) probeTwitchUDP(ctx context.Context, udpAddr string) (strin
 	return s.verifyTwitchProxyIP(pCtx, ips[0].To4())
 }
 
+func buildTwitchGQLProbeRequest(ctx context.Context) (*http.Request, error) {
+	// Twitch's gql.twitch.tv tarpits/drops HTTP GET requests (5s+ timeout even directly on Fastly)
+	// and only responds promptly to HTTP POST GraphQL requests.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://gql.twitch.tv/gql", strings.NewReader("{}"))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Client-Id", "kimne78kx3ncx6brgo4mv6wki5h1ko")
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
 func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (string, int64, string, bool) {
 	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
 		return "", 0, fmt.Sprintf("некорректный IP %v", ip), false
@@ -647,7 +659,7 @@ func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (strin
 			},
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gql.twitch.tv/gql", nil)
+	req, err := buildTwitchGQLProbeRequest(ctx)
 	if err != nil {
 		return "", 0, err.Error(), false
 	}
