@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 )
@@ -479,4 +480,101 @@ func TestGoogleSorryDetectionAndGeminiSplitPinning(t *testing.T) {
 	if !srv.aiStatus.Checked || srv.aiStatus.ProxyIP != "109.120.187.249" {
 		t.Fatalf("expected main AI proxy IP preserved at 109.120.187.249, got %+v", srv.aiStatus)
 	}
+}
+
+func TestGeminiAutoFailoverOnMagicDNSTimeout(t *testing.T) {
+	// Scenario 1: Unified magicdns.ru (109.120.187.249) times out on Gemini while ChatGPT still works.
+	// RefreshAIUpstreamPeriodic must immediately split-pin ONLY Gemini to a clean node without breaking Claude/ChatGPT.
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.setActiveAI("https://dns.magicdns.ru/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "magicdns.ru",
+		ProxyIP:  "109.120.187.249",
+		PingMs:   500,
+	}, "", "")
+
+	srv.probeDirectAIHook = func(ctx context.Context, ipStr, host, path string) (int64, bool) {
+		if ipStr == "109.120.187.249" && host == "gemini.google.com" {
+			return 0, false // simulate magicdns.ru timeout on Gemini
+		}
+		if ipStr == "109.120.187.249" {
+			return 260, true // Claude & ChatGPT remain healthy
+		}
+		if ipStr == "188.68.214.141" && host == "gemini.google.com" {
+			return 420, true // xbox-dns.ru clean for Gemini
+		}
+		return 0, false
+	}
+	var avoidedIP string
+	srv.findGeminiHook = func(ctx context.Context, avoidIP string) (string, string, int64, bool) {
+		avoidedIP = avoidIP
+		return "xbox-dns.ru", "188.68.214.141", 420, true
+	}
+
+	srv.RefreshAIUpstreamPeriodic(context.Background())
+
+	if avoidedIP != "109.120.187.249" {
+		t.Fatalf("expected findCleanGeminiProxy to avoid broken IP 109.120.187.249, got %q", avoidedIP)
+	}
+	if srv.geminiProxyIP != "188.68.214.141" {
+		t.Fatalf("expected Gemini split-pinned to 188.68.214.141, got %q", srv.geminiProxyIP)
+	}
+	if srv.aiStatus.ProxyIP != "109.120.187.249" || srv.aiStatus.Provider != "magicdns.ru + xbox-dns.ru" {
+		t.Fatalf("expected Claude/ChatGPT preserved on 109.120.187.249 with split label, got %+v", srv.aiStatus)
+	}
+
+	// Scenario 2: Degraded "magicdns.ru (ChatGPT)" mode (previously missed Gemini on startup)
+	// must be detected as degraded and auto-recovered by RefreshAIUpstreamPeriodic.
+	srv.setActiveAI("https://dns.magicdns.ru/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "magicdns.ru (ChatGPT)",
+		ProxyIP:  "109.120.187.249",
+	}, "", "")
+	if !srv.isAIDegraded() {
+		t.Fatalf("expected magicdns.ru (ChatGPT) without geminiProxyIP to report isAIDegraded()=true")
+	}
+	srv.RefreshAIUpstreamPeriodic(context.Background())
+	if srv.isAIDegraded() || srv.geminiProxyIP != "188.68.214.141" {
+		t.Fatalf("expected RefreshAIUpstreamPeriodic to recover degraded Gemini, got gem=%q provider=%q", srv.geminiProxyIP, srv.aiStatus.Provider)
+	}
+
+	// Scenario 3: CheckAIServices auto-heals Gemini on the spot when it times out on magicdns.ru.
+	srv.setActiveAI("https://dns.magicdns.ru/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "magicdns.ru (ChatGPT)",
+		ProxyIP:  "109.120.187.249",
+	}, "", "")
+	checks := srv.CheckAIServices(context.Background())
+	if len(checks) != 3 {
+		t.Fatalf("expected 3 AI service checks, got %d", len(checks))
+	}
+	if !checks[0].OK || checks[0].ProxyIP != "188.68.214.141" {
+		t.Fatalf("expected CheckAIServices to auto-heal Gemini to 188.68.214.141, got %+v", checks[0])
+	}
+	if !checks[1].OK || !checks[2].OK || checks[1].ProxyIP != "109.120.187.249" {
+		t.Fatalf("expected Claude & ChatGPT to stay healthy on 109.120.187.249, got %+v %+v", checks[1], checks[2])
+	}
+}
+
+func TestLiveGeminiHealOptional(t *testing.T) {
+	if os.Getenv("KORDON_LIVE_AI_TEST") != "1" {
+		t.Skip("set KORDON_LIVE_AI_TEST=1 to run live Gemini failover probe")
+	}
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.setActiveAI("https://dns.magicdns.ru/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "magicdns.ru (ChatGPT)",
+		ProxyIP:  "109.120.187.249",
+	}, "", "")
+	started := time.Now()
+	ok := srv.healGeminiUpstream(context.Background(), "109.120.187.249")
+	if !ok {
+		t.Fatalf("live healGeminiUpstream failed to find a clean Gemini proxy")
+	}
+	t.Logf("LIVE GEMINI HEAL in %v: provider=%q main=%s gem=%s ping=%dms",
+		time.Since(started).Round(time.Millisecond), srv.aiStatus.Provider, srv.aiStatus.ProxyIP, srv.geminiProxyIP, srv.aiStatus.PingMs)
 }

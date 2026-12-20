@@ -85,97 +85,122 @@ func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
 	geminiPinned := strings.TrimSpace(s.geminiProxyIP)
 	s.aiMu.RUnlock()
 
+	checkOne := func(name, host, path, overrideIP string) AIServiceCheck {
+		chk := AIServiceCheck{Name: name, Host: host}
+		if !s.aiUnlock.Load() || (activeURL == "" && mainPinned == "" && geminiPinned == "" && overrideIP == "") {
+			chk.Error = "AI Unlock выключен или нет живого SNI-прокси"
+			return chk
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		var ip net.IP
+		if overrideIP != "" {
+			ip = net.ParseIP(overrideIP).To4()
+		} else if host == "gemini.google.com" && geminiPinned != "" {
+			ip = net.ParseIP(geminiPinned).To4()
+		} else if mainPinned != "" {
+			ip = net.ParseIP(mainPinned).To4()
+		}
+		if ip == nil || ip.IsUnspecified() {
+			if activeURL == "" {
+				chk.Error = "нет живого SNI-прокси"
+				return chk
+			}
+			qA, err := encodeDNSQuery(host, TypeA)
+			if err != nil {
+				chk.Error = err.Error()
+				return chk
+			}
+			respWire, err := s.Resolver.doDoHPost(pCtx, activeURL, qA)
+			if err != nil {
+				chk.Error = "DoH: " + err.Error()
+				return chk
+			}
+			ips, _, err := decodeDNSResponse(respWire)
+			if err != nil || len(ips) == 0 {
+				chk.Error = "пустой DNS-ответ"
+				return chk
+			}
+			ip = ips[0].To4()
+		}
+		if ip == nil || ip.IsUnspecified() {
+			chk.Error = "заблокированный IP (0.0.0.0)"
+			return chk
+		}
+		chk.ProxyIP = ip.String()
+		if s.probeDirectAIHook != nil {
+			latMs, ok := s.probeDirectAIHook(pCtx, ip.String(), host, path)
+			chk.PingMs = latMs
+			if ok {
+				chk.OK = true
+				chk.HTTPStatus = http.StatusOK
+			} else {
+				chk.Error = "таймаут или /sorry/"
+			}
+			return chk
+		}
+		start := time.Now()
+		client := &http.Client{
+			Timeout: 4500 * time.Millisecond,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				ForceAttemptHTTP2: true,
+				TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
+				DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 3500 * time.Millisecond}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+				},
+			},
+		}
+		req, _ := http.NewRequestWithContext(pCtx, http.MethodGet, "https://"+host+path, nil)
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			chk.Error = err.Error()
+			return chk
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		chk.PingMs = time.Since(start).Milliseconds()
+		chk.HTTPStatus = resp.StatusCode
+		if isGoogleSorryOrRateLimited(resp, body) {
+			chk.OK = false
+			chk.Error = "Google /sorry/ (прокси перегружен — нажмите «Сменить ИИ-прокси»)"
+		} else if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+			chk.OK = true
+		} else {
+			chk.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return chk
+	}
+
 	results := make([]AIServiceCheck, len(targets))
 	var wg sync.WaitGroup
 	for i, t := range targets {
 		wg.Add(1)
 		go func(idx int, name, host, path string) {
 			defer wg.Done()
-			chk := AIServiceCheck{Name: name, Host: host}
-			if !s.aiUnlock.Load() || (activeURL == "" && mainPinned == "" && geminiPinned == "") {
-				chk.Error = "AI Unlock выключен или нет живого SNI-прокси"
-				results[idx] = chk
-				return
-			}
-			pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
-			defer cancel()
-
-			var ip net.IP
-			if host == "gemini.google.com" && geminiPinned != "" {
-				ip = net.ParseIP(geminiPinned).To4()
-			} else if mainPinned != "" {
-				ip = net.ParseIP(mainPinned).To4()
-			}
-			if ip == nil || ip.IsUnspecified() {
-				if activeURL == "" {
-					chk.Error = "нет живого SNI-прокси"
-					results[idx] = chk
-					return
-				}
-				qA, err := encodeDNSQuery(host, TypeA)
-				if err != nil {
-					chk.Error = err.Error()
-					results[idx] = chk
-					return
-				}
-				respWire, err := s.Resolver.doDoHPost(pCtx, activeURL, qA)
-				if err != nil {
-					chk.Error = "DoH: " + err.Error()
-					results[idx] = chk
-					return
-				}
-				ips, _, err := decodeDNSResponse(respWire)
-				if err != nil || len(ips) == 0 {
-					chk.Error = "пустой DNS-ответ"
-					results[idx] = chk
-					return
-				}
-				ip = ips[0].To4()
-			}
-			if ip == nil || ip.IsUnspecified() {
-				chk.Error = "заблокированный IP (0.0.0.0)"
-				results[idx] = chk
-				return
-			}
-			chk.ProxyIP = ip.String()
-			start := time.Now()
-			client := &http.Client{
-				Timeout: 4 * time.Second,
-				CheckRedirect: func(req *http.Request, via []*http.Request) error {
-					return http.ErrUseLastResponse
-				},
-				Transport: &http.Transport{
-					ForceAttemptHTTP2: true,
-					TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
-					DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-						return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-					},
-				},
-			}
-			req, _ := http.NewRequestWithContext(pCtx, http.MethodGet, "https://"+host+path, nil)
-			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
-			resp, err := client.Do(req)
-			if err != nil {
-				chk.Error = err.Error()
-				results[idx] = chk
-				return
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-			chk.PingMs = time.Since(start).Milliseconds()
-			chk.HTTPStatus = resp.StatusCode
-			if isGoogleSorryOrRateLimited(resp, body) {
-				chk.OK = false
-				chk.Error = "Google /sorry/ (прокси перегружен — нажмите «Сменить ИИ-прокси»)"
-			} else if resp.StatusCode >= 200 && resp.StatusCode < 500 {
-				chk.OK = true
-			} else {
-				chk.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			results[idx] = chk
+			results[idx] = checkOne(name, host, path, "")
 		}(i, t.name, t.host, t.path)
 	}
 	wg.Wait()
+
+	// Auto-heal Gemini immediately on timeout or /sorry/ without disrupting working Claude/ChatGPT.
+	if s.aiUnlock.Load() && len(results) > 0 && !results[0].OK && ctx.Err() == nil {
+		if s.healGeminiUpstream(ctx, results[0].ProxyIP) {
+			s.aiMu.RLock()
+			newGemIP := strings.TrimSpace(s.geminiProxyIP)
+			if newGemIP == "" {
+				newGemIP = strings.TrimSpace(s.aiStatus.ProxyIP)
+			}
+			s.aiMu.RUnlock()
+			if newGemIP != "" {
+				results[0] = checkOne(targets[0].name, targets[0].host, targets[0].path, newGemIP)
+			}
+		}
+	}
 	return results
 }
 
@@ -209,13 +234,16 @@ type LocalServer struct {
 	ruUpstream     string
 	aiUnlock       atomic.Bool
 
-	aiMu           sync.RWMutex
-	aiActiveURL    string
-	aiStatus       AIProviderStatus
-	geminiProxyIP  string
-	geminiProvider string
-	aiConsecFails  int
-	aiRefreshing   atomic.Bool
+	aiMu            sync.RWMutex
+	aiActiveURL     string
+	aiStatus        AIProviderStatus
+	geminiProxyIP   string
+	geminiProvider  string
+	aiConsecFails   int
+	aiRefreshing    atomic.Bool
+	geminiHealing   atomic.Bool
+	probeDirectAIHook func(ctx context.Context, ipStr, host, path string) (int64, bool)
+	findGeminiHook    func(ctx context.Context, avoidIP string) (name, ip string, latMs int64, ok bool)
 
 	twitchUnlock      atomic.Bool
 	twitchMu          sync.RWMutex
@@ -712,31 +740,174 @@ func (s *LocalServer) pickFirstParallelAI(ctx context.Context, cands []aiUpstrea
 	if len(cands) == 0 {
 		return aiProbeCandidateResult{}, false
 	}
-	res := make([]aiProbeCandidateResult, len(cands))
-	var wg sync.WaitGroup
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type indexedRes struct {
+		idx int
+		res aiProbeCandidateResult
+	}
+	ch := make(chan indexedRes, len(cands))
 	for i, cand := range cands {
-		wg.Add(1)
 		go func(idx int, c aiUpstreamCandidate) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				return
+			var r aiProbeCandidateResult
+			if subCtx.Err() == nil {
+				ip, latMs, ok := s.probeAIUpstream(subCtx, c.URL, host, path, avoidIP)
+				if ok && requireClaude && !s.dohSupportsClaude(subCtx, c.URL) {
+					ok = false
+				}
+				if ok {
+					r = aiProbeCandidateResult{cand: c, ip: ip, latMs: latMs, ok: true}
+				}
 			}
-			ip, latMs, ok := s.probeAIUpstream(ctx, c.URL, host, path, avoidIP)
-			if ok && requireClaude && !s.dohSupportsClaude(ctx, c.URL) {
-				ok = false
-			}
-			if ok {
-				res[idx] = aiProbeCandidateResult{cand: c, ip: ip, latMs: latMs, ok: true}
-			}
+			ch <- indexedRes{idx: idx, res: r}
 		}(i, cand)
 	}
-	wg.Wait()
-	for _, r := range res {
-		if r.ok {
-			return r, true
+
+	done := make([]bool, len(cands))
+	results := make([]aiProbeCandidateResult, len(cands))
+	for completed := 0; completed < len(cands); completed++ {
+		ev := <-ch
+		done[ev.idx] = true
+		results[ev.idx] = ev.res
+		// Strict priority early-exit: as soon as the highest unfinished priority slot succeeds,
+		// cancel slower dead candidates immediately instead of waiting 8-12s for their timeouts!
+		for i := 0; i < len(cands); i++ {
+			if !done[i] {
+				break
+			}
+			if results[i].ok {
+				cancel()
+				return results[i], true
+			}
 		}
 	}
 	return aiProbeCandidateResult{}, false
+}
+
+func baseAIProviderName(provider string) string {
+	base := strings.TrimSpace(provider)
+	base = strings.TrimSuffix(base, " (ChatGPT)")
+	base = strings.TrimSuffix(base, " (Gemini)")
+	if idx := strings.Index(base, "+"); idx > 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	return strings.TrimSpace(base)
+}
+
+func (s *LocalServer) probeGeminiUDP(ctx context.Context, udpAddr, avoidIP string) (string, int64, bool) {
+	qA, err := encodeDNSQuery("gemini.google.com", TypeA)
+	if err != nil {
+		return "", 0, false
+	}
+	respWire, err := forwardRawUDP(qA, udpAddr)
+	if err != nil {
+		return "", 0, false
+	}
+	ips, _, err := decodeDNSResponse(respWire)
+	if err != nil || len(ips) == 0 {
+		return "", 0, false
+	}
+	for _, rawIP := range ips {
+		ip := rawIP.To4()
+		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || isDirectGoogleIP(ip) {
+			continue
+		}
+		ipStr := ip.String()
+		if avoidIP != "" && ipStr == avoidIP {
+			continue
+		}
+		if latMs, ok := s.probeDirectAIProxyIP(ctx, ipStr, "gemini.google.com", "/app"); ok {
+			return ipStr, latMs, true
+		}
+	}
+	return "", 0, false
+}
+
+// findCleanGeminiProxy probes xbox-dns.ru (DoH + UDP fallback) and all AI Smart-DoH nodes
+// for a clean /sorry/-free, non-timing-out Gemini SNI proxy, strictly skipping avoidIP.
+func (s *LocalServer) findCleanGeminiProxy(ctx context.Context, avoidIP string) (name, ip string, latMs int64, ok bool) {
+	if s.findGeminiHook != nil {
+		return s.findGeminiHook(ctx, avoidIP)
+	}
+	geminiCands := append([]aiUpstreamCandidate{{Name: "xbox-dns.ru", URL: "https://xbox-dns.ru/dns-query"}}, aiSmartDoHCandidates...)
+	if res, found := s.pickFirstParallelAI(ctx, geminiCands, "gemini.google.com", "/app", avoidIP, false); found {
+		return res.cand.Name, res.ip, res.latMs, true
+	}
+	for _, udpAddr := range twitchUDPFallbacks {
+		if ctx.Err() != nil {
+			return "", "", 0, false
+		}
+		if uIP, uLat, uOK := s.probeGeminiUDP(ctx, udpAddr, avoidIP); uOK {
+			return "xbox-dns-udp", uIP, uLat, true
+		}
+	}
+	return "", "", 0, false
+}
+
+// healGeminiUpstream switches ONLY Gemini to a verified clean SNI proxy while keeping active
+// Claude/ChatGPT routing completely uninterrupted.
+func (s *LocalServer) healGeminiUpstream(ctx context.Context, badIP string) bool {
+	if s == nil || !s.aiUnlock.Load() {
+		return false
+	}
+	if !s.geminiHealing.CompareAndSwap(false, true) {
+		return false
+	}
+	defer s.geminiHealing.Store(false)
+
+	gemName, gemIP, gemLat, ok := s.findCleanGeminiProxy(ctx, strings.TrimSpace(badIP))
+	if !ok || gemIP == "" {
+		return false
+	}
+
+	s.aiMu.RLock()
+	mainURL := s.aiActiveURL
+	mainIP := strings.TrimSpace(s.aiStatus.ProxyIP)
+	mainName := baseAIProviderName(s.aiStatus.Provider)
+	s.aiMu.RUnlock()
+
+	label := gemName + " (Gemini)"
+	pinGemIP := gemIP
+	pinGemName := gemName
+	if mainIP != "" && mainName != "" {
+		if gemIP == mainIP {
+			label = mainName
+			pinGemIP = ""
+			pinGemName = ""
+		} else {
+			label = mainName + " + " + gemName
+		}
+	} else {
+		mainIP = gemIP
+	}
+
+	s.setActiveAI(mainURL, AIProviderStatus{
+		Enabled:  s.aiUnlock.Load(),
+		Checked:  true,
+		Provider: label,
+		ProxyIP:  mainIP,
+		PingMs:   gemLat,
+	}, pinGemIP, pinGemName)
+
+	if badIP != "" {
+		log.Printf("[dns] AI Unlock: автопереключение Gemini после сбоя (%s) -> %s (%s, %d ms) — Claude/ChatGPT без разрыва", badIP, gemName, gemIP, gemLat)
+	} else {
+		log.Printf("[dns] AI Unlock: Gemini восстановлен на чистый SNI-прокси %s (%s, %d ms)", gemName, gemIP, gemLat)
+	}
+	return true
+}
+
+func (s *LocalServer) isAIDegraded() bool {
+	s.aiMu.RLock()
+	defer s.aiMu.RUnlock()
+	if !s.aiUnlock.Load() {
+		return false
+	}
+	if s.aiStatus.ProxyIP == "" && s.geminiProxyIP == "" {
+		return true
+	}
+	return s.geminiProxyIP == "" && strings.Contains(s.aiStatus.Provider, "(ChatGPT)")
 }
 
 func (s *LocalServer) refreshAIInternal(ctx context.Context, rotate bool) {
@@ -812,6 +983,15 @@ func (s *LocalServer) refreshAIInternal(ctx context.Context, rotate bool) {
 	if !mainOK && avoidIP != "" && ctx.Err() == nil {
 		mainRes, mainOK = s.pickFirstParallelAI(ctx, cands, "chatgpt.com", "/", "", true)
 	}
+	if !gemOK && ctx.Err() == nil {
+		for _, udpAddr := range twitchUDPFallbacks {
+			if uIP, uLat, uOK := s.probeGeminiUDP(ctx, udpAddr, gemAvoid); uOK {
+				gemRes = aiProbeCandidateResult{cand: aiUpstreamCandidate{Name: "xbox-dns-udp"}, ip: uIP, latMs: uLat, ok: true}
+				gemOK = true
+				break
+			}
+		}
+	}
 	if !gemOK && gemAvoid != "" && ctx.Err() == nil {
 		gemRes, gemOK = s.pickFirstParallelAI(ctx, geminiCands, "gemini.google.com", "/app", "", false)
 	}
@@ -878,16 +1058,19 @@ func (s *LocalServer) setActiveAI(url string, st AIProviderStatus, geminiIP, gem
 }
 
 func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, path string) (int64, bool) {
+	if s.probeDirectAIHook != nil {
+		return s.probeDirectAIHook(ctx, ipStr, host, path)
+	}
 	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
 	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
 		return 0, false
 	}
-	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	start := time.Now()
 	client := &http.Client{
-		Timeout: 4 * time.Second,
+		Timeout: 5 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -895,7 +1078,7 @@ func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, pat
 			ForceAttemptHTTP2: true,
 			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
 			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+				return (&net.Dialer{Timeout: 3500 * time.Millisecond}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
 			},
 		},
 	}
@@ -919,8 +1102,9 @@ func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, pat
 	return 0, false
 }
 
-// RefreshAIUpstreamPeriodic checks the currently pinned AI/Gemini SNI-proxy IP(s) directly (anti-ban stickiness),
-// rejecting /sorry/ or 429 and triggering failover only after 2 consecutive failures.
+// RefreshAIUpstreamPeriodic checks the currently pinned AI/Gemini SNI-proxy IP(s) directly (anti-ban stickiness).
+// If Gemini times out or hits /sorry/ while Claude/ChatGPT remain healthy on the main proxy (or if Gemini was
+// previously degraded in "(ChatGPT)" mode), it immediately split-pins Gemini onto a clean proxy without disrupting Claude/ChatGPT.
 func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 	if s == nil || !s.aiUnlock.Load() {
 		return
@@ -934,35 +1118,70 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 
 	s.aiMu.RLock()
 	activeURL := s.aiActiveURL
-	proxyIP := s.aiStatus.ProxyIP
-	geminiIP := s.geminiProxyIP
+	proxyIP := strings.TrimSpace(s.aiStatus.ProxyIP)
+	geminiIP := strings.TrimSpace(s.geminiProxyIP)
 	provider := s.aiStatus.Provider
 	s.aiMu.RUnlock()
 
 	if (activeURL != "" && proxyIP != "") || geminiIP != "" {
-		allOK := true
+		mainOK := true
+		gemOK := true
 		var latMs int64
-		if geminiIP != "" {
-			gl, ok := s.probeDirectAIProxyIP(ctx, geminiIP, "gemini.google.com", "/app")
-			if !ok {
-				allOK = false
-			} else {
-				latMs = gl
-			}
-		}
-		if allOK && activeURL != "" && proxyIP != "" {
-			host, path := "gemini.google.com", "/app"
+
+		// 1. Check main proxy (ChatGPT/Claude) when active
+		if activeURL != "" && proxyIP != "" {
 			if geminiIP != "" || strings.Contains(provider, "(ChatGPT)") {
-				host, path = "chatgpt.com", "/"
-			}
-			ml, ok := s.probeDirectAIProxyIP(ctx, proxyIP, host, path)
-			if !ok {
-				allOK = false
-			} else if latMs == 0 {
-				latMs = ml
+				ml, ok := s.probeDirectAIProxyIP(ctx, proxyIP, "chatgpt.com", "/")
+				mainOK = ok
+				if ok {
+					latMs = ml
+				}
+			} else {
+				// Unified single proxy serving Gemini + Claude + ChatGPT: test Gemini directly first.
+				gl, ok := s.probeDirectAIProxyIP(ctx, proxyIP, "gemini.google.com", "/app")
+				if ok {
+					latMs = gl
+				} else {
+					gemOK = false
+					// Verify whether Claude/ChatGPT still work on this IP so we can split-pin ONLY Gemini cleanly!
+					if ml, chatOK := s.probeDirectAIProxyIP(ctx, proxyIP, "chatgpt.com", "/"); chatOK {
+						mainOK = true
+						latMs = ml
+					} else {
+						mainOK = false
+					}
+				}
 			}
 		}
-		if allOK {
+
+		// 2. Check dedicated Gemini proxy or degraded "(ChatGPT)" state
+		if geminiIP != "" {
+			if gl, ok := s.probeDirectAIProxyIP(ctx, geminiIP, "gemini.google.com", "/app"); ok {
+				latMs = gl
+			} else {
+				gemOK = false
+			}
+		} else if strings.Contains(provider, "(ChatGPT)") {
+			// Previously degraded (no Gemini proxy pinned) -> actively recover Gemini now!
+			gemOK = false
+		}
+
+		// Targeted instant failover for Gemini when main AI (Claude/ChatGPT) is still healthy
+		if !gemOK && mainOK && proxyIP != "" {
+			badGemIP := geminiIP
+			if badGemIP == "" {
+				badGemIP = proxyIP
+			}
+			if s.healGeminiUpstream(ctx, badGemIP) {
+				return
+			}
+			// Keep working Claude/ChatGPT untouched if all Gemini candidates are transiently unreachable
+			if strings.Contains(provider, "(ChatGPT)") {
+				return
+			}
+		}
+
+		if mainOK && gemOK {
 			s.aiMu.Lock()
 			s.aiConsecFails = 0
 			if latMs > 0 {
@@ -983,26 +1202,33 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 	s.RefreshAIUpstream(ctx)
 }
 
-// RunAIRefreshLoop periodically verifies the pinned AI and Twitch Smart-DoH SNI-proxy IPs every 10 minutes
-// (initial startup probe is triggered directly by main.go right after Smart Startup finishes).
+// RunAIRefreshLoop verifies pinned AI/Twitch SNI proxies every 10 minutes, and retries every 60 seconds
+// while Gemini/AI is degraded so transient startup misses recover automatically without waiting 10 minutes.
 func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 	if s == nil {
 		return
 	}
-	ticker := time.NewTicker(10 * time.Minute)
+	ticker := time.NewTicker(60 * time.Second)
 	defer ticker.Stop()
+	lastFullCheck := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if (s.IsBusy == nil || !s.IsBusy()) && (s.IsGameRunning == nil || s.IsGameRunning() == "") {
+		case now := <-ticker.C:
+			if (s.IsBusy != nil && s.IsBusy()) || (s.IsGameRunning != nil && s.IsGameRunning() != "") {
+				continue
+			}
+			if now.Sub(lastFullCheck) >= 10*time.Minute {
+				lastFullCheck = now
 				if s.aiUnlock.Load() {
 					s.RefreshAIUpstreamPeriodic(ctx)
 				}
 				if s.twitchUnlock.Load() {
 					s.RefreshTwitchUpstreamPeriodic(ctx)
 				}
+			} else if s.aiUnlock.Load() && s.isAIDegraded() {
+				s.RefreshAIUpstreamPeriodic(ctx)
 			}
 		}
 	}
@@ -1018,8 +1244,8 @@ func (s *LocalServer) probeAIUpstream(ctx context.Context, dohURL, host, path, a
 		tried[avoidIP] = true
 	}
 
-	// Up to 2 DNS queries to catch round-robin clean nodes (e.g. magicdns.ru alternates 109.x / 217.x)
-	for attempt := 0; attempt < 2; attempt++ {
+	// Up to 3 DNS queries to catch round-robin clean nodes (e.g. magicdns.ru alternates 109.x / 217.x)
+	for attempt := 0; attempt < 3; attempt++ {
 		if ctx.Err() != nil {
 			return "", 0, false
 		}
