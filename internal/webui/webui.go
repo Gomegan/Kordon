@@ -1,0 +1,830 @@
+package webui
+
+import (
+	"context"
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"kordon/internal/anticheat"
+	"kordon/internal/autostart"
+	"kordon/internal/dns"
+	"kordon/internal/l3engine"
+	"kordon/internal/logbuf"
+	"kordon/internal/nodriver"
+	"kordon/internal/tgproxy"
+	"kordon/internal/updater"
+)
+
+//go:embed ui/*
+var embeddedUI embed.FS
+
+// Server exposes Kordon's embedded Web UI and REST control API for the L3/L4 engine.
+type Server struct {
+	ListenAddr       string
+	DataDir          string
+	LocalDNSOn       bool
+	LocalDNSFunc     func() bool
+	AIStatusFunc       func() dns.AIProviderStatus
+	TwitchStatusFunc   func() dns.AIProviderStatus
+	IPv6GuardFunc      func() bool
+	NoDriverStatusFunc func() nodriver.StatusSnapshot
+	CheckAIFunc        func(context.Context) []dns.AIServiceCheck
+	RefreshAIFunc      func(context.Context)
+	Resolver           *dns.Resolver
+	ISPStore           *l3engine.ISPProfileStore
+	Manager            *l3engine.Manager
+	Synthesizer        *l3engine.Synthesizer
+	Guard              *anticheat.Guard
+	Logs               *logbuf.Ring
+	OnProfileSaved     func(l3engine.Profile)
+	OnStart            func() error
+	OnStop             func()
+	OnAntiCheatSafe    func()
+	OnOpenURL          func(string) error
+	OnRestoreDNS       func() error
+	OnFullUninstall    func() error
+	OnStopConflicts    func() ([]string, error)
+	OnStopVPNs         func() ([]string, error)
+	OnShutdown         func()
+}
+
+// ListenAndServe runs the HTTP API and embedded UI until ctx is cancelled.
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	mux := http.NewServeMux()
+
+	uiSub, err := fs.Sub(embeddedUI, "ui")
+	if err != nil {
+		return err
+	}
+	mux.Handle("/", http.FileServer(http.FS(uiSub)))
+	mux.HandleFunc("/api/status", s.handleStatus)
+	mux.HandleFunc("/api/l3/start", s.handleStart)
+	mux.HandleFunc("/api/l3/stop", s.handleStop)
+	mux.HandleFunc("/api/l3/anticheat-safe", s.handleAntiCheatSafe)
+	mux.HandleFunc("/api/l3/profile", s.handleProfile)
+	mux.HandleFunc("/api/l3/health", s.handleHealth)
+	mux.HandleFunc("/api/l3/synthesize", s.handleSynthesize)
+	mux.HandleFunc("/api/telegram/proxies", s.handleTelegramProxies)
+	mux.HandleFunc("/api/telegram/exclude", s.handleTelegramExclude)
+	mux.HandleFunc("/api/site/diagnose", s.handleSiteDiagnose)
+	mux.HandleFunc("/api/site/probe", s.handleSiteProbe)
+	mux.HandleFunc("/api/site/action", s.handleSiteAction)
+	mux.HandleFunc("/api/ecmp/reprobe", s.handleECMPReprobe)
+	mux.HandleFunc("/api/export/router", s.handleRouterExport)
+	mux.HandleFunc("/api/ai/check", s.handleAICheck)
+	mux.HandleFunc("/api/ai/refresh", s.handleAIRefresh)
+	mux.HandleFunc("/api/autostart", s.handleAutostart)
+	mux.HandleFunc("/api/open-url", s.handleOpenURL)
+	mux.HandleFunc("/api/conflicts/stop", s.handleStopConflicts)
+	mux.HandleFunc("/api/vpns/stop", s.handleStopVPNs)
+	mux.HandleFunc("/api/dns/restore", s.handleRestoreDNS)
+	mux.HandleFunc("/api/system/uninstall", s.handleFullUninstall)
+	mux.HandleFunc("/api/diagnostics/report", s.handleDiagnosticsReport)
+	mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
+	mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
+	mux.HandleFunc("/api/shutdown", s.handleShutdown)
+
+	srv := &http.Server{
+		Addr:    s.ListenAddr,
+		Handler: securityMiddleware(mux),
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	health, healthAt := s.Synthesizer.LastHealth()
+	var logLines []string
+	if s.Logs != nil {
+		logLines = s.Logs.Lines()
+	}
+	var aiSt dns.AIProviderStatus
+	if s.AIStatusFunc != nil {
+		aiSt = s.AIStatusFunc()
+	}
+	var twSt dns.AIProviderStatus
+	if s.TwitchStatusFunc != nil {
+		twSt = s.TwitchStatusFunc()
+	}
+	ispCount := 0
+	if s.ISPStore != nil {
+		ispCount = s.ISPStore.Count()
+	}
+	localDNSOn := s.LocalDNSOn
+	if s.LocalDNSFunc != nil {
+		localDNSOn = s.LocalDNSFunc()
+	}
+	ipv6Guard := false
+	if s.IPv6GuardFunc != nil {
+		ipv6Guard = s.IPv6GuardFunc()
+	}
+	var noDrv nodriver.StatusSnapshot
+	if s.NoDriverStatusFunc != nil {
+		noDrv = s.NoDriverStatusFunc()
+	}
+	synthStep, synthTotal := s.Synthesizer.ProgressStep()
+	payload := map[string]any{
+		"version":            updater.CurrentVersion,
+		"update_configured":  updater.IsConfigured(),
+		"engine":             s.Manager.Status(),
+		"anticheat":          s.Guard.Status(),
+		"nodriver":           noDrv,
+		"local_dns_on":       localDNSOn,
+		"ipv6_guard_active":  ipv6Guard,
+		"ai_status":          aiSt,
+		"twitch_status":      twSt,
+		"network":            l3engine.DetectNetworkSignature(),
+		"isp_profiles_count": ispCount,
+		"autostart_on":       autostart.IsEnabled(),
+		"catalog":            l3engine.Catalog,
+		"synthesizing":       s.Synthesizer.IsSynthesizing(),
+		"synth_progress":     s.Synthesizer.Progress(),
+		"synth_step":         synthStep,
+		"synth_total":        synthTotal,
+		"last_report":        s.Synthesizer.LastReport(),
+		"health":             health,
+		"health_at":          healthAt,
+		"logs":               logLines,
+	}
+	writeJSON(w, payload)
+}
+
+func (s *Server) handleStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var err error
+	if s.OnStart != nil {
+		err = s.OnStart()
+	} else {
+		err = s.Manager.Start()
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]string{"status": "started"})
+}
+
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OnStop != nil {
+		s.OnStop()
+	} else {
+		s.Manager.Stop()
+	}
+	writeJSON(w, map[string]string{"status": "stopped"})
+}
+
+func (s *Server) handleAntiCheatSafe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OnAntiCheatSafe != nil {
+		s.OnAntiCheatSafe()
+	} else {
+		s.Manager.PauseForAntiCheat("Ручной безопасный режим")
+	}
+	writeJSON(w, map[string]string{"status": "unloaded"})
+}
+
+func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var p l3engine.Profile
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := s.Manager.UpdateProfile(p); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.OnProfileSaved != nil {
+		s.OnProfileSaved(p)
+	}
+	writeJSON(w, map[string]string{"status": "updated"})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	res := s.Synthesizer.CheckHealth(r.Context())
+	writeJSON(w, res)
+}
+
+func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	go func() {
+		_, _ = s.Synthesizer.Synthesize(context.Background())
+	}()
+	writeJSON(w, map[string]string{"status": "started"})
+}
+
+func (s *Server) handleTelegramProxies(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	proxies, err := tgproxy.FindLiveProxies(r.Context(), 10)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, proxies)
+}
+
+func (s *Server) handleTelegramExclude(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid host", http.StatusBadRequest)
+		return
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		http.Error(w, "invalid host", http.StatusBadRequest)
+		return
+	}
+	p := s.Manager.Profile()
+	exists := false
+	for _, ex := range p.ExcludeDomains {
+		if strings.EqualFold(strings.TrimSpace(ex), host) {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		p.ExcludeDomains = append(p.ExcludeDomains, host)
+		if err := s.Manager.UpdateProfile(p); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, map[string]string{"status": "excluded", "host": host})
+}
+
+func (s *Server) handleSiteDiagnose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	res := s.Resolver
+	if res == nil {
+		res = dns.NewResolver()
+	}
+	diag := l3engine.DiagnoseSite(r.Context(), res, s.Manager.Profile(), req.Host)
+	writeJSON(w, diag)
+}
+
+func (s *Server) handleSiteProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Host string `json:"host"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	rep, err := s.Synthesizer.ProbeSiteStrategies(r.Context(), req.Host)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, rep)
+}
+
+func (s *Server) handleECMPReprobe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	probed, bestRTT := s.Manager.ReprobeECMP()
+	writeJSON(w, map[string]any{
+		"status":         "ok",
+		"probed_servers": probed,
+		"best_rtt_ms":    bestRTT,
+	})
+}
+
+func (s *Server) handleRouterExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, l3engine.BuildRouterExport(s.Manager.Profile()))
+}
+
+func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Host       string `json:"host"`
+		Action     string `json:"action"` // "add_custom", "add_exclude", "add_quic_drop", "apply_strategy", ...
+		Class      string `json:"class,omitempty"`
+		StrategyID string `json:"strategy_id,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	p := s.Manager.Profile()
+	if req.Action == "apply_strategy" {
+		sid := strings.TrimSpace(req.StrategyID)
+		if sid == "" || sid == "direct_none" {
+			http.Error(w, "invalid strategy", http.StatusBadRequest)
+			return
+		}
+		switch l3engine.ServiceClass(strings.ToLower(strings.TrimSpace(req.Class))) {
+		case l3engine.ClassYouTube:
+			p.YouTubeStrategy = sid
+		case l3engine.ClassDiscord:
+			p.DiscordStrategy = sid
+		case l3engine.ClassCloudflare:
+			p.CloudflareStrategy = sid
+		default:
+			p.GeneralStrategy = sid
+		}
+		if err := s.Manager.UpdateProfile(p); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		if s.OnProfileSaved != nil {
+			s.OnProfileSaved(p)
+		}
+		writeJSON(w, map[string]string{"status": "applied", "action": req.Action, "strategy_id": sid})
+		return
+	}
+	host := l3engine.NormalizeHostInput(req.Host)
+	if host == "" {
+		http.Error(w, "invalid host", http.StatusBadRequest)
+		return
+	}
+
+	filterOut := func(list []string, target string) []string {
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if !strings.EqualFold(strings.TrimSpace(item), target) {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+
+	switch req.Action {
+	case "add_custom":
+		p.ExcludeDomains = filterOut(p.ExcludeDomains, host)
+		p.CustomDomains = append(filterOut(p.CustomDomains, host), host)
+	case "remove_custom":
+		p.CustomDomains = filterOut(p.CustomDomains, host)
+	case "add_exclude":
+		p.CustomDomains = filterOut(p.CustomDomains, host)
+		p.ExcludeDomains = append(filterOut(p.ExcludeDomains, host), host)
+	case "remove_exclude":
+		p.ExcludeDomains = filterOut(p.ExcludeDomains, host)
+	case "add_quic_drop":
+		p.QUICDropDomains = append(filterOut(p.QUICDropDomains, host), host)
+	case "remove_quic_drop":
+		p.QUICDropDomains = filterOut(p.QUICDropDomains, host)
+	default:
+		http.Error(w, "unknown action", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.Manager.UpdateProfile(p); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.OnProfileSaved != nil {
+		s.OnProfileSaved(p)
+	}
+	writeJSON(w, map[string]string{"status": "applied", "host": host, "action": req.Action})
+}
+
+func (s *Server) handleAICheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var checks []dns.AIServiceCheck
+	if s.CheckAIFunc != nil {
+		checks = s.CheckAIFunc(r.Context())
+	}
+	var aiSt dns.AIProviderStatus
+	if s.AIStatusFunc != nil {
+		aiSt = s.AIStatusFunc()
+	}
+	writeJSON(w, map[string]any{"status": aiSt, "services": checks})
+}
+
+func (s *Server) handleAIRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.RefreshAIFunc != nil {
+		s.RefreshAIFunc(r.Context())
+	}
+	var checks []dns.AIServiceCheck
+	if s.CheckAIFunc != nil {
+		checks = s.CheckAIFunc(r.Context())
+	}
+	var aiSt dns.AIProviderStatus
+	if s.AIStatusFunc != nil {
+		aiSt = s.AIStatusFunc()
+	}
+	writeJSON(w, map[string]any{"status": aiSt, "services": checks})
+}
+
+func (s *Server) handleAutostart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	var err error
+	if req.Enabled {
+		exe, eerr := os.Executable()
+		if eerr != nil {
+			err = eerr
+		} else {
+			err = autostart.Enable(exe)
+		}
+	} else {
+		err = autostart.Disable()
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"enabled": autostart.IsEnabled()})
+}
+
+func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	raw := strings.TrimSpace(req.URL)
+	u, err := url.Parse(raw)
+	if err != nil || raw == "" || strings.ContainsAny(raw, "\r\n") {
+		http.Error(w, "invalid url", http.StatusBadRequest)
+		return
+	}
+	scheme := strings.ToLower(u.Scheme)
+	allowed := scheme == "tg" || scheme == "https" || (scheme == "http" && isLoopbackHost(u.Host))
+	if !allowed {
+		http.Error(w, "scheme not allowed", http.StatusForbidden)
+		return
+	}
+	if s.OnOpenURL != nil {
+		if err := s.OnOpenURL(raw); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, map[string]string{"status": "opened"})
+}
+
+func (s *Server) handleStopConflicts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var stopped []string
+	var err error
+	if s.OnStopConflicts != nil {
+		stopped, err = s.OnStopConflicts()
+	} else if s.Guard != nil {
+		stopped, err = s.Guard.StopConflictingServices()
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"status": "ok", "stopped": stopped})
+}
+
+func (s *Server) handleStopVPNs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var stopped []string
+	var err error
+	if s.OnStopVPNs != nil {
+		stopped, err = s.OnStopVPNs()
+	} else if s.Guard != nil {
+		stopped, err = s.Guard.StopConflictingVPNs()
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]any{"status": "ok", "stopped": stopped})
+}
+
+func (s *Server) handleRestoreDNS(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OnRestoreDNS != nil {
+		if err := s.OnRestoreDNS(); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	writeJSON(w, map[string]string{"status": "restored"})
+}
+
+func (s *Server) handleFullUninstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "uninstalling"})
+	if s.OnFullUninstall != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			_ = s.OnFullUninstall()
+		}()
+	}
+}
+
+func sanitizeReportText(text string) string {
+	out := text
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		out = strings.ReplaceAll(out, home, "%USERPROFILE%")
+		out = strings.ReplaceAll(out, strings.ReplaceAll(home, `\`, `/`), "%USERPROFILE%")
+	}
+	if user := os.Getenv("USERNAME"); user != "" && len(user) >= 3 {
+		out = strings.ReplaceAll(out, `\`+user+`\`, `\%USERNAME%\`)
+		out = strings.ReplaceAll(out, `/`+user+`/`, `/%USERNAME%/`)
+	}
+	return out
+}
+
+func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	st := s.Manager.Status()
+	ac := s.Guard.Status()
+	netSig := l3engine.DetectNetworkSignature()
+	health, healthAt := s.Synthesizer.LastHealth()
+	localDNS := s.LocalDNSOn
+	if s.LocalDNSFunc != nil {
+		localDNS = s.LocalDNSFunc()
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "=== Kordon Diagnostic Report ===\n")
+	fmt.Fprintf(&b, "Version: %s (%s/%s)\n", updater.CurrentVersion, runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&b, "Generated: %s\n", time.Now().Format(time.RFC3339))
+	fmt.Fprintf(&b, "Network: iface=%q subnet=%q\n", netSig.InterfaceName, netSig.Subnet)
+	fmt.Fprintf(&b, "Engine: running=%v paused_ac=%v (%s) local_dns=%v\n", st.Running, st.PausedAntiCheat, st.PausedBy, localDNS)
+	if st.LastError != "" {
+		fmt.Fprintf(&b, "LastError: %s\n", st.LastError)
+	}
+	p := st.Profile
+	fmt.Fprintf(&b, "Profile (v%d): YT=%s DC=%s CF=%s GM=%s GEN=%s Brain=%v Voice=%s GameUDP=%s WS=%s Cov=%s AI=%v Twitch=%v NoDriver=%v\n",
+		p.SynthVersion, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy, !p.DisableAntiDropECH,
+		p.DiscordVoiceMode, p.GameFilterMode, p.YouTubeWSMode, p.CoverageMode, p.AIUnlockEnabled, p.TwitchUnlockEnabled, !p.DisableNoDriverFallback)
+	if s.NoDriverStatusFunc != nil {
+		nd := s.NoDriverStatusFunc()
+		if nd.Running {
+			fmt.Fprintf(&b, "NoDriverProxy: running=true addr=%s handled=%d\n", nd.ListenAddr, nd.HandledConns)
+		}
+	}
+	if s.AIStatusFunc != nil {
+		ai := s.AIStatusFunc()
+		fmt.Fprintf(&b, "AI: enabled=%v provider=%q ip=%s ping=%dms\n", ai.Enabled, ai.Provider, ai.ProxyIP, ai.PingMs)
+	}
+	if s.TwitchStatusFunc != nil {
+		tw := s.TwitchStatusFunc()
+		fmt.Fprintf(&b, "Twitch: enabled=%v provider=%q ip=%s ping=%dms\n", tw.Enabled, tw.Provider, tw.ProxyIP, tw.PingMs)
+	}
+	if s.IPv6GuardFunc != nil {
+		fmt.Fprintf(&b, "IPv6Guard: active=%v\n", s.IPv6GuardFunc())
+	}
+	fmt.Fprintf(&b, "CustomDomains=%d ExcludeDomains=%d QUICDropDomains=%d\n",
+		len(p.CustomDomains), len(p.ExcludeDomains), len(p.QUICDropDomains))
+	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms\n",
+		st.GameFilter.Running, st.GameFilter.BypassedServers, st.GameFilter.ECMPMappedFlows, st.GameFilter.ECMPBestRTTMs)
+	fmt.Fprintf(&b, "Conflicts=%v ActiveVPN=%q ActiveGame=%q\n", ac.Conflicts, ac.ActiveVPN, ac.ActiveGame)
+
+	if len(health) > 0 {
+		fmt.Fprintf(&b, "\n--- Health (%s) ---\n", healthAt.Format("15:04:05"))
+		for _, h := range health {
+			ms := h.PingMs
+			if ms == 0 {
+				ms = h.LatencyMs
+			}
+			if h.OK {
+				fmt.Fprintf(&b, "OK   %-24s %4dms (%dB)\n", h.Host, ms, h.BytesRead)
+			} else {
+				fmt.Fprintf(&b, "FAIL %-24s err=%s\n", h.Host, h.Error)
+			}
+		}
+	}
+
+	if s.Logs != nil {
+		lines := s.Logs.Lines()
+		if len(lines) > 80 {
+			lines = lines[len(lines)-80:]
+		}
+		fmt.Fprintf(&b, "\n--- Recent Logs (%d) ---\n", len(lines))
+		for _, ln := range lines {
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+	}
+
+	writeJSON(w, map[string]string{"report": sanitizeReportText(b.String())})
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	info, err := updater.CheckLatest(r.Context())
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, info)
+}
+
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !updater.IsConfigured() {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": "репозиторий обновлений не настроен в этой сборке"})
+		return
+	}
+	info, err := updater.CheckLatest(r.Context())
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	if !info.UpdateAvailable || info.DownloadURL == "" {
+		writeJSON(w, map[string]string{"status": "up_to_date"})
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	tmpNew := filepath.Join(filepath.Dir(exe), "Kordon-update.exe")
+	if err := updater.DownloadAndVerify(r.Context(), info, tmpNew); err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := updater.ApplyExeSwap(exe, tmpNew); err != nil {
+		_ = os.Remove(tmpNew)
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, map[string]string{"status": "updated", "version": info.LatestVersion})
+	if s.OnShutdown != nil {
+		go func() {
+			time.Sleep(400 * time.Millisecond)
+			s.OnShutdown()
+		}()
+	}
+}
+
+func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "shutting_down"})
+	if s.OnShutdown != nil {
+		go s.OnShutdown()
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// securityMiddleware blocks DNS rebinding (non-loopback Host headers) and Cross-Site Request Forgery
+// (any browser page trying to POST to 127.0.0.1:10809 without the custom X-Kordon-UI header or local Origin).
+func securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get("X-Kordon-UI") != "1" {
+				http.Error(w, "missing CSRF header", http.StatusForbidden)
+				return
+			}
+			if orig := r.Header.Get("Origin"); orig != "" {
+				u, err := url.Parse(orig)
+				if err != nil || !isLoopbackHost(u.Host) {
+					http.Error(w, "forbidden origin", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(hostport string) bool {
+	if hostport == "" {
+		return false
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(host), "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}

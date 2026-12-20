@@ -1,0 +1,698 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"kordon/engine"
+	"kordon/internal/anticheat"
+	"kordon/internal/autostart"
+	"kordon/internal/desktop"
+	"kordon/internal/dns"
+	"kordon/internal/l3engine"
+	"kordon/internal/logbuf"
+	"kordon/internal/nodriver"
+	"kordon/internal/tray"
+	"kordon/internal/updater"
+	"kordon/internal/webui"
+)
+
+func main() {
+	dataDir := resolveDataDir()
+
+	uiAddr := flag.String("ui", "127.0.0.1:10809", "Web UI & REST API listen address")
+	engineDirFlag := flag.String("engine", "", "Optional override path to winws2 engine directory (defaults to embedded bundle in %LocalAppData%\\Kordon\\engine)")
+	profilePath := flag.String("profile", filepath.Join(dataDir, "kordon-profile.json"), "Path to synthesized per-service profile")
+	dnsBackupPath := flag.String("dns-backup", filepath.Join(dataDir, "kordon-dns-backup.json"), "Path to crash-recovery DNS backup file")
+	proxyBackupPath := flag.String("proxy-backup", filepath.Join(dataDir, "kordon-proxy-backup.json"), "Path to crash-recovery zero-driver proxy backup file")
+	runSynth := flag.Bool("synthesize", false, "Force full per-service auto-synthesis on startup")
+	synthOnly := flag.Bool("synthesize-only", false, "Run per-service auto-synthesis, print report, save profile, and exit")
+	diagBaseline := flag.Bool("diag-baseline", false, "Run clean ISP baseline diagnostics (without winws2) and exit")
+	restoreDNSOnly := flag.Bool("restore-dns", false, "Restore Windows adapter DNS from crash-recovery backup and exit")
+	enableDoHDNS := flag.Bool("dns", true, "Run local DoH DNS server (127.0.0.1:53 + [::1]:53) to defeat ISP DNS poisoning")
+	trayMode := flag.Bool("tray", false, "Start minimized in the Windows system tray (alias for -minimized)")
+	minimized := flag.Bool("minimized", false, "Start minimized in the Windows system tray without opening the desktop window")
+	consoleMode := flag.Bool("console", false, "Run attached to terminal without tray icon or desktop window")
+	openUI := flag.Bool("open-ui", false, "Open the Kordon window on startup (default in desktop mode)")
+	flag.Parse()
+
+	if *restoreDNSOnly {
+		_ = nodriver.RestoreSavedProxy(*proxyBackupPath)
+		if err := l3engine.RestoreSavedDNS(*dnsBackupPath); err != nil {
+			log.Fatalf("[dns] не удалось восстановить DNS: %v", err)
+		}
+		return
+	}
+
+	desktopMode := runtime.GOOS == "windows" && !*consoleMode && !*synthOnly && !*diagBaseline
+	startMinimized := *minimized || (*trayMode && !*openUI)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	resolver := dns.NewResolver()
+	if *diagBaseline {
+		l3engine.RunBaselineDiagnostics(ctx, resolver)
+		return
+	}
+
+	openBrowser := func() {
+		_ = openExternalURL("http://" + *uiAddr)
+	}
+
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		updater.CleanupOldBinary(exe)
+		go autostart.SyncPath(exe)
+	}
+
+	// Single-Instance Guard: never allow two competing Kordon / winws2 / WinDivert instances!
+	if !*synthOnly {
+		releaseMutex, acquired := acquireSingleInstance()
+		if !acquired {
+			if desktopMode {
+				if !notifyExistingInstance() {
+					openBrowser()
+				}
+			} else if *openUI {
+				openBrowser()
+			}
+			return
+		}
+		defer releaseMutex()
+	}
+
+	// Capture logs into an in-memory ring buffer so UI always shows live output even in GUI mode.
+	logs := logbuf.New(250)
+	if desktopMode {
+		detachConsole()
+		log.SetOutput(logs)
+	} else {
+		log.SetOutput(io.MultiWriter(os.Stderr, logs))
+	}
+
+	// Resolve or unpack the embedded engine payload into %LocalAppData%\Kordon\engine.
+	resolvedEngineDir := strings.TrimSpace(*engineDirFlag)
+	if resolvedEngineDir == "" {
+		resolvedEngineDir = filepath.Join(dataDir, "engine")
+		if err := engine.ExtractTo(resolvedEngineDir); err != nil {
+			log.Printf("[engine] ошибка распаковки встроенного движка: %v", err)
+			// Fallback to local ./engine directory if running from a source checkout
+			localEng := defaultAppPath("engine")
+			if info, serr := os.Stat(filepath.Join(localEng, "bin", "winws2.exe")); serr == nil && !info.IsDir() {
+				resolvedEngineDir = localEng
+			}
+		}
+	}
+
+	mgr := l3engine.NewManager(resolvedEngineDir, *profilePath)
+	ispStore := l3engine.NewISPProfileStore(filepath.Join(dataDir, "kordon-isp-profiles.json"))
+	synth := l3engine.NewSynthesizer(mgr, resolver)
+	synth.ISPStore = ispStore
+	guard := anticheat.NewGuard()
+	synth.IsGameRunning = guard.ActiveGame
+
+	winMgr := &desktop.Manager{
+		Title:      "Kordon",
+		URL:        "http://" + *uiAddr,
+		DataPath:   filepath.Join(dataDir, "webview2"),
+		OnFallback: openBrowser,
+	}
+	showWindow := func() {
+		if desktopMode {
+			winMgr.Show()
+		} else {
+			openBrowser()
+		}
+	}
+
+	// Crash-recovery: if PC lost power during a zero-driver anti-cheat pause, immediately restore WinINET proxy!
+	_ = nodriver.RestoreSavedProxy(*proxyBackupPath)
+
+	var dnsBackup *l3engine.DNSBackup
+	var dnsMu sync.Mutex
+	var dnsServerListening atomic.Bool
+	var cleanupOnce sync.Once
+
+	noDriverProxy := nodriver.NewProxy()
+	var proxyMu sync.Mutex
+	var proxyBackup *nodriver.ProxyBackup
+
+	enableNoDriverFallback := func() {
+		if mgr.Profile().DisableNoDriverFallback {
+			return
+		}
+		proxyMu.Lock()
+		defer proxyMu.Unlock()
+		addr, err := noDriverProxy.Start(nodriver.DefaultListenAddr, mgr.Profile().ExcludeDomains)
+		if err != nil {
+			log.Printf("[nodriver] предупреждение: не удалось запустить бездрайверный прокси: %v", err)
+			return
+		}
+		if proxyBackup == nil {
+			if pb, perr := nodriver.EnableSystemProxy(addr, *proxyBackupPath); perr != nil {
+				log.Printf("[nodriver] предупреждение: не удалось включить системный прокси Windows: %v", perr)
+				noDriverProxy.Stop()
+			} else {
+				proxyBackup = pb
+			}
+		}
+	}
+	disableNoDriverFallback := func() {
+		proxyMu.Lock()
+		defer proxyMu.Unlock()
+		if proxyBackup != nil {
+			proxyBackup.Restore()
+			proxyBackup = nil
+		} else {
+			_ = nodriver.RestoreSavedProxy(*proxyBackupPath)
+		}
+		noDriverProxy.Stop()
+	}
+
+	pauseForAntiCheat := func(acName string) {
+		mgr.PauseForAntiCheat(acName)
+		enableNoDriverFallback()
+	}
+	resumeFromAntiCheat := func() {
+		disableNoDriverFallback()
+		_ = mgr.ResumeFromAntiCheat()
+	}
+
+	enableSystemDNS := func() {
+		if !dnsServerListening.Load() {
+			return
+		}
+		dnsMu.Lock()
+		defer dnsMu.Unlock()
+		if dnsBackup != nil {
+			return
+		}
+		if backup, berr := l3engine.EnableLocalDNS(*dnsBackupPath); berr != nil {
+			log.Printf("[dns] предупреждение: не удалось переключить системный DNS (%v)", berr)
+		} else {
+			dnsBackup = backup
+		}
+	}
+	restoreSystemDNS := func() {
+		dnsMu.Lock()
+		defer dnsMu.Unlock()
+		if dnsBackup != nil {
+			dnsBackup.Restore()
+			dnsBackup = nil
+		}
+	}
+	isLocalDNSOn := func() bool {
+		dnsMu.Lock()
+		defer dnsMu.Unlock()
+		return dnsBackup != nil
+	}
+
+	cleanup := func(fastShutdown bool) {
+		cleanupOnce.Do(func() {
+			if fastShutdown {
+				log.Println("[kordon] завершение работы Windows: немедленное восстановление DNS и остановка движка...")
+			} else {
+				log.Println("[kordon] завершение работы: восстановление DNS, остановка winws2 и выгрузка WinDivert...")
+			}
+			// Always restore system DNS & WinINET proxy FIRST so an aggressive OS shutdown timeout can never leave 127.0.0.1 stuck!
+			disableNoDriverFallback()
+			restoreSystemDNS()
+			winMgr.Close()
+			mgr.Stop()
+			if !fastShutdown {
+				l3engine.UnloadWinDivertDriver()
+			}
+		})
+	}
+	defer cleanup(false)
+
+	// Guarantee DNS restore & WinDivert unload even on red X close, logoff, or Windows shutdown!
+	if !desktopMode {
+		tray.RegisterConsoleCloseHandler(func() {
+			cleanup(true)
+			stop()
+		})
+	}
+
+	// Scan for conflicting bypass services (old zapret / GoodbyeDPI) and active VPNs
+	acStatus := guard.ScanOnce()
+	if len(acStatus.Conflicts) > 0 {
+		log.Printf("[warn] обнаружены конфликтующие службы: %v — остановите их для стабильной работы", acStatus.Conflicts)
+	}
+	if acStatus.ActiveVPN != "" {
+		log.Printf("[warn] обнаружен активный VPN (%s) — возможен конфликт с WinDivert", acStatus.ActiveVPN)
+	}
+
+	if *synthOnly {
+		fmt.Println("Kordon L3/L4 — Посервисный авто-синтез стратегий (YouTube, Discord+Фото, Игры/Fortnite, Весь зарубеж)")
+		rep, err := synth.Synthesize(ctx)
+		if err != nil {
+			log.Fatalf("[synth] ошибка: %v", err)
+		}
+		printSynthesisReport(rep)
+		return
+	}
+
+	var startupBusy atomic.Bool
+	startupBusy.Store(true)
+
+	// Start local DoH DNS server (127.0.0.1:53 + [::1]:53) and point Windows adapter DNS to it with disk crash-backup
+	var dnsSrv *dns.LocalServer
+	if *enableDoHDNS {
+		initProf := mgr.Profile()
+		dnsSrv = dns.NewLocalServer("127.0.0.1:53", resolver)
+		dnsSrv.SetAIUnlock(initProf.AIUnlockEnabled)
+		dnsSrv.SetTwitchUnlock(initProf.TwitchUnlockEnabled)
+		dnsSrv.SetAntiDropECH(!initProf.DisableAntiDropECH)
+		dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(initProf))
+		dnsSrv.IsBusy = func() bool { return startupBusy.Load() || synth.IsSynthesizing() }
+		dnsSrv.IsGameRunning = guard.ActiveGame
+		dnsSrv.OnCacheFlushed = l3engine.FlushWindowsDNS
+		dnsReady := make(chan error, 1)
+		go func() {
+			if err := dnsSrv.ListenAndServe(ctx); err != nil {
+				dnsReady <- err
+			}
+		}()
+		select {
+		case derr := <-dnsReady:
+			log.Printf("[dns] предупреждение: локальный DoH DNS на 127.0.0.1:53 не запустился (%v)", derr)
+		case <-time.After(150 * time.Millisecond):
+			dnsServerListening.Store(true)
+			enableSystemDNS()
+			go dnsSrv.ProbeIPv6Health(ctx)
+		}
+	}
+
+	var userStopped atomic.Bool
+	startProtection := func() error {
+		userStopped.Store(false)
+		disableNoDriverFallback()
+		enableSystemDNS()
+		if err := mgr.Start(); err != nil {
+			restoreSystemDNS()
+			return err
+		}
+		l3engine.FlushWindowsDNS()
+		return nil
+	}
+	stopProtection := func() {
+		userStopped.Store(true)
+		disableNoDriverFallback()
+		mgr.Stop()
+		restoreSystemDNS()
+	}
+	handleStopConflicts := func() ([]string, error) {
+		stopped, err := guard.StopConflictingServices()
+		l3engine.UnloadWinDivertDriver()
+		if err == nil && !userStopped.Load() && !mgr.Status().Running && !mgr.Status().PausedAntiCheat {
+			_ = startProtection()
+		}
+		return stopped, err
+	}
+	handleStopVPNs := func() ([]string, error) {
+		stopped, err := guard.StopConflictingVPNs()
+		l3engine.FlushWindowsDNS()
+		if err == nil && !userStopped.Load() && !mgr.Status().Running && !mgr.Status().PausedAntiCheat {
+			_ = startProtection()
+		}
+		return stopped, err
+	}
+	handleRestoreDNS := func() error {
+		disableNoDriverFallback()
+		restoreSystemDNS()
+		return l3engine.RestoreSavedDNS(*dnsBackupPath)
+	}
+	handleFullUninstall := func() error {
+		log.Println("[kordon] полное удаление следов: восстановление DNS, автозапуска и очистка данных...")
+		userStopped.Store(true)
+		cleanup(false)
+		_ = autostart.Disable()
+		_ = l3engine.RestoreSavedDNS(*dnsBackupPath)
+		if dataDir != "" {
+			_ = os.RemoveAll(dataDir)
+		}
+		stop()
+		tray.Quit()
+		return nil
+	}
+	handleSystemResume := func() {
+		if userStopped.Load() {
+			return
+		}
+		log.Println("[power] выход из сна — проверка DNS, маршрутов и ядра Kordon...")
+		time.Sleep(2500 * time.Millisecond)
+		if *enableDoHDNS && dnsServerListening.Load() {
+			restoreSystemDNS()
+			enableSystemDNS()
+		}
+		l3engine.FlushWindowsDNS()
+		st := mgr.Status()
+		if !st.PausedAntiCheat && !st.Running {
+			_ = mgr.Start()
+		}
+		if dnsSrv != nil {
+			go dnsSrv.ProbeIPv6Health(ctx)
+			if mgr.Profile().AIUnlockEnabled {
+				go dnsSrv.RefreshAIUpstreamPeriodic(ctx)
+			}
+			if mgr.Profile().TwitchUnlockEnabled {
+				go dnsSrv.RefreshTwitchUpstreamPeriodic(ctx)
+			}
+		}
+	}
+
+	requestShutdown := func() {
+		userStopped.Store(true)
+		cleanup(false)
+		stop()
+		tray.Quit()
+	}
+	systemShutdown := func() {
+		userStopped.Store(true)
+		cleanup(true)
+		stop()
+	}
+
+	uiSrv := &webui.Server{
+		ListenAddr:       *uiAddr,
+		DataDir:          dataDir,
+		LocalDNSOn:       isLocalDNSOn(),
+		LocalDNSFunc:     isLocalDNSOn,
+		AIStatusFunc:       dnsSrv.ActiveAIStatus,
+		TwitchStatusFunc:   dnsSrv.ActiveTwitchStatus,
+		IPv6GuardFunc:      dnsSrv.IPv6GuardActive,
+		NoDriverStatusFunc: noDriverProxy.Status,
+		CheckAIFunc:        dnsSrv.CheckAIServices,
+		RefreshAIFunc:      dnsSrv.RotateAIUpstream,
+		Resolver:           resolver,
+		ISPStore:           ispStore,
+		Manager:            mgr,
+		Synthesizer:        synth,
+		Guard:              guard,
+		Logs:               logs,
+		OnStart:            startProtection,
+		OnStop:             stopProtection,
+		OnAntiCheatSafe:    func() { pauseForAntiCheat("Ручной безопасный режим") },
+		OnOpenURL:          openExternalURL,
+		OnStopConflicts:    handleStopConflicts,
+		OnStopVPNs:         handleStopVPNs,
+		OnRestoreDNS:       handleRestoreDNS,
+		OnFullUninstall:    handleFullUninstall,
+		OnProfileSaved: func(p l3engine.Profile) {
+			if dnsSrv != nil {
+				dnsSrv.SetAIUnlock(p.AIUnlockEnabled)
+				dnsSrv.SetTwitchUnlock(p.TwitchUnlockEnabled)
+				dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
+				dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
+				if p.AIUnlockEnabled {
+					go dnsSrv.RefreshAIUpstream(ctx)
+				}
+				if p.TwitchUnlockEnabled {
+					go dnsSrv.RefreshTwitchUpstream(ctx)
+				}
+			}
+			if sig := l3engine.DetectNetworkSignature(); sig.Key != "" {
+				_ = ispStore.Save(sig, p)
+			}
+		},
+		OnShutdown: requestShutdown,
+	}
+
+	go func() {
+		log.Printf("[webui] панель управления Kordon: http://%s", *uiAddr)
+		if err := uiSrv.ListenAndServe(ctx); err != nil {
+			log.Printf("[webui] error: %v", err)
+		}
+	}()
+
+	if (desktopMode && !startMinimized) || (!desktopMode && *openUI) {
+		go func() {
+			time.Sleep(180 * time.Millisecond)
+			showWindow()
+		}()
+	}
+
+	// Start Anti-Cheat Guard background watcher (native Win32 Toolhelp32, zero process spawns)
+	go guard.Watch(
+		ctx,
+		func() bool { return mgr.Profile().AntiCheatAuto },
+		pauseForAntiCheat,
+		resumeFromAntiCheat,
+	)
+
+	// Start Health Watchdog (lightweight, pauses automatically while any game is running)
+	go synth.RunWatchdog(ctx, 4*time.Minute)
+
+	// Startup flow: start saved profile immediately (~0.5s), then apply Smart Startup:
+	// - Explicit -synthesize or first-ever launch -> run full synthesis.
+	// - Otherwise run a fast 2s health check; trigger full 60s re-synthesis ONLY if something actually failed!
+	prof := mgr.Profile()
+	startErr := mgr.Start()
+	if startErr != nil {
+		log.Printf("[l3engine] предупреждение при старте: %v", startErr)
+	}
+	// Launch initial AI & Twitch Smart-DoH discovery IMMEDIATELY in parallel (~1-2s)
+	// so Gemini never sits on an unverified /sorry/-flagged default while Smart Startup or parallel synthesis runs!
+	if dnsSrv != nil {
+		if prof.AIUnlockEnabled {
+			go dnsSrv.RefreshAIUpstream(ctx)
+		}
+		if prof.TwitchUnlockEnabled {
+			go dnsSrv.RefreshTwitchUpstream(ctx)
+		}
+	}
+	if startErr == nil {
+		if *runSynth || prof.LastSynthesized.IsZero() {
+			log.Printf("[kordon] первичный авто-синтез стратегий под вашего провайдера (~35 сек)...")
+			go func() {
+				defer startupBusy.Store(false)
+				rep, err := synth.Synthesize(ctx)
+				if err != nil {
+					log.Printf("[synth] ошибка синтеза (%v) — остаёмся на текущем профиле", err)
+					return
+				}
+				if !desktopMode {
+					printSynthesisReport(rep)
+				}
+				startupBusy.Store(false)
+				if dnsSrv != nil {
+					p := mgr.Profile()
+					dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
+					dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
+					if p.AIUnlockEnabled {
+						st := dnsSrv.ActiveAIStatus()
+						if !st.Checked || st.ProxyIP == "" {
+							go dnsSrv.RefreshAIUpstream(ctx)
+						}
+					}
+					if p.TwitchUnlockEnabled {
+						tst := dnsSrv.ActiveTwitchStatus()
+						if !tst.Checked || tst.ProxyIP == "" {
+							go dnsSrv.RefreshTwitchUpstream(ctx)
+						}
+					}
+				}
+			}()
+		} else {
+			go func() {
+				defer startupBusy.Store(false)
+				// Brief settle window so newly spawned winws2.exe finishes Cygwin/Lua/WinDivert init before probing
+				time.Sleep(350 * time.Millisecond)
+				res := synth.CheckHealth(ctx)
+				okCnt, coreDown, criticalDown, failedHosts := evaluateStartupHealth(res)
+				if len(failedHosts) > 0 {
+					log.Printf("[health] умный старт: %d/%d сервисов доступны (базовых сбоев YT/DC: %d | критических: %d | fail: %s)",
+						okCnt, len(res), coreDown, criticalDown, strings.Join(failedHosts, ", "))
+				} else {
+					log.Printf("[health] умный старт: %d/%d сервисов доступны (0 сбоев)", okCnt, len(res))
+				}
+
+				needUpgrade := prof.SynthVersion < l3engine.CurrentSynthVersion
+				degraded := coreDown >= 1 || criticalDown >= 2 || okCnt <= len(res)-3
+				if prof.SynthOnStartup && guard.ActiveGame() == "" && (needUpgrade || degraded) {
+					if needUpgrade {
+						log.Printf("[kordon] сохранённый профиль от старой версии (%d < %d) — запуск автоматического обновления...", prof.SynthVersion, l3engine.CurrentSynthVersion)
+					} else {
+						log.Printf("[kordon] обнаружена деградация сохранённого профиля — запуск авто-синтеза...")
+					}
+					rep, err := synth.Synthesize(ctx)
+					if err != nil {
+						log.Printf("[synth] ошибка синтеза (%v) — остаёмся на текущем профиле", err)
+						return
+					}
+					if !desktopMode {
+						printSynthesisReport(rep)
+					}
+				} else {
+					log.Printf("[kordon] сохранённый профиль полностью здоров — пересинтез не требуется (0 сек простоя)")
+				}
+				startupBusy.Store(false)
+				if dnsSrv != nil {
+					p := mgr.Profile()
+					dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
+					dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
+					if p.AIUnlockEnabled {
+						st := dnsSrv.ActiveAIStatus()
+						if !st.Checked || st.ProxyIP == "" {
+							go dnsSrv.RefreshAIUpstream(ctx)
+						}
+					}
+					if p.TwitchUnlockEnabled {
+						tst := dnsSrv.ActiveTwitchStatus()
+						if !tst.Checked || tst.ProxyIP == "" {
+							go dnsSrv.RefreshTwitchUpstream(ctx)
+						}
+					}
+				}
+			}()
+		}
+	} else {
+		startupBusy.Store(false)
+	}
+
+	// Start periodic AI Smart-DoH refresh loop (automatically skips while Synthesizer is busy)
+	if dnsSrv != nil {
+		go dnsSrv.RunAIRefreshLoop(ctx)
+	}
+
+	// Start zero-spawn Network/ISP Change Detector (Ethernet <-> Wi-Fi <-> Mobile Hotspot)
+	go l3engine.WatchNetworkChanges(ctx, guard.ActiveGame, func(prev, cur l3engine.NetworkSignature) {
+		// Rebind local DoH DNS to the newly active network adapter
+		if isLocalDNSOn() {
+			restoreSystemDNS()
+			enableSystemDNS()
+		}
+
+		if ent, ok := ispStore.Lookup(cur.Key); ok {
+			p := mgr.Profile()
+			p.YouTubeStrategy = ent.YouTubeStrategy
+			p.DiscordStrategy = ent.DiscordStrategy
+			p.GamesStrategy = ent.GamesStrategy
+			p.GeneralStrategy = ent.GeneralStrategy
+			log.Printf("[netwatch] найден сохранённый профиль для сети %s — мгновенное переключение (YT=%s | DC=%s | GM=%s | GEN=%s)",
+				cur.Key, p.YouTubeStrategy, p.DiscordStrategy, p.GamesStrategy, p.GeneralStrategy)
+			_ = mgr.UpdateProfile(p)
+		} else {
+			log.Printf("[netwatch] новая сеть/провайдер (%s) — запуск авто-синтеза стратегий...", cur.Key)
+			_, _ = synth.Synthesize(ctx)
+		}
+
+		if dnsSrv != nil {
+			if mgr.Profile().AIUnlockEnabled {
+				go dnsSrv.RefreshAIUpstream(ctx)
+			}
+			if mgr.Profile().TwitchUnlockEnabled {
+				go dnsSrv.RefreshTwitchUpstream(ctx)
+			}
+		}
+	})
+
+	if desktopMode {
+		log.Printf("[kordon] запущен в системном трее (API: http://%s)", *uiAddr)
+		go func() {
+			<-ctx.Done()
+			tray.Quit()
+		}()
+		_ = tray.Run("Kordon — Защита и обход блокировок", tray.Callbacks{
+			OnOpenUI:         showWindow,
+			OnStart:          func() { _ = startProtection() },
+			OnStop:           stopProtection,
+			OnSynth:          func() { _, _ = synth.Synthesize(ctx) },
+			OnAntiCheat:      func() { pauseForAntiCheat("Ручной безопасный режим") },
+			OnExit:           requestShutdown,
+			OnSystemShutdown: systemShutdown,
+			OnSystemResume:   handleSystemResume,
+		})
+		cleanup(false)
+		return
+	}
+
+	log.Printf("[kordon] ядро запущено. Для выхода и чистой выгрузки WinDivert нажмите Ctrl+C.")
+	<-ctx.Done()
+}
+
+func evaluateStartupHealth(res []l3engine.HealthResult) (okCnt int, coreDown int, criticalDown int, failedHosts []string) {
+	for _, r := range res {
+		if r.OK {
+			okCnt++
+			continue
+		}
+		failedHosts = append(failedHosts, r.Host)
+		switch r.Host {
+		case "www.youtube.com", "discord.com", "cdn.discordapp.com", "media.discordapp.net", "x.com", "cdnjs.cloudflare.com":
+			coreDown++
+			criticalDown++
+		case "www.instagram.com":
+			criticalDown++
+		}
+	}
+	return okCnt, coreDown, criticalDown, failedHosts
+}
+
+func defaultAppPath(name string) string {
+	exe, err := os.Executable()
+	if err == nil {
+		return filepath.Join(filepath.Dir(exe), name)
+	}
+	return name
+}
+
+func printSynthesisReport(rep *l3engine.SynthesisReport) {
+	fmt.Printf("\n=== [БЛОК 2] МАТРИЦА ВСЕХ СЕМЕЙСТВ СТРАТЕГИЙ (по классам) ===\n")
+	fmt.Printf("%-22s %-14s %-14s %-14s %-14s %-14s\n", "СТРАТЕГИЯ", "YOUTUBE", "DISCORD+ФОТО", "CLOUDFLARE", "GAMES", "GENERAL/16K")
+	fmt.Println("----------------------------------------------------------------------------------------------------")
+	for idx, spec := range l3engine.Catalog {
+		fmtCell := func(cls l3engine.ServiceClass) string {
+			scores := rep.Matrix[cls]
+			if idx >= len(scores) {
+				return "-"
+			}
+			sc := scores[idx]
+			if sc.Passed == 0 {
+				return fmt.Sprintf("0/%d", sc.Total)
+			}
+			return fmt.Sprintf("%d/%d (%dms)", sc.Passed, sc.Total, sc.AvgLatencyMs)
+		}
+		fmt.Printf("%-22s %-14s %-14s %-14s %-14s %-14s\n",
+			spec.ID,
+			fmtCell(l3engine.ClassYouTube),
+			fmtCell(l3engine.ClassDiscord),
+			fmtCell(l3engine.ClassCloudflare),
+			fmtCell(l3engine.ClassGames),
+			fmtCell(l3engine.ClassGeneral),
+		)
+	}
+
+	fmt.Printf("\n=== [БЛОК 3] СИНТЕЗИРОВАННЫЙ СУПЕР-ПРОФИЛЬ (%d ms) ===\n", rep.DurationMs)
+	fmt.Printf("  YouTube / GoogleVideo : %s (WS=%s)\n", rep.BestProfile.YouTubeStrategy, rep.BestProfile.YouTubeWSMode)
+	fmt.Printf("  Discord (Чаты + Фото) : %s (Voice=%s)\n", rep.BestProfile.DiscordStrategy, rep.BestProfile.DiscordVoiceMode)
+	fmt.Printf("  Cloudflare (16-20KB)  : %s\n", rep.BestProfile.CloudflareStrategy)
+	fmt.Printf("  Games (Fortnite/Epic) : %s (GameFilter=%s)\n", rep.BestProfile.GamesStrategy, rep.BestProfile.GameFilterMode)
+	fmt.Printf("  General / 16-20KB     : %s\n\n", rep.BestProfile.GeneralStrategy)
+
+	fmt.Printf("%-10s %-24s %-46s %-6s %-8s %s\n", "КЛАСС", "СЕРВИС", "ХОСТ", "СТАТУС", "ПИНГ", "ОШИБКА")
+	fmt.Println("----------------------------------------------------------------------------------------------------------------")
+	for _, h := range rep.FinalHealth {
+		st := "FAIL"
+		lat := "-"
+		if h.OK {
+			st = "OK"
+			lat = fmt.Sprintf("%d ms", h.LatencyMs)
+		}
+		fmt.Printf("%-10s %-24s %-46s %-6s %-8s %s\n", h.Class, h.Name, h.Host, st, lat, h.Error)
+	}
+	fmt.Printf("\nИтого после синтеза: %d/%d сервисов работают.\n", rep.PassedTargets, rep.TotalTargets)
+}

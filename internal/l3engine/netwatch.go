@@ -1,0 +1,121 @@
+package l3engine
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"strings"
+	"time"
+)
+
+// NetworkSignature identifies the currently active Windows network/ISP connection using
+// a zero-spawn kernel routing lookup (<0.1ms, no child processes!).
+type NetworkSignature struct {
+	InterfaceName string `json:"interface_name"`
+	LocalIP       string `json:"local_ip"`
+	Subnet        string `json:"subnet"`
+	Key           string `json:"key"`
+}
+
+// DetectNetworkSignature performs a pure-Go kernel route lookup to identify the active primary
+// network interface and IPv4 subnet without spawning PowerShell or sending any network packets.
+func DetectNetworkSignature() NetworkSignature {
+	// UDP Dial does NOT transmit packets; it asks the OS routing table which local IP reaches the internet.
+	conn, err := net.DialTimeout("udp4", "8.8.8.8:53", 500*time.Millisecond)
+	if err != nil {
+		return NetworkSignature{}
+	}
+	localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
+	_ = conn.Close()
+	if !ok || localAddr.IP == nil {
+		return NetworkSignature{}
+	}
+	v4 := localAddr.IP.To4()
+	if v4 == nil {
+		return NetworkSignature{}
+	}
+
+	ifaceName := "default"
+	subnet := fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
+
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok || ipNet.IP == nil {
+					continue
+				}
+				if ip4 := ipNet.IP.To4(); ip4 != nil && ip4.Equal(v4) {
+					ifaceName = iface.Name
+					ones, _ := ipNet.Mask.Size()
+					masked := ip4.Mask(ipNet.Mask)
+					subnet = fmt.Sprintf("%s/%d", masked.String(), ones)
+					break
+				}
+			}
+		}
+	}
+
+	// Ignore VPN virtual TUN interfaces so turning on a VPN temporarily isn't cached as an ISP profile
+	lowerIface := strings.ToLower(ifaceName)
+	if strings.Contains(lowerIface, "tun") || strings.Contains(lowerIface, "wintun") ||
+		strings.Contains(lowerIface, "wireguard") || strings.Contains(lowerIface, "warp") ||
+		strings.Contains(lowerIface, "vpn") {
+		return NetworkSignature{
+			InterfaceName: ifaceName,
+			LocalIP:       v4.String(),
+			Subnet:        subnet,
+			Key:           "",
+		}
+	}
+
+	return NetworkSignature{
+		InterfaceName: ifaceName,
+		LocalIP:       v4.String(),
+		Subnet:        subnet,
+		Key:           fmt.Sprintf("%s|%s", ifaceName, subnet),
+	}
+}
+
+// WatchNetworkChanges monitors for Ethernet <-> Wi-Fi <-> Mobile Hotspot switches every 15 seconds
+// (zero process spawns, paused while any game is running) and invokes onChanged when the active network changes.
+func WatchNetworkChanges(ctx context.Context, isGameRunning func() string, onChanged func(prev, cur NetworkSignature)) {
+	last := DetectNetworkSignature()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if isGameRunning != nil && isGameRunning() != "" {
+				continue
+			}
+			cur := DetectNetworkSignature()
+			if cur.Key == "" {
+				continue
+			}
+			if last.Key == "" {
+				last = cur
+				continue
+			}
+			if cur.Key != last.Key {
+				log.Printf("[netwatch] обнаружена смена сети/провайдера: %s -> %s", last.Key, cur.Key)
+				prev := last
+				last = cur
+				if onChanged != nil {
+					onChanged(prev, cur)
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,357 @@
+package anticheat
+
+import (
+	"context"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Guard monitors Windows processes using zero-spawn Win32 snapshots for:
+// 1. Strict kernel anti-cheats that dislike WinDivert64.sys (FACEIT AC, Riot Vanguard)
+// 2. Active VPN TUN clients (Ambi, sing-box, xray, WireGuard, OpenVPN, WARP)
+// 3. Running online games (Fortnite, CS2, Dota 2, Valorant, Apex, etc.) so Watchdog pauses mid-match!
+// 4. Conflicting bypass services (old zapret, GoodbyeDPI) scanned lazily every 60s.
+type Guard struct {
+	StrictProcesses map[string]string // lowercase exe -> display name
+	GameProcesses   map[string]string // lowercase exe -> display name
+
+	mu                sync.RWMutex
+	detectedAntiCheat string
+	activeVPN         string
+	activeGame        string
+	conflicts         []string
+	lastServiceScan   time.Time
+}
+
+// NewGuard initializes the Anti-Cheat & Game Guard.
+func NewGuard() *Guard {
+	return &Guard{
+		StrictProcesses: map[string]string{
+			"faceitclient.exe":            "FACEIT Anti-Cheat",
+			"faceitservice.exe":           "FACEIT Anti-Cheat Service",
+			"vgc.exe":                     "Riot Vanguard",
+			"valorant-win64-shipping.exe": "Riot Vanguard",
+		},
+		GameProcesses: map[string]string{
+			"fortniteclient-win64-shipping.exe": "Fortnite",
+			"cs2.exe":                           "Counter-Strike 2",
+			"dota2.exe":                         "Dota 2",
+			"valorant-win64-shipping.exe":       "VALORANT",
+			"r5apex.exe":                        "Apex Legends",
+			"overwatch.exe":                     "Overwatch 2",
+			"tslgame.exe":                       "PUBG",
+			"escapefromtarkov.exe":              "Escape from Tarkov",
+			"rustclient.exe":                    "Rust",
+			"rocketleague.exe":                  "Rocket League",
+			"gta5.exe":                          "GTA V",
+			"project8.exe":                      "Deadlock",
+			"deadlock.exe":                      "Deadlock",
+			"cod.exe":                           "Call of Duty",
+			"bf2042.exe":                        "Battlefield 2042",
+			"helldivers2.exe":                   "Helldivers 2",
+			"marvel-win64-shipping.exe":         "Marvel Rivals",
+			"rainbowsix.exe":                    "Rainbow Six Siege",
+			"destiny2.exe":                      "Destiny 2",
+			"dayz_x64.exe":                      "DayZ",
+			"worldoftanks.exe":                "World of Tanks",
+			"aces.exe":                        "War Thunder",
+			"robloxplayerbeta.exe":            "Roblox",
+			"league of legends.exe":           "League of Legends",
+			"deadbydaylight-win64-shipping.exe": "Dead by Daylight",
+			"huntgame.exe":                    "Hunt: Showdown",
+			"discovery.exe":                   "THE FINALS",
+			"squadgame.exe":                   "Squad",
+			"arma3_x64.exe":                   "Arma 3",
+			"warframe.x64.exe":                "Warframe",
+			"pathofexile_x64.exe":             "Path of Exile",
+			"pathofexilesteam.exe":            "Path of Exile",
+			"wow.exe":                         "World of Warcraft",
+			"wowclassic.exe":                  "World of Warcraft Classic",
+			"genshinimpact.exe":               "Genshin Impact",
+			"starrail.exe":                    "Honkai: Star Rail",
+			"zenlesszonezero.exe":             "Zenless Zone Zero",
+			"palworld-win64-shipping.exe":     "Palworld",
+			"eldenring.exe":                   "Elden Ring",
+			"phasmophobia.exe":                "Phasmophobia",
+			"lethal company.exe":              "Lethal Company",
+			"arena_breakout_infinite.exe":     "Arena Breakout: Infinite",
+			"arcraiders-win64-shipping.exe":   "ARC Raiders",
+		},
+	}
+}
+
+// Status reports current detected strict anti-cheat, active VPN TUN, running game, and conflicting services.
+type Status struct {
+	DetectedAntiCheat string   `json:"detected_anticheat,omitempty"`
+	ActiveVPN         string   `json:"active_vpn,omitempty"`
+	ActiveGame        string   `json:"active_game,omitempty"`
+	Conflicts         []string `json:"conflicts"`
+}
+
+func (g *Guard) Status() Status {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	cp := make([]string, len(g.conflicts))
+	copy(cp, g.conflicts)
+	return Status{
+		DetectedAntiCheat: g.detectedAntiCheat,
+		ActiveVPN:         g.activeVPN,
+		ActiveGame:        g.activeGame,
+		Conflicts:         cp,
+	}
+}
+
+// ActiveGame returns the display name of any currently running monitored game (or empty string).
+func (g *Guard) ActiveGame() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.activeGame
+}
+
+// ScanOnce inspects running processes via native Win32 Toolhelp32 snapshot (zero process spawns!),
+// and refreshes conflicting Windows service checks at most once per minute.
+func (g *Guard) ScanOnce() Status {
+	if runtime.GOOS != "windows" {
+		return Status{}
+	}
+	procs := listProcessNamesLower()
+
+	ac := ""
+	for exe, name := range g.StrictProcesses {
+		if _, ok := procs[exe]; ok {
+			ac = name
+			break
+		}
+	}
+
+	game := ""
+	for exe, name := range g.GameProcesses {
+		if _, ok := procs[exe]; ok {
+			game = name
+			break
+		}
+	}
+
+	vpn := detectActiveVPNFromMap(procs)
+
+	g.mu.RLock()
+	needSvcScan := g.lastServiceScan.IsZero() || time.Since(g.lastServiceScan) >= 60*time.Second
+	conf := g.conflicts
+	g.mu.RUnlock()
+
+	if needSvcScan {
+		conf = detectConflictingServices()
+	}
+
+	g.mu.Lock()
+	g.detectedAntiCheat = ac
+	g.activeVPN = vpn
+	g.activeGame = game
+	if needSvcScan {
+		g.conflicts = conf
+		g.lastServiceScan = time.Now()
+	}
+	outConf := make([]string, len(g.conflicts))
+	copy(outConf, g.conflicts)
+	g.mu.Unlock()
+
+	return Status{
+		DetectedAntiCheat: ac,
+		ActiveVPN:         vpn,
+		ActiveGame:        game,
+		Conflicts:         outConf,
+	}
+}
+
+// Watch periodically checks for strict anti-cheats and running games with zero child-process overhead.
+func (g *Guard) Watch(ctx context.Context, isEnabled func() bool, onPause func(acName string), onResume func()) {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	ticker := time.NewTicker(4 * time.Second)
+	defer ticker.Stop()
+
+	paused := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			st := g.ScanOnce()
+			if !isEnabled() {
+				continue
+			}
+			if st.DetectedAntiCheat != "" && !paused {
+				paused = true
+				if onPause != nil {
+					onPause(st.DetectedAntiCheat)
+				}
+			} else if st.DetectedAntiCheat == "" && paused {
+				paused = false
+				if onResume != nil {
+					onResume()
+				}
+			}
+		}
+	}
+}
+
+type vpnSpec struct {
+	exe      string
+	name     string
+	services []string // optional Windows service names/prefixes to stop gracefully first
+}
+
+var knownVPNSpecs = []vpnSpec{
+	{exe: "ambi.exe", name: "Ambi VPN"},
+	{exe: "sing-box.exe", name: "sing-box TUN"},
+	{exe: "xray.exe", name: "Xray VPN"},
+	{exe: "v2rayn.exe", name: "v2rayN"},
+	{exe: "hiddify.exe", name: "Hiddify VPN"},
+	{exe: "hiddifycli.exe", name: "Hiddify VPN"},
+	{exe: "nekobox.exe", name: "NekoBox"},
+	{exe: "nekoray.exe", name: "NekoRay"},
+	{exe: "clash-verge.exe", name: "Clash Verge", services: []string{"clash_verge_service"}},
+	{exe: "mihomo.exe", name: "Clash / Mihomo"},
+	{exe: "amneziawg.exe", name: "AmneziaWG", services: []string{"AmneziaWGTunnel$"}},
+	{exe: "amneziavpn.exe", name: "AmneziaVPN", services: []string{"AmneziaVPN-service"}},
+	{exe: "wireguard.exe", name: "WireGuard", services: []string{"WireGuardTunnel$"}},
+	{exe: "openvpn.exe", name: "OpenVPN", services: []string{"OpenVPNService", "OpenVPNServiceInteractive"}},
+	{exe: "openvpn-gui.exe", name: "OpenVPN"},
+	{exe: "warp-svc.exe", name: "Cloudflare WARP", services: []string{"CloudflareWARP"}},
+	{exe: "cloudflare warp.exe", name: "Cloudflare WARP", services: []string{"CloudflareWARP"}},
+	{exe: "vpnclient_x64.exe", name: "SoftEther VPN", services: []string{"SEVPNCLIENT", "vpnclient"}},
+	{exe: "vpnclient_x86.exe", name: "SoftEther VPN", services: []string{"SEVPNCLIENT", "vpnclient"}},
+	{exe: "vpncmgr_x64.exe", name: "SoftEther VPN"},
+	{exe: "outline.exe", name: "Outline VPN", services: []string{"OutlineService"}},
+	{exe: "radminvpn.exe", name: "Radmin VPN", services: []string{"RvControlSvc"}},
+}
+
+func detectActiveVPNFromMap(procs map[string]struct{}) string {
+	var active []string
+	seen := make(map[string]bool, len(knownVPNSpecs))
+	for _, v := range knownVPNSpecs {
+		if _, ok := procs[v.exe]; ok && !seen[v.name] {
+			seen[v.name] = true
+			active = append(active, v.name)
+		}
+	}
+	return strings.Join(active, ", ")
+}
+
+func findMatchingVPNServices(prefix string) []string {
+	if !strings.HasSuffix(prefix, "$") {
+		return []string{prefix}
+	}
+	cmd := exec.Command("sc", "query", "type=", "service", "state=", "active")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var matches []string
+	upperPref := strings.ToUpper(prefix)
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToUpper(line), "SERVICE_NAME:") {
+			continue
+		}
+		name := strings.TrimSpace(line[len("SERVICE_NAME:"):])
+		if strings.HasPrefix(strings.ToUpper(name), upperPref) {
+			matches = append(matches, name)
+		}
+	}
+	return matches
+}
+
+// StopConflictingVPNs gracefully stops running Windows services and terminates detected
+// competing VPN client processes (ONLY from knownVPNSpecs currently active in memory).
+func (g *Guard) StopConflictingVPNs() ([]string, error) {
+	if runtime.GOOS != "windows" {
+		return nil, nil
+	}
+	procs := listProcessNamesLower()
+	var stoppedNames []string
+	seenName := make(map[string]bool)
+	seenSvc := make(map[string]bool)
+	seenExe := make(map[string]bool)
+
+	for _, spec := range knownVPNSpecs {
+		if _, running := procs[spec.exe]; !running {
+			continue
+		}
+		if !seenName[spec.name] {
+			seenName[spec.name] = true
+			stoppedNames = append(stoppedNames, spec.name)
+		}
+		for _, svcPat := range spec.services {
+			for _, svc := range findMatchingVPNServices(svcPat) {
+				if svc == "" || seenSvc[svc] {
+					continue
+				}
+				seenSvc[svc] = true
+				stopCmd := exec.Command("sc", "stop", svc)
+				stopCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+				_ = stopCmd.Run()
+			}
+		}
+		if !seenExe[spec.exe] {
+			seenExe[spec.exe] = true
+			killCmd := exec.Command("taskkill", "/F", "/IM", spec.exe)
+			killCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+			_ = killCmd.Run()
+		}
+	}
+
+	if len(stoppedNames) > 0 {
+		time.Sleep(450 * time.Millisecond)
+	}
+	g.ScanOnce()
+	return stoppedNames, nil
+}
+
+func detectConflictingServices() []string {
+	candidates := []string{"zapret", "GoodbyeDPI", "discordfix_zapret", "winws1", "winws2"}
+	var found []string
+	for _, svc := range candidates {
+		cmd := exec.Command("sc", "query", svc)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		out, err := cmd.Output()
+		if err == nil && strings.Contains(strings.ToUpper(string(out)), "RUNNING") {
+			found = append(found, svc)
+		}
+	}
+	return found
+}
+
+// StopConflictingServices stops running competing DPI bypass services (zapret, GoodbyeDPI, etc.)
+// and sets them to manual start so they stop hijacking WinDivert64.sys.
+func (g *Guard) StopConflictingServices() ([]string, error) {
+	if runtime.GOOS != "windows" {
+		return nil, nil
+	}
+	svcs := detectConflictingServices()
+	var stopped []string
+	for _, svc := range svcs {
+		stopCmd := exec.Command("sc", "stop", svc)
+		stopCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		_ = stopCmd.Run()
+
+		cfgCmd := exec.Command("sc", "config", svc, "start=", "demand")
+		cfgCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		_ = cfgCmd.Run()
+		stopped = append(stopped, svc)
+	}
+	if len(stopped) > 0 {
+		time.Sleep(350 * time.Millisecond)
+	}
+	g.mu.Lock()
+	g.lastServiceScan = time.Time{}
+	g.mu.Unlock()
+	g.ScanOnce()
+	return stopped, nil
+}

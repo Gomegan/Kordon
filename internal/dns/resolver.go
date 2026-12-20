@@ -1,0 +1,515 @@
+package dns
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	TypeA     uint16 = 1
+	TypeAAAA  uint16 = 28
+	TypeHTTPS uint16 = 65
+
+	classIN uint16 = 1
+
+	svcbKeyIPv4Hint uint16 = 4
+	svcbKeyECH      uint16 = 5
+)
+
+// ResolveResult holds resolved IPs and optional ECH config from HTTPS RR (Type 65).
+type ResolveResult struct {
+	IPs        []net.IP
+	ECHConfigs []byte
+	ExpiresAt  time.Time
+	Source     string // "doh", "system", "literal"
+}
+
+// Resolver is a built-in DoH + ECH (Type 65) + IP-rotation resolver.
+// It avoids ISP DNS poisoning by connecting directly to bootstrap DoH IPs.
+type Resolver struct {
+	client    *http.Client
+	upstreams []dohUpstream
+
+	mu          sync.RWMutex
+	cache       map[string]*ResolveResult
+	badIPs      map[string]time.Time // "host|ip" -> cooldown expiry
+	sysResolver *net.Resolver
+}
+
+type dohUpstream struct {
+	name       string
+	url        string
+	serverName string
+}
+
+// NewResolver initializes a DoH resolver with direct bootstrap IP endpoints.
+func NewResolver() *Resolver {
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   2500 * time.Millisecond,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 2500 * time.Millisecond,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+
+	return &Resolver{
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   3500 * time.Millisecond,
+		},
+		upstreams: []dohUpstream{
+			// Google DoH supports EDNS Client Subnet (ECS) so game GeoDNS (Epic/Fortnite, Steam, YouTube GGC)
+			// returns the physically closest EU datacenter (e.g. Frankfurt ~60ms instead of London ~110ms)!
+			{name: "google", url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
+			{name: "quad9", url: "https://9.9.9.9/dns-query", serverName: "dns.quad9.net"},
+			{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+		},
+		cache:       make(map[string]*ResolveResult),
+		badIPs:      make(map[string]time.Time),
+		sysResolver: net.DefaultResolver,
+	}
+}
+
+// MarkIPFailed penalizes an IP for a given host so subsequent retries rotate to another CDN IP.
+func (r *Resolver) MarkIPFailed(host string, ip net.IP) {
+	if ip == nil {
+		return
+	}
+	key := strings.ToLower(host) + "|" + ip.String()
+	r.mu.Lock()
+	r.badIPs[key] = time.Now().Add(3 * time.Minute)
+	r.mu.Unlock()
+}
+
+// Resolve returns ordered healthy IPs (with penalized IPs pushed to the back) and optional ECH configs.
+func (r *Resolver) Resolve(ctx context.Context, host string, useSystemOnly bool) (*ResolveResult, error) {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return nil, errors.New("empty hostname")
+	}
+
+	if ip := net.ParseIP(host); ip != nil {
+		return &ResolveResult{
+			IPs:       []net.IP{ip},
+			ExpiresAt: time.Now().Add(24 * time.Hour),
+			Source:    "literal",
+		}, nil
+	}
+
+	if useSystemOnly {
+		return r.resolveSystem(ctx, host)
+	}
+
+	now := time.Now()
+	r.mu.RLock()
+	cached, ok := r.cache[host]
+	r.mu.RUnlock()
+	if ok && now.Before(cached.ExpiresAt) && len(cached.IPs) > 0 {
+		return r.orderIPs(host, cached), nil
+	}
+
+	res, err := r.resolveDoH(ctx, host)
+	if err != nil || len(res.IPs) == 0 {
+		// Graceful fallback to system resolver if all DoH upstreams are blocked on ISP
+		sysRes, sysErr := r.resolveSystem(ctx, host)
+		if sysErr != nil {
+			if err != nil {
+				return nil, fmt.Errorf("doh failed (%v) and system dns failed (%w)", err, sysErr)
+			}
+			return nil, sysErr
+		}
+		res = sysRes
+	}
+
+	r.mu.Lock()
+	r.cache[host] = res
+	r.mu.Unlock()
+
+	return r.orderIPs(host, res), nil
+}
+
+func (r *Resolver) orderIPs(host string, res *ResolveResult) *ResolveResult {
+	now := time.Now()
+	healthy := make([]net.IP, 0, len(res.IPs))
+	penalized := make([]net.IP, 0)
+
+	r.mu.RLock()
+	for _, ip := range res.IPs {
+		key := host + "|" + ip.String()
+		if exp, bad := r.badIPs[key]; bad && now.Before(exp) {
+			penalized = append(penalized, ip)
+		} else {
+			healthy = append(healthy, ip)
+		}
+	}
+	r.mu.RUnlock()
+
+	ordered := append(healthy, penalized...)
+	return &ResolveResult{
+		IPs:        ordered,
+		ECHConfigs: res.ECHConfigs,
+		ExpiresAt:  res.ExpiresAt,
+		Source:     res.Source,
+	}
+}
+
+func (r *Resolver) resolveSystem(ctx context.Context, host string) (*ResolveResult, error) {
+	addrs, err := r.sysResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if v4 := a.IP.To4(); v4 != nil {
+			ips = append(ips, v4)
+		}
+	}
+	if len(ips) == 0 {
+		for _, a := range addrs {
+			ips = append(ips, a.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses for %s", host)
+	}
+	return &ResolveResult{
+		IPs:       ips,
+		ExpiresAt: time.Now().Add(2 * time.Minute),
+		Source:    "system",
+	}, nil
+}
+
+var metaNoECSUpstreams = []dohUpstream{
+	// ControlD unfiltered (p0) direct bootstrap IP returns clean Meta 57.144.222.x (~24ms) instead of
+	// RKN-blackholed 31.13.0.0/16 (Google ECS) or 157.240.205.0/24 (intermittently returned by Cloudflare RU/PL POPs).
+	{name: "controld", url: "https://76.76.2.11/p0", serverName: "freedns.controld.com"},
+	{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+	{name: "cloudflare2", url: "https://1.0.0.1/dns-query", serverName: "cloudflare-dns.com"},
+	{name: "quad9", url: "https://9.9.9.9/dns-query", serverName: "dns.quad9.net"},
+	{name: "google", url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
+}
+
+var metaDomains = []string{
+	"instagram.com",
+	"cdninstagram.com",
+	"fbcdn.net",
+	"facebook.com",
+	"fb.com",
+	"fbsbx.com",
+	"threads.net",
+	"threads.com",
+	"meta.com",
+}
+
+func isMetaDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for _, dom := range metaDomains {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlackholedMetaIP detects Meta IPv4 prefixes widely TCP-SYN blackholed on Russian ISPs
+// (legacy 31.13.0.0/16 Russian/Stockholm POPs and 157.240.205.0/24 Warsaw/Moscow peering POP).
+func isBlackholedMetaIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return (v4[0] == 31 && v4[1] == 13) || (v4[0] == 157 && v4[1] == 240 && v4[2] == 205)
+}
+
+func allBlackholedMetaIPs(ips []net.IP) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if !isBlackholedMetaIP(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+// upstreamsForHost returns clean No-ECS DoH upstreams (ControlD p0 -> Cloudflare -> Quad9 -> Google)
+// for Meta properties so they resolve to reachable 57.144.x/157.240.0.x POPs instead of blackholed
+// 31.13.x / 157.240.205.x ranges, while keeping Google ECS first for games and YouTube lowest-ping GeoDNS.
+func (r *Resolver) upstreamsForHost(host string) []dohUpstream {
+	if isMetaDomain(host) {
+		return metaNoECSUpstreams
+	}
+	return r.upstreams
+}
+
+func (r *Resolver) resolveDoH(ctx context.Context, host string) (*ResolveResult, error) {
+	qA, err := encodeDNSQuery(host, TypeA)
+	if err != nil {
+		return nil, err
+	}
+	qHTTPS, err := encodeDNSQuery(host, TypeHTTPS)
+	if err != nil {
+		return nil, err
+	}
+
+	metaHost := isMetaDomain(host)
+	var fallbackRes *ResolveResult
+	var lastErr error
+	for _, up := range r.upstreamsForHost(host) {
+		respA, errA := r.doDoHPost(ctx, up.url, qA)
+		if errA != nil {
+			lastErr = errA
+			continue
+		}
+		ips, ttl, errParse := decodeDNSResponse(respA)
+		if errParse != nil {
+			lastErr = errParse
+			continue
+		}
+
+		var ech []byte
+		if respHTTPS, errH := r.doDoHPost(ctx, up.url, qHTTPS); errH == nil {
+			hintIPs, echCfg, _ := decodeHTTPSResponse(respHTTPS)
+			ech = echCfg
+			if len(ips) == 0 && len(hintIPs) > 0 {
+				ips = hintIPs
+			}
+		}
+
+		if len(ips) == 0 {
+			lastErr = fmt.Errorf("empty A record from %s for %s", up.name, host)
+			continue
+		}
+		if ttl < 60 {
+			ttl = 60
+		}
+		if ttl > 600 {
+			ttl = 600
+		}
+		res := &ResolveResult{
+			IPs:        ips,
+			ECHConfigs: ech,
+			ExpiresAt:  time.Now().Add(time.Duration(ttl) * time.Second),
+			Source:     "doh:" + up.name,
+		}
+		if metaHost && allBlackholedMetaIPs(ips) {
+			if fallbackRes == nil {
+				fallbackRes = res
+			}
+			continue
+		}
+		return res, nil
+	}
+	if fallbackRes != nil {
+		return fallbackRes, nil
+	}
+	return nil, lastErr
+}
+
+func (r *Resolver) doDoHPost(ctx context.Context, endpoint string, wireQuery []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wireQuery))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/dns-message")
+	req.Header.Set("Accept", "application/dns-message")
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("doh http status %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 16384))
+}
+
+func encodeDNSQuery(host string, qtype uint16) ([]byte, error) {
+	var buf bytes.Buffer
+	// Header: ID=0 (RFC 8484 recommends 0 for cacheability), Flags=0x0100 (RD=1), QDCOUNT=1
+	header := [12]byte{0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	buf.Write(header[:])
+
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return nil, fmt.Errorf("invalid dns label %q", label)
+		}
+		buf.WriteByte(byte(len(label)))
+		buf.WriteString(label)
+	}
+	buf.WriteByte(0)
+
+	var tail [4]byte
+	binary.BigEndian.PutUint16(tail[0:2], qtype)
+	binary.BigEndian.PutUint16(tail[2:4], classIN)
+	buf.Write(tail[:])
+	return buf.Bytes(), nil
+}
+
+func skipDNSName(msg []byte, offset int) (int, error) {
+	for {
+		if offset >= len(msg) {
+			return 0, errors.New("truncated dns name")
+		}
+		l := int(msg[offset])
+		if l == 0 {
+			return offset + 1, nil
+		}
+		if l&0xC0 == 0xC0 {
+			if offset+2 > len(msg) {
+				return 0, errors.New("truncated dns pointer")
+			}
+			return offset + 2, nil
+		}
+		offset += 1 + l
+	}
+}
+
+func decodeDNSResponse(msg []byte) ([]net.IP, uint32, error) {
+	if len(msg) < 12 {
+		return nil, 0, errors.New("truncated dns header")
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+
+	pos := 12
+	var err error
+	for i := 0; i < qdCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil {
+			return nil, 0, err
+		}
+		if pos+4 > len(msg) {
+			return nil, 0, errors.New("truncated dns question")
+		}
+		pos += 4
+	}
+
+	var ips []net.IP
+	var minTTL uint32 = 300
+	for i := 0; i < anCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil {
+			return nil, 0, err
+		}
+		if pos+10 > len(msg) {
+			return nil, 0, errors.New("truncated dns rr")
+		}
+		rrType := binary.BigEndian.Uint16(msg[pos : pos+2])
+		ttl := binary.BigEndian.Uint32(msg[pos+4 : pos+8])
+		rdLen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10
+		if pos+rdLen > len(msg) {
+			return nil, 0, errors.New("truncated dns rdata")
+		}
+		if rrType == TypeA && rdLen == 4 {
+			ip := make(net.IP, 4)
+			copy(ip, msg[pos:pos+4])
+			ips = append(ips, ip)
+			if ttl < minTTL {
+				minTTL = ttl
+			}
+		}
+		pos += rdLen
+	}
+	return ips, minTTL, nil
+}
+
+// decodeHTTPSResponse parses RFC 9460 HTTPS (Type 65) records for ECHConfigList and ipv4hint.
+func decodeHTTPSResponse(msg []byte) ([]net.IP, []byte, error) {
+	if len(msg) < 12 {
+		return nil, nil, errors.New("truncated dns header")
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+
+	pos := 12
+	var err error
+	for i := 0; i < qdCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil {
+			return nil, nil, err
+		}
+		if pos+4 > len(msg) {
+			return nil, nil, errors.New("truncated dns question")
+		}
+		pos += 4
+	}
+
+	var hintIPs []net.IP
+	var echConfig []byte
+	for i := 0; i < anCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil {
+			return nil, nil, err
+		}
+		if pos+10 > len(msg) {
+			return nil, nil, errors.New("truncated dns rr")
+		}
+		rrType := binary.BigEndian.Uint16(msg[pos : pos+2])
+		rdLen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10
+		if pos+rdLen > len(msg) {
+			return nil, nil, errors.New("truncated dns rdata")
+		}
+		rdata := msg[pos : pos+rdLen]
+		pos += rdLen
+
+		if rrType != TypeHTTPS || len(rdata) < 3 {
+			continue
+		}
+		// SvcPriority (2 bytes), skip TargetName (wire-encoded without compression)
+		rpos := 2
+		rpos, err = skipDNSName(rdata, rpos)
+		if err != nil {
+			continue
+		}
+		// SvcParams: key(2) + len(2) + value(len)
+		for rpos+4 <= len(rdata) {
+			key := binary.BigEndian.Uint16(rdata[rpos : rpos+2])
+			valLen := int(binary.BigEndian.Uint16(rdata[rpos+2 : rpos+4]))
+			rpos += 4
+			if rpos+valLen > len(rdata) {
+				break
+			}
+			val := rdata[rpos : rpos+valLen]
+			rpos += valLen
+
+			switch key {
+			case svcbKeyECH:
+				if len(echConfig) == 0 && len(val) > 0 {
+					echConfig = append([]byte(nil), val...)
+				}
+			case svcbKeyIPv4Hint:
+				for j := 0; j+4 <= len(val); j += 4 {
+					ip := make(net.IP, 4)
+					copy(ip, val[j:j+4])
+					hintIPs = append(hintIPs, ip)
+				}
+			}
+		}
+	}
+	return hintIPs, echConfig, nil
+}

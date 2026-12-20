@@ -1,0 +1,30 @@
+# Compiled outputs & release binaries
+/dist/
+/kordon.exe
+/Kordon.exe
+*.old
+*.tmp
+SHA256SUMS.txt
+
+# Local runtime state & crash-recovery backups
+kordon-profile.json
+kordon-isp-profiles.json
+kordon-dns-backup.json
+kordon-proxy-backup.json
+
+# Runtime-generated user/auto lists (excluded from embed.FS and git)
+engine/lists/kordon-auto.txt
+engine/lists/kordon-ru-exclude.txt
+engine/lists/ipset-exclude-user.txt
+engine/lists/ipset-cloudflare.txt
+engine/lists/list-exclude-user.txt
+engine/lists/list-general-user.txt
+
+# Local dev / scratch helpers
+/.agent/
+/PRODUCT.md
+/run-clean-diag.bat
+/run-clean-diag.ps1
+/start-kordon.bat
+/start-kordon.ps1
+/restore-dns.bat

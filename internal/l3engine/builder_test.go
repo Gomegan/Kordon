@@ -1,0 +1,633 @@
+package l3engine
+
+import (
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"kordon/internal/gamefilter"
+)
+
+func TestBuildWinwsArgsSynthesizesIndependentServiceProfiles(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	p.YouTubeStrategy = "fake_seqack_disorder"
+	p.DiscordStrategy = "fake_ts_sferum"
+	p.GamesStrategy = "seqovl_clean"
+	p.GeneralStrategy = "hostfakesplit_ts"
+	p.YouTubeWSMode = "ws-disorder"
+	p.DiscordVoiceMode = "boost"
+	p.GameFilterMode = "smart"
+
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists failed: %v", err)
+	}
+
+	args := BuildWinwsArgs(dir, p)
+	joined := strings.Join(args, " ")
+
+	mustContain := []string{
+		"--name=GooglevideoWS",
+		"--name=DiscordVoiceUDP",
+		"--name=DiscordTCPAndPhotos",
+		"discordapp.net",
+		"discord.media",
+		"--name=YouTubeTCP",
+		"--name=GamesSignalingTCP",
+		"epicgames.com",
+		"--name=GeneralDomainTLS",
+		"--name=GameFilterUDP",
+		"udplen:increment=32:min=1200:max=1300",
+		"hostfakesplit:host=www.google.com",
+		"seqovl=568:seqovl_pattern=tls_4pda",
+	}
+	for _, m := range mustContain {
+		if !strings.Contains(joined, m) {
+			t.Errorf("synthesized winws2 args missing expected token %q", m)
+		}
+	}
+
+	// Verify profile persistence round-trip
+	profPath := filepath.Join(dir, "profile.json")
+	if err := SaveProfile(profPath, p); err != nil {
+		t.Fatalf("SaveProfile failed: %v", err)
+	}
+	loaded := LoadProfile(profPath)
+	if loaded.DiscordStrategy != "fake_ts_sferum" || loaded.GeneralStrategy != "hostfakesplit_ts" {
+		t.Fatalf("profile reload mismatch: %+v", loaded)
+	}
+
+	// Verify all_foreign includes automatic RU exclusion and autohostlist enables --hostlist-auto
+	if !strings.Contains(joined, "kordon-ru-exclude.txt") {
+		t.Errorf("expected kordon-ru-exclude.txt in args")
+	}
+	p.CoverageMode = "autohostlist"
+	autoJoined := strings.Join(BuildWinwsArgs(dir, p), " ")
+	if !strings.Contains(autoJoined, "--hostlist-auto=") {
+		t.Errorf("expected --hostlist-auto in autohostlist mode")
+	}
+}
+
+func TestPickWinnerPrefersHigherPassThenLowerLatency(t *testing.T) {
+	scores := []ClassScore{
+		{StrategyID: "s1", Passed: 2, Total: 3, AvgLatencyMs: 50},
+		{StrategyID: "s2", Passed: 3, Total: 3, AvgLatencyMs: 220},
+		{StrategyID: "s3", Passed: 3, Total: 3, AvgLatencyMs: 95},
+	}
+	if got := pickWinner(scores, "s1"); got != "s3" {
+		t.Fatalf("expected s3 (3/3 @ 95ms), got %s", got)
+	}
+}
+
+func TestDefaultProfileZeroGameUDPInterferenceAndAI16KBProtection(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	if p.GameFilterMode != "handshake" {
+		t.Fatalf("expected default GameFilterMode=handshake (Kordon 0ms dynamic GameFilter), got %q", p.GameFilterMode)
+	}
+	if p.DiscordVoiceMode != "zero_ping" {
+		t.Fatalf("expected default DiscordVoiceMode=zero_ping (0ms kernel cutoff), got %q", p.DiscordVoiceMode)
+	}
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists failed: %v", err)
+	}
+
+	args := BuildWinwsArgs(dir, p)
+	joined := strings.Join(args, " ")
+
+	// Default "handshake" profile must NEVER route game UDP ports through winws2.exe
+	// (Kordon's dedicated Handshake-Only Dynamic GameFilter handles them with 0ms kernel cutoff!)
+	forbidden := []string{"12000-65000", "9000-9100", "--name=GameFilterUDP"}
+	for _, tok := range forbidden {
+		if strings.Contains(joined, tok) {
+			t.Errorf("default handshake profile unexpectedly intercepts game UDP in winws2 via %q", tok)
+		}
+	}
+
+	// Gemini backend domains must be in MetaAndAIQUICFallback for instant TCP fallback
+	for _, tok := range []string{"geminiweb-pa.clients6.google.com", "robinfrontend-pa.googleapis.com"} {
+		if !strings.Contains(joined, tok) {
+			t.Errorf("expected %q in MetaAndAIQUICFallback", tok)
+		}
+	}
+
+	// AI domains must NOT be in kordon-ru-exclude.txt so GeneralDomainTLS protects Azure SNI-proxy against 16KB TSPU drops
+	exclBytes, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	excl := string(exclBytes)
+	for _, aiDom := range []string{"gemini.google.com", "claude.ai", "chatgpt.com"} {
+		if strings.Contains(excl, aiDom) {
+			t.Errorf("AI domain %q must not be excluded from GeneralDomainTLS 16KB protection", aiDom)
+		}
+	}
+}
+
+func TestLimitedTailBufferCapsMemory(t *testing.T) {
+	b := &limitedTailBuffer{maxBytes: 16}
+	_, _ = b.Write([]byte("0123456789"))
+	_, _ = b.Write([]byte("abcdefghij"))
+	got := b.String()
+	if got != "456789abcdefghij" {
+		t.Fatalf("expected tail '456789abcdefghij', got %q", got)
+	}
+	_, _ = b.Write([]byte("ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+	if got := b.String(); got != "KLMNOPQRSTUVWXYZ" {
+		t.Fatalf("expected capped tail 'KLMNOPQRSTUVWXYZ', got %q", got)
+	}
+}
+
+func TestStage2AutoTTLFakedSplitQUICUpgradeAndYTQuicDrop(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	p.YouTubeStrategy = "fake_autottl_disorder"
+	p.DiscordStrategy = "fakedsplit_clean"
+	p.GeneralStrategy = "fake_autottl_disorder"
+	p.YouTubeQUICDrop = true
+
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	joined := strings.Join(BuildWinwsArgs(dir, p), " ")
+
+	mustContain := []string{
+		"quic-upgrade.lua",
+		"--lua-desync=quic_upgrade",
+		"ip_autottl=-2,3-20",
+		"fakedsplit:pos=1,sld+1,midsld+1:tcp_ts=-600000:ip6_hopbyhop:nofake4:ip_id=zero:repeats=5",
+		"youtube.com,googlevideo.com",
+	}
+	for _, tok := range mustContain {
+		if !strings.Contains(joined, tok) {
+			t.Errorf("Stage 2 args missing expected token %q", tok)
+		}
+	}
+	// DiscordVoiceUDP in boost mode must NEVER use --out-range=a (which floods ongoing STUN voice pings with fakes/udplen!)
+	pBoost := p
+	pBoost.DiscordVoiceMode = "boost"
+	boostJoined := strings.Join(BuildWinwsArgs(dir, pBoost), " ")
+	if !strings.Contains(boostJoined, "--name=DiscordVoiceUDP") || strings.Contains(boostJoined, "--out-range=a") {
+		t.Errorf("boost DiscordVoiceUDP must be present and must not contain --out-range=a")
+	}
+	// Twitch 1080p/2K unlock must add usher/gql to QUIC fallback
+	if !strings.Contains(joined, "usher.ttvnw.net,gql.twitch.tv") {
+		t.Errorf("expected usher.ttvnw.net,gql.twitch.tv in MetaAndAIQUICFallback")
+	}
+	// Zero-Ping Discord mode must omit Discord Voice ports from winws2
+	p.DiscordVoiceMode = "zero_ping"
+	zpJoined := strings.Join(BuildWinwsArgs(dir, p), " ")
+	if strings.Contains(zpJoined, "--name=DiscordVoiceUDP") || strings.Contains(zpJoined, "50000-50100") {
+		t.Errorf("zero_ping Discord mode must NOT route Discord Voice UDP through winws2")
+	}
+}
+
+func TestNormalizeHostInputAndISPProfileStore(t *testing.T) {
+	cases := map[string]string{
+		"twitch.tv":                          "twitch.tv",
+		"https://RUTRACKER.ORG/forum/123":    "rutracker.org",
+		"http://Example.com:8443/path?a=1":   "example.com",
+		"  gemini.google.com.  ":             "gemini.google.com",
+		"not a host":                         "",
+		"localhost":                          "",
+	}
+	for in, want := range cases {
+		if got := NormalizeHostInput(in); got != want {
+			t.Errorf("NormalizeHostInput(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "isp-profiles.json")
+	st := NewISPProfileStore(storePath)
+	sig := NetworkSignature{InterfaceName: "Ethernet", LocalIP: "192.168.1.5", Subnet: "192.168.1.0/24", Key: "Ethernet|192.168.1.0/24"}
+	p := DefaultProfile()
+	p.YouTubeStrategy = "fake_autottl_disorder"
+	p.DiscordStrategy = "fakedsplit_clean"
+	if err := st.Save(sig, p); err != nil {
+		t.Fatalf("ISPProfileStore.Save: %v", err)
+	}
+
+	reloaded := NewISPProfileStore(storePath)
+	ent, ok := reloaded.Lookup(sig.Key)
+	if !ok {
+		t.Fatalf("expected cached ISP entry for %q", sig.Key)
+	}
+	if ent.YouTubeStrategy != "fake_autottl_disorder" || ent.DiscordStrategy != "fakedsplit_clean" {
+		t.Fatalf("ISP entry mismatch: %+v", ent)
+	}
+}
+
+func TestDiscord32KHealthTargetAndFakePreference(t *testing.T) {
+	found := false
+	for _, tgt := range DefaultHealthTargets {
+		if tgt.Host == "discord.com" && tgt.Path == "/app" && tgt.Check32K {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected DefaultHealthTargets to contain discord.com/app with Check32K=true")
+	}
+
+	// Tie on Passed for ClassDiscord: prefer fake strategy over fake-less seqovl_clean
+	tieScores := []ClassScore{
+		{StrategyID: "seqovl_clean", Passed: 8, Total: 8, AvgLatencyMs: 90},
+		{StrategyID: "fake_ts_up", Passed: 8, Total: 8, AvgLatencyMs: 135},
+	}
+	if got := pickWinnerForClass(ClassDiscord, tieScores, "seqovl_clean"); got != "fake_ts_up" {
+		t.Fatalf("expected fake_ts_up on Discord tie, got %s", got)
+	}
+	// Reverse order must produce the same result
+	revTieScores := []ClassScore{
+		{StrategyID: "fake_ts_up", Passed: 8, Total: 8, AvgLatencyMs: 135},
+		{StrategyID: "seqovl_clean", Passed: 8, Total: 8, AvgLatencyMs: 90},
+	}
+	if got := pickWinnerForClass(ClassDiscord, revTieScores, "seqovl_clean"); got != "fake_ts_up" {
+		t.Fatalf("expected fake_ts_up on reversed Discord tie, got %s", got)
+	}
+
+	// Strictly higher Passed still wins even for seqovl_clean
+	higherPassScores := []ClassScore{
+		{StrategyID: "fake_ts_up", Passed: 6, Total: 8, AvgLatencyMs: 135},
+		{StrategyID: "seqovl_clean", Passed: 8, Total: 8, AvgLatencyMs: 90},
+	}
+	if got := pickWinnerForClass(ClassDiscord, higherPassScores, "fake_ts_up"); got != "seqovl_clean" {
+		t.Fatalf("expected seqovl_clean when Passed is strictly higher (8/8 vs 6/8), got %s", got)
+	}
+
+	// Non-Discord class still prefers lowest latency on ties
+	if got := pickWinnerForClass(ClassYouTube, tieScores, "fake_ts_up"); got != "seqovl_clean" {
+		t.Fatalf("expected seqovl_clean (lowest latency) on ClassYouTube tie, got %s", got)
+	}
+}
+
+func TestSeamlessProfileChangeDetection(t *testing.T) {
+	base := DefaultProfile()
+	activeOpts := gameFilterOptionsForProfile(base)
+
+	// Adding an excluded domain (e.g. Telegram proxy host) must restart winws2 ONLY, never GameFilter/ECMP.
+	withExcl := base
+	withExcl.ExcludeDomains = append([]string(nil), base.ExcludeDomains...)
+	withExcl.ExcludeDomains = append(withExcl.ExcludeDomains, "top.fastprx.top")
+	if !winwsProfileChanged(base, withExcl) {
+		t.Errorf("expected winwsProfileChanged=true when ExcludeDomains changes")
+	}
+	if gameFilterSyncNeeded(activeOpts, true, withExcl) {
+		t.Errorf("expected gameFilterSyncNeeded=false when only ExcludeDomains changes")
+	}
+
+	// Changing DiscordStrategy / AIUnlockEnabled / TwitchUnlockEnabled must NOT restart GameFilter/ECMP.
+	for name, mutate := range map[string]func(*Profile){
+		"DiscordStrategy":     func(p *Profile) { p.DiscordStrategy = "fake_sochi_disorder" },
+		"AIUnlockEnabled":     func(p *Profile) { p.AIUnlockEnabled = !p.AIUnlockEnabled },
+		"TwitchUnlockEnabled": func(p *Profile) { p.TwitchUnlockEnabled = !p.TwitchUnlockEnabled },
+	} {
+		next := base
+		mutate(&next)
+		if !winwsProfileChanged(base, next) {
+			t.Errorf("%s: expected winwsProfileChanged=true", name)
+		}
+		if gameFilterSyncNeeded(activeOpts, true, next) {
+			t.Errorf("%s: expected gameFilterSyncNeeded=false", name)
+		}
+	}
+
+	// Toggling WatchdogEnabled / AntiCheatAuto / SynthOnStartup requires ZERO restarts.
+	for name, mutate := range map[string]func(*Profile){
+		"WatchdogEnabled": func(p *Profile) { p.WatchdogEnabled = !p.WatchdogEnabled },
+		"AntiCheatAuto":   func(p *Profile) { p.AntiCheatAuto = !p.AntiCheatAuto },
+		"SynthOnStartup":  func(p *Profile) { p.SynthOnStartup = !p.SynthOnStartup },
+	} {
+		next := base
+		mutate(&next)
+		if winwsProfileChanged(base, next) {
+			t.Errorf("%s: expected winwsProfileChanged=false", name)
+		}
+		if gameFilterSyncNeeded(activeOpts, true, next) {
+			t.Errorf("%s: expected gameFilterSyncNeeded=false", name)
+		}
+	}
+
+	// Toggling DiscordECMPDisabled restarts ONLY GameFilter/ECMP, not winws2.
+	ecmpToggle := base
+	ecmpToggle.DiscordECMPDisabled = !base.DiscordECMPDisabled
+	if winwsProfileChanged(base, ecmpToggle) {
+		t.Errorf("DiscordECMPDisabled: expected winwsProfileChanged=false")
+	}
+	if !gameFilterSyncNeeded(activeOpts, true, ecmpToggle) {
+		t.Errorf("DiscordECMPDisabled: expected gameFilterSyncNeeded=true")
+	}
+
+	// Changing GameFilterMode or DiscordVoiceMode must sync BOTH winws2 and GameFilter.
+	for name, mutate := range map[string]func(*Profile){
+		"GameFilterMode":   func(p *Profile) { p.GameFilterMode = "off" },
+		"DiscordVoiceMode": func(p *Profile) { p.DiscordVoiceMode = "boost" },
+	} {
+		next := base
+		mutate(&next)
+		if !winwsProfileChanged(base, next) {
+			t.Errorf("%s: expected winwsProfileChanged=true", name)
+		}
+		if !gameFilterSyncNeeded(activeOpts, true, next) {
+			t.Errorf("%s: expected gameFilterSyncNeeded=true", name)
+		}
+	}
+
+	// If GameFilter is not currently running while profile wants it running, sync is required.
+	if !gameFilterSyncNeeded(activeOpts, false, base) {
+		t.Errorf("expected gameFilterSyncNeeded=true when gfRunning=false and wantRun=true")
+	}
+}
+
+func TestDNSBackupNetshTargetAndDiscordQUICRules(t *testing.T) {
+	bIdx := &DNSBackup{InterfaceIndex: 14, InterfaceAlias: "Беспроводная сеть"}
+	if got := bIdx.netshTarget(); got != "14" {
+		t.Fatalf("expected numeric InterfaceIndex '14', got %q", got)
+	}
+	bAlias := &DNSBackup{InterfaceIndex: 0, InterfaceAlias: "Ethernet"}
+	if got := bAlias.netshTarget(); got != "Ethernet" {
+		t.Fatalf("expected fallback InterfaceAlias 'Ethernet', got %q", got)
+	}
+
+	dir := t.TempDir()
+	p := DefaultProfile()
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	args := BuildWinwsArgs(dir, p)
+
+	var discordRule, quicFallbackRule string
+	for _, a := range args {
+		if strings.HasPrefix(a, "--hostlist-domains=") {
+			if strings.Contains(a, "discordapp.net") && strings.Contains(a, "discordstatus.com") {
+				discordRule = a
+			}
+			if strings.Contains(a, "instagram.com") && strings.Contains(a, "cdninstagram.com") {
+				quicFallbackRule = a
+			}
+		}
+	}
+	for _, dom := range []string{"discord-attachments-uploads-prd.storage.googleapis.com", "attachments.discordapp.net"} {
+		if !strings.Contains(discordRule, dom) {
+			t.Errorf("DiscordTCPAndPhotos missing %q (got: %s)", dom, discordRule)
+		}
+	}
+	for _, dom := range []string{"discord.com", "cdn.discordapp.com", "media.discordapp.net", "discord-attachments-uploads-prd.storage.googleapis.com", "x.com", "twitter.com", "twimg.com", "vidiq.com"} {
+		if !strings.Contains(quicFallbackRule, dom) {
+			t.Errorf("MetaAndAIQUICFallback missing %q (got: %s)", dom, quicFallbackRule)
+		}
+	}
+}
+
+func TestStage1WinDivertFiltersCompile(t *testing.T) {
+	dllPath := filepath.Join("..", "..", "engine", "bin", "WinDivert.dll")
+	if _, err := os.Stat(dllPath); err != nil {
+		t.Skipf("WinDivert.dll not found: %v", err)
+	}
+	if err := gamefilter.CompileFilter(dllPath, MainWinwsRawFilter); err != nil {
+		t.Fatalf("MainWinwsRawFilter failed WinDivert compile: %v (filter=%s)", err, MainWinwsRawFilter)
+	}
+	if err := gamefilter.CompileFilter(dllPath, ProbeWinwsRawFilter); err != nil {
+		t.Fatalf("ProbeWinwsRawFilter failed WinDivert compile: %v (filter=%s)", err, ProbeWinwsRawFilter)
+	}
+}
+
+func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	p.YouTubeStrategy = "fake_clone_autottl"
+	p.DiscordStrategy = "fake_clone_md5"
+	p.CloudflareStrategy = "fakeddisorder_ts"
+	p.GeneralStrategy = "fake_rst_disorder"
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+
+	// Verify ipset-cloudflare.txt and Steam CDN exclusions exist
+	cfBytes, err := os.ReadFile(filepath.Join(dir, "lists", "ipset-cloudflare.txt"))
+	if err != nil || !strings.Contains(string(cfBytes), "104.16.0.0/13") || !strings.Contains(string(cfBytes), "2606:4700::/32") {
+		t.Fatalf("invalid ipset-cloudflare.txt: err=%v len=%d", err, len(cfBytes))
+	}
+	exclBytes, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	for _, dom := range []string{"steampipe.akamaized.net", "steamcontent.com", "fastly.steamstatic.com"} {
+		if !strings.Contains(string(exclBytes), dom) {
+			t.Errorf("kordon-ru-exclude.txt missing Steam CDN %q", dom)
+		}
+	}
+
+	args := BuildWinwsArgs(dir, p)
+	joined := strings.Join(args, " ")
+	for _, tok := range []string{
+		"--wf-raw-filter=" + MainWinwsRawFilter,
+		"kordon-brain.lua",
+		"--lua-desync=kordon_rstdrop",
+		"--lua-desync=kordon_circular:fails=2:retrans=2:window=45:key=discord",
+		"--lua-desync=kordon_circular:fails=2:retrans=2:window=45:key=cloudflare",
+		"--name=CloudflareCDN",
+		"ipset-cloudflare.txt",
+		":kstrat=1",
+		"tls_client_hello_clone:blob=kclone",
+		"tcp_md5",
+		"ip_ttl=6",
+		"ip6_hopbyhop",
+		"fakeddisorder:",
+		"rst:tcp_md5",
+	} {
+		if !strings.Contains(joined, tok) {
+			t.Errorf("Stage 1 BuildWinwsArgs missing token %q", tok)
+		}
+	}
+
+	// Verify GooglevideoWS does NOT contain kordon_rstdrop or kordon_circular
+	wsIdx := strings.Index(joined, "--name=GooglevideoWS")
+	if wsIdx < 0 {
+		t.Fatalf("missing GooglevideoWS block")
+	}
+	wsEnd := strings.Index(joined[wsIdx:], "--new")
+	wsBlock := joined[wsIdx : wsIdx+wsEnd]
+	if strings.Contains(wsBlock, "kordon_rstdrop") || strings.Contains(wsBlock, "kordon_circular") {
+		t.Errorf("GooglevideoWS must NOT include kordon_rstdrop/kordon_circular: %s", wsBlock)
+	}
+
+	// Verify DiscordTCPAndPhotos precedes CloudflareCDN so Discord keeps its dedicated strategy
+	dcIdx := strings.Index(joined, "--name=DiscordTCPAndPhotos")
+	cfIdx := strings.Index(joined, "--name=CloudflareCDN")
+	genIdx := strings.Index(joined, "--name=GeneralDomainTLS")
+	if !(dcIdx > 0 && dcIdx < cfIdx && cfIdx < genIdx) {
+		t.Errorf("invalid class order: dc=%d cf=%d gen=%d", dcIdx, cfIdx, genIdx)
+	}
+
+	// Verify DisableAntiDropECH opt-out omits brain hooks cleanly
+	pOff := p
+	pOff.DisableAntiDropECH = true
+	offJoined := strings.Join(BuildWinwsArgs(dir, pOff), " ")
+	if strings.Contains(offJoined, "kordon_rstdrop") || strings.Contains(offJoined, "kordon_circular") {
+		t.Errorf("DisableAntiDropECH=true must omit kordon_rstdrop/kordon_circular")
+	}
+
+	// Verify BuildProbeWinwsArgs slot bounds
+	probeArgs, slotMap := BuildProbeWinwsArgs(dir, Catalog)
+	pJoined := strings.Join(probeArgs, " ")
+	if !strings.Contains(pJoined, "--wf-raw-filter="+ProbeWinwsRawFilter) || !strings.Contains(pJoined, "--wf-dup-check=0") {
+		t.Errorf("probe args missing expected filter/dup-check flags")
+	}
+	if slotMap["direct_none"] != 0 {
+		t.Errorf("expected direct_none slot=0, got %d", slotMap["direct_none"])
+	}
+	nonDirect := 0
+	for _, spec := range Catalog {
+		if spec.ID == "direct_none" {
+			continue
+		}
+		nonDirect++
+		slot, ok := slotMap[spec.ID]
+		if !ok || slot < 1 {
+			t.Fatalf("missing/invalid probe slot for %s: %d (ok=%v)", spec.ID, slot, ok)
+		}
+		maxPort := ProbePortBase + slot*ProbePortStride + ProbePortStride - 1
+		if maxPort > ProbePortMax {
+			t.Fatalf("slot %d for %s exceeds ProbePortMax (%d > %d)", slot, spec.ID, maxPort, ProbePortMax)
+		}
+	}
+	if nonDirect != 13 {
+		t.Errorf("expected 13 non-direct strategies, got %d", nonDirect)
+	}
+
+	// Verify pickTopForClass returns Top-3 distinct ranked winners, prefers multi-fake over hostfakesplit/seqovl on CF/Discord ties, and skips 0-passed fallbacks
+	scores := []ClassScore{
+		{StrategyID: "s_dead", Passed: 0, Total: 4, AvgLatencyMs: 0},
+		{StrategyID: "seqovl_clean", Passed: 4, Total: 4, AvgLatencyMs: 80},
+		{StrategyID: "hostfakesplit_ts", Passed: 4, Total: 4, AvgLatencyMs: 75},
+		{StrategyID: "fake_ts_up", Passed: 4, Total: 4, AvgLatencyMs: 120},
+		{StrategyID: "fake_clone_md5", Passed: 4, Total: 4, AvgLatencyMs: 100},
+		{StrategyID: "fake_badsum_disorder", Passed: 2, Total: 4, AvgLatencyMs: 90},
+	}
+	cfTop := pickTopForClass(ClassCloudflare, scores, "fake_ts_sferum", 3)
+	if len(cfTop) != 3 || cfTop[0] != "fake_clone_md5" || cfTop[1] != "fake_ts_up" || cfTop[2] != "hostfakesplit_ts" {
+		t.Fatalf("unexpected Cloudflare Top-3 ranking: %v", cfTop)
+	}
+
+	// Verify pickTopForClass strictly prefers direct_none for ClassGames on Passed ties (zero interference when unblocked!)
+	gameScoresTie := []ClassScore{
+		{StrategyID: "fake_ts_sferum", Passed: 6, Total: 6, AvgLatencyMs: 246},
+		{StrategyID: "direct_none", Passed: 6, Total: 6, AvgLatencyMs: 308},
+	}
+	if gmTie := pickTopForClass(ClassGames, gameScoresTie, "direct_none", 3); len(gmTie) == 0 || gmTie[0] != "direct_none" {
+		t.Fatalf("expected direct_none to win ClassGames on 6/6 tie, got %v", gmTie)
+	}
+	gameScoresBlocked := []ClassScore{
+		{StrategyID: "fake_ts_sferum", Passed: 6, Total: 6, AvgLatencyMs: 246},
+		{StrategyID: "direct_none", Passed: 2, Total: 6, AvgLatencyMs: 120},
+	}
+	if gmBlk := pickTopForClass(ClassGames, gameScoresBlocked, "direct_none", 3); len(gmBlk) == 0 || gmBlk[0] != "fake_ts_sferum" {
+		t.Fatalf("expected fake_ts_sferum to beat direct_none when Games are blocked (6/6 vs 2/6), got %v", gmBlk)
+	}
+
+	// Verify winwsProfileChanged tracks new Stage 1 fields without disturbing GameFilter
+	activeOpts := gameFilterOptionsForProfile(p)
+	pCF := p
+	pCF.CloudflareStrategy = "fake_ts_sferum"
+	if !winwsProfileChanged(p, pCF) || gameFilterSyncNeeded(activeOpts, true, pCF) {
+		t.Errorf("CloudflareStrategy change should restart winws2 ONLY")
+	}
+	pBrain := p
+	pBrain.DisableAntiDropECH = true
+	if !winwsProfileChanged(p, pBrain) || gameFilterSyncNeeded(activeOpts, true, pBrain) {
+		t.Errorf("DisableAntiDropECH change should restart winws2 ONLY")
+	}
+	pFB := p
+	pFB.FallbackStrategies = map[ServiceClass][]string{ClassGeneral: {"fake_clone_md5"}}
+	if !winwsProfileChanged(p, pFB) || gameFilterSyncNeeded(activeOpts, true, pFB) {
+		t.Errorf("FallbackStrategies change should restart winws2 ONLY")
+	}
+
+	// Verify EffectiveQUICDropDomains includes AI + Twitch + custom user domain without duplicates
+	p.QUICDropDomains = []string{"slow-site.com", "INSTAGRAM.COM"}
+	qdoms := EffectiveQUICDropDomains(p)
+	seen := make(map[string]bool)
+	for _, d := range qdoms {
+		if seen[d] {
+			t.Errorf("duplicate domain in EffectiveQUICDropDomains: %q", d)
+		}
+		seen[d] = true
+	}
+	if !seen["slow-site.com"] || !seen["instagram.com"] || !seen["usher.ttvnw.net"] || !seen["claude.ai"] {
+		t.Errorf("EffectiveQUICDropDomains missing expected entries: %v", qdoms)
+	}
+
+	// Verify x.com is routed under ClassCloudflare in DefaultHealthTargets and Site Doctor matches x.com + api.x.com
+	foundXInCF := false
+	for _, tgt := range DefaultHealthTargets {
+		if tgt.Host == "x.com" {
+			if tgt.Class != ClassCloudflare {
+				t.Errorf("expected x.com in ClassCloudflare, got %s", tgt.Class)
+			}
+			foundXInCF = true
+		}
+	}
+	if !foundXInCF {
+		t.Errorf("expected x.com in DefaultHealthTargets")
+	}
+	if !isHostInDomainList("x.com", qdoms) || !isHostInDomainList("api.x.com", qdoms) || isHostInDomainList("notx.com", qdoms) {
+		t.Errorf("unexpected isHostInDomainList behavior for x.com")
+	}
+
+	// Verify Discord CDN/Media, X.com, and Instagram all enforce Check32K=true with real >24-128KB paths
+	want32K := map[string]string{
+		"cdn.discordapp.com":   "/assets/og_img_discord_home.png",
+		"media.discordapp.net": "/assets/og_img_discord_home.png",
+		"x.com":                "/home",
+		"www.instagram.com":    "/",
+	}
+	found32K := make(map[string]bool)
+	for _, tgt := range DefaultHealthTargets {
+		if wantPath, ok := want32K[tgt.Host]; ok {
+			if !tgt.Check32K || tgt.Path != wantPath {
+				t.Errorf("target %s must have Check32K=true and Path=%q (got Check32K=%v Path=%q)", tgt.Host, wantPath, tgt.Check32K, tgt.Path)
+			}
+			found32K[tgt.Host] = true
+		}
+	}
+	for host := range want32K {
+		if !found32K[host] {
+			t.Errorf("DefaultHealthTargets missing %s", host)
+		}
+	}
+
+	// Verify Watchdog stale failure reset (a 24-minute-old pre-match fail must NOT count as consecutive!)
+	base := time.Date(2026, 12, 20, 13, 13, 49, 0, time.UTC)
+	if watchdogFailStale(base, base.Add(4*time.Minute), 4*time.Minute) {
+		t.Errorf("expected 4m gap to still count as consecutive")
+	}
+	if !watchdogFailStale(base, base.Add(24*time.Minute), 4*time.Minute) {
+		t.Errorf("expected 24m gap across a game session to be treated as stale and reset")
+	}
+
+	// Verify Stage 2 Cloudflare IP detection, host classification & OpenWrt/Keenetic nfqws2 router export
+	if !IsCloudflareIP(net.ParseIP("162.159.140.229")) || !IsCloudflareIP(net.ParseIP("172.66.0.227")) {
+		t.Errorf("expected Cloudflare IPs to match IsCloudflareIP")
+	}
+	if IsCloudflareIP(net.ParseIP("57.144.222.34")) || IsCloudflareIP(net.ParseIP("142.251.151.4")) {
+		t.Errorf("expected non-Cloudflare IPs not to match IsCloudflareIP")
+	}
+	if classifyHostForStrategy("www.youtube.com", net.ParseIP("142.251.151.4")) != ClassYouTube ||
+		classifyHostForStrategy("cdn.discordapp.com", net.ParseIP("162.159.133.233")) != ClassDiscord ||
+		classifyHostForStrategy("x.com", net.ParseIP("172.66.0.227")) != ClassCloudflare ||
+		classifyHostForStrategy("www.instagram.com", net.ParseIP("57.144.222.34")) != ClassGeneral {
+		t.Errorf("unexpected classifyHostForStrategy classification")
+	}
+	rExp := BuildRouterExport(p)
+	if !strings.Contains(rExp.Config, "NFQWS2_OPT=") || !strings.Contains(rExp.Config, "--lua-desync=") {
+		t.Errorf("router export missing NFQWS2_OPT or --lua-desync: %s", rExp.Config)
+	}
+	if strings.Contains(rExp.Config, "--wf-") {
+		t.Errorf("router export must not contain Windows-only --wf- flags: %s", rExp.Config)
+	}
+}

@@ -1,0 +1,482 @@
+package dns
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"testing"
+	"time"
+)
+
+func TestEncodeAndDecodeARecord(t *testing.T) {
+	q, err := encodeDNSQuery("www.youtube.com", TypeA)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery failed: %v", err)
+	}
+	if len(q) < 12 {
+		t.Fatalf("query too short: %d", len(q))
+	}
+
+	// Build a synthetic DNS response copying the question and adding an A record with pointer compression (0xC0 0x0C)
+	var resp bytes.Buffer
+	resp.Write(q)
+	raw := resp.Bytes()
+	binary.BigEndian.PutUint16(raw[6:8], 1) // ANCOUNT = 1
+
+	var ans bytes.Buffer
+	ans.Write(raw)
+	ans.Write([]byte{0xC0, 0x0C})             // Name pointer to offset 12
+	ans.Write([]byte{0x00, 0x01})             // Type A
+	ans.Write([]byte{0x00, 0x01})             // Class IN
+	ans.Write([]byte{0x00, 0x00, 0x00, 0x78}) // TTL = 120
+	ans.Write([]byte{0x00, 0x04})             // RDLENGTH = 4
+	ans.Write([]byte{142, 250, 185, 78})      // IP
+
+	ips, ttl, err := decodeDNSResponse(ans.Bytes())
+	if err != nil {
+		t.Fatalf("decodeDNSResponse failed: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(net.IPv4(142, 250, 185, 78)) {
+		t.Fatalf("unexpected IPs: %v", ips)
+	}
+	if ttl != 120 {
+		t.Fatalf("expected TTL 120, got %d", ttl)
+	}
+}
+
+func TestDecodeHTTPSRecordECH(t *testing.T) {
+	q, err := encodeDNSQuery("cloudflare.com", TypeHTTPS)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery failed: %v", err)
+	}
+	raw := append([]byte(nil), q...)
+	binary.BigEndian.PutUint16(raw[6:8], 1) // ANCOUNT = 1
+
+	fakeECH := []byte{0x00, 0x05, 0xFE, 0x0D, 0x01, 0x02, 0x03}
+	var rdata bytes.Buffer
+	rdata.Write([]byte{0x00, 0x01})       // SvcPriority = 1
+	rdata.WriteByte(0x00)                 // TargetName = "."
+	rdata.Write([]byte{0x00, 0x04})       // key = ipv4hint (4)
+	rdata.Write([]byte{0x00, 0x04})       // len = 4
+	rdata.Write([]byte{104, 16, 132, 229})
+	rdata.Write([]byte{0x00, 0x05})       // key = ech (5)
+	var b2 [2]byte
+	binary.BigEndian.PutUint16(b2[:], uint16(len(fakeECH)))
+	rdata.Write(b2[:])
+	rdata.Write(fakeECH)
+
+	var ans bytes.Buffer
+	ans.Write(raw)
+	ans.Write([]byte{0xC0, 0x0C})
+	ans.Write([]byte{0x00, 0x41}) // Type HTTPS (65)
+	ans.Write([]byte{0x00, 0x01}) // Class IN
+	ans.Write([]byte{0x00, 0x00, 0x01, 0x2C})
+	binary.BigEndian.PutUint16(b2[:], uint16(rdata.Len()))
+	ans.Write(b2[:])
+	ans.Write(rdata.Bytes())
+
+	ips, ech, err := decodeHTTPSResponse(ans.Bytes())
+	if err != nil {
+		t.Fatalf("decodeHTTPSResponse failed: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(net.IPv4(104, 16, 132, 229)) {
+		t.Fatalf("unexpected ipv4hint: %v", ips)
+	}
+	if !bytes.Equal(ech, fakeECH) {
+		t.Fatalf("unexpected ECH config: got %x want %x", ech, fakeECH)
+	}
+}
+
+func TestIsAIDomainCoversGeminiAndClaudeBackends(t *testing.T) {
+	shouldMatch := []string{
+		"gemini.google.com",
+		"geminiweb-pa.clients6.google.com",
+		"robinfrontend-pa.googleapis.com",
+		"proactivebackend-pa.googleapis.com",
+		"assistant-s3-pa.googleapis.com",
+		"abc123.scf.usercontent.goog",
+		"claude.ai",
+		"platform.claude.com",
+		"claude.site",
+		"1ecc4ece-96d1-4a15-8780-25f9a60963a9.frame.claudeusercontent.com",
+		"chatgpt.com",
+		"sora.com",
+		"auth.openai.com",
+	}
+	for _, h := range shouldMatch {
+		if !isAIDomain(h) {
+			t.Errorf("expected isAIDomain(%q) == true", h)
+		}
+	}
+	shouldNotMatch := []string{
+		"dns.malw.link",
+		"www.google.com",
+		"www.youtube.com",
+		"discord.com",
+		"vk.com",
+	}
+	for _, h := range shouldNotMatch {
+		if isAIDomain(h) {
+			t.Errorf("expected isAIDomain(%q) == false", h)
+		}
+	}
+}
+
+func TestLocalServerDNSCacheAndAIFlush(t *testing.T) {
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	q, err := encodeDNSQuery("gemini.google.com", TypeA)
+	if err != nil {
+		t.Fatalf("encode query: %v", err)
+	}
+	// Construct a NOERROR response with TTL=120
+	resp := append([]byte(nil), q...)
+	resp[2] = 0x81
+	resp[3] = 0x80 // NOERROR
+	binary.BigEndian.PutUint16(resp[6:8], 1)
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04, 109, 120, 187, 249)
+
+	srv.putCached("gemini.google.com", TypeA, resp, true)
+
+	got, hit := srv.getCached("gemini.google.com", TypeA, 0xAB, 0xCD)
+	if !hit {
+		t.Fatalf("expected DNS cache hit")
+	}
+	if got[0] != 0xAB || got[1] != 0xCD {
+		t.Fatalf("expected rewritten txID 0xABCD, got %x%x", got[0], got[1])
+	}
+
+	// Switching AIUnlock must flush AI cache entries immediately
+	srv.SetAIUnlock(false)
+	if _, stillHit := srv.getCached("gemini.google.com", TypeA, 0x11, 0x22); stillHit {
+		t.Fatalf("expected AI DNS cache to be flushed after SetAIUnlock toggle")
+	}
+
+	// Fallback direct entries for Twitch/AI must be capped to 15s and flushed even if marked isAI=false
+	srv.putCachedTTL("gql.twitch.tv", TypeA, resp, false, 15)
+	srv.cacheMu.RLock()
+	ent := srv.cache[dnsCacheKey{qname: "gql.twitch.tv", qtype: TypeA}]
+	srv.cacheMu.RUnlock()
+	if rem := time.Until(ent.expiresAt); rem <= 0 || rem > 16*time.Second {
+		t.Fatalf("expected fallback Twitch TTL capped at <=15s, got %v", rem)
+	}
+	srv.flushAICache()
+	if _, stillHit := srv.getCached("gql.twitch.tv", TypeA, 0x33, 0x44); stillHit {
+		t.Fatalf("expected flushAICache to purge Twitch fallback entry even when isAI=false")
+	}
+}
+
+func TestTwitchManifestDomainAndEmptyNOERROR(t *testing.T) {
+	if !isTwitchManifestDomain("usher.ttvnw.net") || !isTwitchManifestDomain("gql.twitch.tv") {
+		t.Fatalf("expected usher.ttvnw.net and gql.twitch.tv to match")
+	}
+	for _, direct := range []string{"www.twitch.tv", "video-weaver.arn03.hls.ttvnw.net", "video-edge-123.fra02.abs.hls.ttvnw.net", "static-cdn.jtvnw.net"} {
+		if isTwitchManifestDomain(direct) {
+			t.Fatalf("video/web domain %q must stay direct (not matched as manifest)", direct)
+		}
+	}
+
+	q, err := encodeDNSQuery("usher.ttvnw.net", TypeHTTPS)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery: %v", err)
+	}
+	q[0], q[1] = 0x55, 0xAA
+	empty := buildEmptyNOERROR(q)
+	if len(empty) != len(q) {
+		t.Fatalf("unexpected empty NOERROR len: got %d want %d", len(empty), len(q))
+	}
+	if empty[0] != 0x55 || empty[1] != 0xAA || empty[2] != 0x81 || empty[3] != 0x80 {
+		t.Fatalf("unexpected DNS header bytes: %x", empty[:4])
+	}
+	if an := binary.BigEndian.Uint16(empty[6:8]); an != 0 {
+		t.Fatalf("expected ANCOUNT=0, got %d", an)
+	}
+}
+
+func TestBuildSingleAResponseAndTCP53Server(t *testing.T) {
+	q, err := encodeDNSQuery("claude.ai", TypeA)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery: %v", err)
+	}
+	q[0], q[1] = 0x12, 0x34
+
+	pinned := net.IPv4(109, 120, 187, 249)
+	resp := buildSingleAResponse(q, pinned, 120)
+	if resp == nil {
+		t.Fatalf("buildSingleAResponse returned nil")
+	}
+	if resp[0] != 0x12 || resp[1] != 0x34 {
+		t.Fatalf("txID mismatch: %x", resp[:2])
+	}
+	ips, ttl, err := decodeDNSResponse(resp)
+	if err != nil {
+		t.Fatalf("decodeDNSResponse: %v", err)
+	}
+	if len(ips) != 1 || !ips[0].Equal(pinned) || ttl != 120 {
+		t.Fatalf("unexpected decoded answer: ips=%v ttl=%d", ips, ttl)
+	}
+
+	// Verify live TCP-53 2-byte length-prefixed framing against LocalServer using cached entry
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.putCached("cached.example.com", TypeA, func() []byte {
+		cq, _ := encodeDNSQuery("cached.example.com", TypeA)
+		return buildSingleAResponse(cq, net.IPv4(1, 2, 3, 4), 90)
+	}(), false)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp4: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go srv.serveTCPListener(ctx, ln)
+
+	conn, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial tcp53: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	tcpQ, _ := encodeDNSQuery("cached.example.com", TypeA)
+	tcpQ[0], tcpQ[1] = 0xAB, 0xCD
+	var lbuf [2]byte
+	binary.BigEndian.PutUint16(lbuf[:], uint16(len(tcpQ)))
+	_, _ = conn.Write(lbuf[:])
+	_, _ = conn.Write(tcpQ)
+
+	if _, err := io.ReadFull(conn, lbuf[:]); err != nil {
+		t.Fatalf("read tcp53 len: %v", err)
+	}
+	rLen := int(binary.BigEndian.Uint16(lbuf[:]))
+	got := make([]byte, rLen)
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("read tcp53 body: %v", err)
+	}
+	if got[0] != 0xAB || got[1] != 0xCD {
+		t.Fatalf("tcp53 txID mismatch: %x", got[:2])
+	}
+	gIPs, _, err := decodeDNSResponse(got)
+	if err != nil || len(gIPs) != 1 || !gIPs[0].Equal(net.IPv4(1, 2, 3, 4)) {
+		t.Fatalf("unexpected tcp53 answer: ips=%v err=%v", gIPs, err)
+	}
+}
+
+func TestSanitizeHTTPSResponseAndIPv6Guard(t *testing.T) {
+	// Construct a real RFC 9460 Type 65 HTTPS reply with compression pointer 0xC00C,
+	// alpn=h3,h2, ipv4hint=104.16.132.229, ech=<48 bytes>, ipv6hint=2606:4700::1,
+	// a second compressed Answer RR (TypeA), and an EDNS0 OPT record in Additional.
+	q, err := encodeDNSQuery("example.com", TypeHTTPS)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery: %v", err)
+	}
+	q[0], q[1] = 0x77, 0x88
+	q[2], q[3] = 0x81, 0x80 // QR=1, RD=1, RA=1, NOERROR
+	binary.BigEndian.PutUint16(q[6:8], 2)   // ANCOUNT = 2
+	binary.BigEndian.PutUint16(q[8:10], 0)  // NSCOUNT = 0
+	binary.BigEndian.PutUint16(q[10:12], 1) // ARCOUNT = 1 (EDNS0 OPT)
+
+	var rdata []byte
+	rdata = append(rdata, 0x00, 0x01, 0x00) // priority=1, target="."
+	// key=1 (alpn): "\x02h3\x02h2"
+	alpnVal := []byte{2, 'h', '3', 2, 'h', '2'}
+	rdata = append(rdata, 0x00, 0x01, 0x00, byte(len(alpnVal)))
+	rdata = append(rdata, alpnVal...)
+	// key=4 (ipv4hint): 104.16.132.229
+	rdata = append(rdata, 0x00, 0x04, 0x00, 0x04, 104, 16, 132, 229)
+	// key=5 (ech): 48 bytes
+	echVal := make([]byte, 48)
+	for i := range echVal {
+		echVal[i] = byte(i + 1)
+	}
+	rdata = append(rdata, 0x00, 0x05, 0x00, byte(len(echVal)))
+	rdata = append(rdata, echVal...)
+	// key=6 (ipv6hint): 2606:4700::1
+	v6 := net.ParseIP("2606:4700::1").To16()
+	rdata = append(rdata, 0x00, 0x06, 0x00, 0x10)
+	rdata = append(rdata, v6...)
+
+	msg := append([]byte(nil), q...)
+	// Answer 1: compressed owner 0xC00C, TypeHTTPS, IN, TTL=300
+	msg = append(msg, 0xC0, 0x0C, 0x00, byte(TypeHTTPS), 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, byte(len(rdata)>>8), byte(len(rdata)))
+	msg = append(msg, rdata...)
+	// Answer 2: compressed owner 0xC00C, TypeA, IN, TTL=60, 1.2.3.4
+	msg = append(msg, 0xC0, 0x0C, 0x00, byte(TypeA), 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 1, 2, 3, 4)
+	// Additional: EDNS0 OPT (root name 0x00, type 41, UDP 1232, TTL=0, rdlen=0)
+	msg = append(msg, 0x00, 0x00, 41, 0x04, 0xD0, 0, 0, 0, 0, 0, 0)
+
+	// 1. stripECH=true, stripH3=false -> ECH gone, alpn keeps h3+h2, ipv4hint & A & OPT preserved
+	sanECH, changed := SanitizeHTTPSResponse(msg, true, false)
+	if !changed {
+		t.Fatalf("expected SanitizeHTTPSResponse(stripECH=true) to modify packet")
+	}
+	hints, echAfter, derr := decodeHTTPSResponse(sanECH)
+	if derr != nil {
+		t.Fatalf("decodeHTTPSResponse(sanECH): %v", derr)
+	}
+	if len(echAfter) != 0 {
+		t.Fatalf("expected ECH removed, got %d bytes", len(echAfter))
+	}
+	if len(hints) != 1 || !hints[0].Equal(net.IPv4(104, 16, 132, 229)) {
+		t.Fatalf("expected ipv4hint preserved, got %v", hints)
+	}
+	ips, _, aerr := decodeDNSResponse(sanECH)
+	if aerr != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(1, 2, 3, 4)) {
+		t.Fatalf("expected compressed second RR (TypeA 1.2.3.4) intact, got ips=%v err=%v", ips, aerr)
+	}
+	if ar := binary.BigEndian.Uint16(sanECH[10:12]); ar != 1 {
+		t.Fatalf("expected EDNS0 OPT preserved (ARCOUNT=1), got %d", ar)
+	}
+
+	// Running again with stripECH=true, stripH3=false must be a no-op
+	if _, changed2 := SanitizeHTTPSResponse(sanECH, true, false); changed2 {
+		t.Fatalf("expected second SanitizeHTTPSResponse(stripECH=true, stripH3=false) to be no-op")
+	}
+
+	// 2. stripECH=true, stripH3=true -> both ECH and h3 removed, h2 stays!
+	sanBoth, changedBoth := SanitizeHTTPSResponse(msg, true, true)
+	if !changedBoth {
+		t.Fatalf("expected stripECH+stripH3 to modify packet")
+	}
+	if _, echB, _ := decodeHTTPSResponse(sanBoth); len(echB) != 0 {
+		t.Fatalf("expected ECH removed in sanBoth")
+	}
+	if bytes.Contains(sanBoth, []byte{2, 'h', '3'}) || !bytes.Contains(sanBoth, []byte{2, 'h', '2'}) {
+		t.Fatalf("expected h3 stripped and h2 retained in sanBoth")
+	}
+
+	// 3. Test QUIC drop domain matching + IPv6-Guard foreign AAAA suppression
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.SetQUICDropDomains([]string{"instagram.com", "x.com"})
+	if !srv.isQUICDropDomain("www.instagram.com") || !srv.isQUICDropDomain("x.com") || srv.isQUICDropDomain("notx.com") {
+		t.Fatalf("unexpected isQUICDropDomain matching behavior")
+	}
+	srv.ipv6SuppressForeign.Store(true)
+	qAAAAForeign, _ := encodeDNSQuery("discord.com", TypeAAAA)
+	qAAAAForeign[0], qAAAAForeign[1] = 0x22, 0x33
+	if resp, ok := srv.resolveWireQuery(context.Background(), qAAAAForeign); !ok || binary.BigEndian.Uint16(resp[6:8]) != 0 || resp[0] != 0x22 {
+		t.Fatalf("expected foreign AAAA suppressed with empty NOERROR while IPv6-Guard active (ok=%v)", ok)
+	}
+	// Verify SetAntiDropECH(false) flushes cache and stops foreign AAAA suppression
+	srv.SetAntiDropECH(false)
+	srv.putCached("example.com", TypeHTTPS, sanECH, false)
+	srv.SetAntiDropECH(true)
+	if _, hit := srv.getCached("example.com", TypeHTTPS, 1, 2); hit {
+		t.Fatalf("expected cache flushed when SetAntiDropECH toggled")
+	}
+}
+
+func TestMetaNoECSUpstreamsAvoidBlackholedRUIPs(t *testing.T) {
+	r := NewResolver()
+	for _, host := range []string{"www.instagram.com", "static.cdninstagram.com", "scontent.cdninstagram.com", "www.facebook.com", "www.threads.net", "fb.com"} {
+		if !isMetaDomain(host) {
+			t.Errorf("expected isMetaDomain(%q)=true", host)
+		}
+		ups := r.upstreamsForHost(host)
+		if len(ups) < 5 || ups[0].url != "https://76.76.2.11/p0" || ups[1].url != "https://1.1.1.1/dns-query" || ups[2].url != "https://1.0.0.1/dns-query" || ups[3].url != "https://9.9.9.9/dns-query" || ups[4].url != "https://8.8.8.8/dns-query" {
+			t.Errorf("unexpected Meta upstreams for %q: %+v", host, ups)
+		}
+	}
+	for _, host := range []string{"www.youtube.com", "account-public-service-prod.ol.epicgames.com", "discord.com", "notinstagram.com"} {
+		if isMetaDomain(host) {
+			t.Errorf("expected isMetaDomain(%q)=false", host)
+		}
+		ups := r.upstreamsForHost(host)
+		if len(ups) == 0 || ups[0].url != "https://8.8.8.8/dns-query" {
+			t.Errorf("expected Google ECS first for non-Meta %q, got %+v", host, ups)
+		}
+	}
+
+	// Verify blackholed Meta IP detection (31.13.0.0/16 & 157.240.205.0/24) vs reachable POPs (57.144.x, 157.240.0.x)
+	for _, bad := range []string{"31.13.72.174", "31.13.64.52", "157.240.205.174", "157.240.205.63"} {
+		if !isBlackholedMetaIP(net.ParseIP(bad)) {
+			t.Errorf("expected isBlackholedMetaIP(%s)=true", bad)
+		}
+	}
+	for _, good := range []string{"57.144.222.34", "57.145.22.34", "157.240.0.174", "157.240.225.35"} {
+		if isBlackholedMetaIP(net.ParseIP(good)) {
+			t.Errorf("expected isBlackholedMetaIP(%s)=false", good)
+		}
+	}
+	if !allBlackholedMetaIPs([]net.IP{net.ParseIP("157.240.205.174"), net.ParseIP("31.13.72.174")}) {
+		t.Errorf("expected allBlackholedMetaIPs=true when all IPs are blackholed")
+	}
+	if allBlackholedMetaIPs([]net.IP{net.ParseIP("157.240.205.174"), net.ParseIP("57.144.222.34")}) {
+		t.Errorf("expected allBlackholedMetaIPs=false when a clean IP is present")
+	}
+}
+
+func TestGoogleSorryDetectionAndGeminiSplitPinning(t *testing.T) {
+	// 1. /sorry/ redirect (302) must be rejected
+	r302Sorry := &http.Response{
+		StatusCode: http.StatusFound,
+		Header:     http.Header{"Location": {"https://www.google.com/sorry/index?continue=https://gemini.google.com/app&q=abc"}},
+	}
+	if !isGoogleSorryOrRateLimited(r302Sorry, nil) {
+		t.Fatalf("expected 302 /sorry/index redirect to be detected as rate-limited")
+	}
+	// 2. HTTP 429 must be rejected
+	if !isGoogleSorryOrRateLimited(&http.Response{StatusCode: http.StatusTooManyRequests}, nil) {
+		t.Fatalf("expected HTTP 429 to be detected as rate-limited")
+	}
+	// 3. Body containing unusual traffic warning must be rejected
+	if !isGoogleSorryOrRateLimited(&http.Response{StatusCode: http.StatusOK}, []byte("Our systems have detected unusual traffic from your computer network.")) {
+		t.Fatalf("expected unusual traffic body to be detected")
+	}
+	// 4. Normal 200 OK and normal accounts.google.com 302 must be accepted
+	if isGoogleSorryOrRateLimited(&http.Response{StatusCode: http.StatusOK}, []byte("<html>Gemini</html>")) {
+		t.Fatalf("normal 200 OK must not be flagged as /sorry/")
+	}
+	r302Auth := &http.Response{
+		StatusCode: http.StatusFound,
+		Header:     http.Header{"Location": {"https://accounts.google.com/ServiceLogin"}},
+	}
+	if isGoogleSorryOrRateLimited(r302Auth, nil) {
+		t.Fatalf("normal accounts.google.com 302 must not be flagged as /sorry/")
+	}
+
+	// 5. Verify split-proxy pinning routes Gemini chat hosts -> geminiProxyIP and keeps claude.ai on aiStatus.ProxyIP
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.setActiveAI("https://dns.magicdns.ru/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "magicdns.ru + xbox-dns.ru",
+		ProxyIP:  "109.120.187.249",
+	}, "188.68.214.151", "xbox-dns.ru")
+
+	for _, host := range []string{"gemini.google.com", "geminiweb-pa.clients6.google.com"} {
+		q, _ := encodeDNSQuery(host, TypeA)
+		q[0], q[1] = 0x44, 0x55
+		resp, ok := srv.resolveWireQuery(context.Background(), q)
+		if !ok {
+			t.Fatalf("expected split-pinned response for %s", host)
+		}
+		ips, _, err := decodeDNSResponse(resp)
+		if err != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(188, 68, 214, 151)) {
+			t.Fatalf("expected %s -> 188.68.214.151, got ips=%v err=%v", host, ips, err)
+		}
+		// TypeHTTPS for split-pinned Gemini must return empty NOERROR
+		qH, _ := encodeDNSQuery(host, TypeHTTPS)
+		if hResp, hOK := srv.resolveWireQuery(context.Background(), qH); !hOK || binary.BigEndian.Uint16(hResp[6:8]) != 0 {
+			t.Fatalf("expected empty NOERROR for %s HTTPS RR", host)
+		}
+	}
+
+	// Verify candidate reordering rotates away from active provider
+	reordered := reorderAICandidates(aiSmartDoHCandidates, "magicdns.ru + xbox-dns.ru")
+	if len(reordered) != len(aiSmartDoHCandidates) || reordered[0].Name == "magicdns.ru" || reordered[len(reordered)-1].Name != "magicdns.ru" {
+		t.Fatalf("unexpected candidate reorder: %+v", reordered)
+	}
+	// Verify claude.ai is NOT treated as a Gemini chat domain
+	if isGeminiChatDomain("claude.ai") || isGeminiChatDomain("chatgpt.com") {
+		t.Fatalf("claude.ai/chatgpt.com must not match isGeminiChatDomain")
+	}
+	// Verify 0.0.0.0 guard helper and split label preservation on non-empty main+gemini
+	if !srv.aiStatus.Checked || srv.aiStatus.ProxyIP != "109.120.187.249" {
+		t.Fatalf("expected main AI proxy IP preserved at 109.120.187.249, got %+v", srv.aiStatus)
+	}
+}

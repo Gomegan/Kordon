@@ -1,0 +1,1817 @@
+package dns
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type aiUpstreamCandidate struct {
+	Name string
+	URL  string
+}
+
+// Ordered pool of free public AI Smart-DoH (SNI-proxy) providers.
+// Kordon probes each candidate end-to-end (DoH resolution + live TLS/HTTP to the returned SNI-proxy IP!)
+// so a dead SNI proxy like dns.malw.link's 48.102.233.174 is automatically skipped.
+var aiSmartDoHCandidates = []aiUpstreamCandidate{
+	{Name: "magicdns.ru", URL: "https://dns.magicdns.ru/dns-query"},
+	{Name: "geodema.love", URL: "https://dns.geodema.love/dns-query"},
+	{Name: "dagami.ru", URL: "https://dns.dagami.ru/dns-query"},
+	{Name: "malw.link", URL: "https://dns.malw.link/dns-query"},
+	{Name: "malw.link-cf", URL: "https://5u35p8m9i7.cloudflare-gateway.com/dns-query"},
+}
+
+// Ordered pool of free public Twitch manifest Smart-DoH (SNI-proxy) providers.
+// Routes ONLY usher.ttvnw.net & gql.twitch.tv through a foreign-exit TLS SNI proxy (ZERO MITM,
+// ZERO OAuth token exposure!) so Twitch unlocks 1080p60/1440p60 while 100% of actual video segments
+// (video-weaver/video-edge) stream directly from the user's ISP at full speed!
+var twitchSmartDoHCandidates = []aiUpstreamCandidate{
+	{Name: "xbox-dns.ru", URL: "https://xbox-dns.ru/dns-query"},
+	{Name: "malw.link", URL: "https://dns.malw.link/dns-query"},
+	{Name: "malw.link-cf", URL: "https://5u35p8m9i7.cloudflare-gateway.com/dns-query"},
+}
+
+var twitchUDPFallbacks = []string{
+	"111.88.96.54:53",
+	"111.88.96.55:53",
+}
+
+// AIProviderStatus describes the currently selected live AI or Twitch Smart-DoH provider for Web UI.
+type AIProviderStatus struct {
+	Enabled  bool   `json:"enabled"`
+	Checked  bool   `json:"checked"`
+	Provider string `json:"provider,omitempty"`
+	ProxyIP  string `json:"proxy_ip,omitempty"`
+	PingMs   int64  `json:"ping_ms,omitempty"`
+}
+
+// AIServiceCheck reports the live reachability of one AI platform through the active Smart-DoH SNI proxy.
+type AIServiceCheck struct {
+	Name       string `json:"name"`
+	Host       string `json:"host"`
+	OK         bool   `json:"ok"`
+	ProxyIP    string `json:"proxy_ip,omitempty"`
+	PingMs     int64  `json:"ping_ms"`
+	HTTPStatus int    `json:"http_status,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// CheckAIServices tests Gemini, Claude, and ChatGPT individually through the currently active Smart-DoH upstream.
+func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
+	targets := []struct {
+		name string
+		host string
+		path string
+	}{
+		{"Google Gemini", "gemini.google.com", "/app"},
+		{"Anthropic Claude", "claude.ai", "/"},
+		{"OpenAI ChatGPT", "chatgpt.com", "/"},
+	}
+
+	s.aiMu.RLock()
+	activeURL := s.aiActiveURL
+	mainPinned := strings.TrimSpace(s.aiStatus.ProxyIP)
+	geminiPinned := strings.TrimSpace(s.geminiProxyIP)
+	s.aiMu.RUnlock()
+
+	results := make([]AIServiceCheck, len(targets))
+	var wg sync.WaitGroup
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, name, host, path string) {
+			defer wg.Done()
+			chk := AIServiceCheck{Name: name, Host: host}
+			if !s.aiUnlock.Load() || (activeURL == "" && mainPinned == "" && geminiPinned == "") {
+				chk.Error = "AI Unlock выключен или нет живого SNI-прокси"
+				results[idx] = chk
+				return
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
+			defer cancel()
+
+			var ip net.IP
+			if host == "gemini.google.com" && geminiPinned != "" {
+				ip = net.ParseIP(geminiPinned).To4()
+			} else if mainPinned != "" {
+				ip = net.ParseIP(mainPinned).To4()
+			}
+			if ip == nil || ip.IsUnspecified() {
+				if activeURL == "" {
+					chk.Error = "нет живого SNI-прокси"
+					results[idx] = chk
+					return
+				}
+				qA, err := encodeDNSQuery(host, TypeA)
+				if err != nil {
+					chk.Error = err.Error()
+					results[idx] = chk
+					return
+				}
+				respWire, err := s.Resolver.doDoHPost(pCtx, activeURL, qA)
+				if err != nil {
+					chk.Error = "DoH: " + err.Error()
+					results[idx] = chk
+					return
+				}
+				ips, _, err := decodeDNSResponse(respWire)
+				if err != nil || len(ips) == 0 {
+					chk.Error = "пустой DNS-ответ"
+					results[idx] = chk
+					return
+				}
+				ip = ips[0].To4()
+			}
+			if ip == nil || ip.IsUnspecified() {
+				chk.Error = "заблокированный IP (0.0.0.0)"
+				results[idx] = chk
+				return
+			}
+			chk.ProxyIP = ip.String()
+			start := time.Now()
+			client := &http.Client{
+				Timeout: 4 * time.Second,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+				Transport: &http.Transport{
+					ForceAttemptHTTP2: true,
+					TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
+					DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+						return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+					},
+				},
+			}
+			req, _ := http.NewRequestWithContext(pCtx, http.MethodGet, "https://"+host+path, nil)
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+			resp, err := client.Do(req)
+			if err != nil {
+				chk.Error = err.Error()
+				results[idx] = chk
+				return
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+			chk.PingMs = time.Since(start).Milliseconds()
+			chk.HTTPStatus = resp.StatusCode
+			if isGoogleSorryOrRateLimited(resp, body) {
+				chk.OK = false
+				chk.Error = "Google /sorry/ (прокси перегружен — нажмите «Сменить ИИ-прокси»)"
+			} else if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+				chk.OK = true
+			} else {
+				chk.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
+			}
+			results[idx] = chk
+		}(i, t.name, t.host, t.path)
+	}
+	wg.Wait()
+	return results
+}
+
+const (
+	maxDNSCacheEntries   = 4096
+	maxConcurrentQueries = 64
+)
+
+type dnsCacheKey struct {
+	qname string
+	qtype uint16
+}
+
+type dnsCacheEntry struct {
+	wire      []byte
+	expiresAt time.Time
+	isAI      bool
+}
+
+// LocalServer is a high-speed caching local UDP DNS server (127.0.0.1:53 + [::1]:53) that forwards:
+// - Russian/local domains -> Yandex DNS (77.88.8.8) for fastest RU CDN routing
+// - AI services (Gemini, Claude, ChatGPT, Grok, Copilot) -> Auto-verified live Smart-DoH SNI-proxy when AIUnlock is enabled
+// - All other foreign domains -> DoH (Google ECS / Quad9 / Cloudflare) to defeat ISP DNS poisoning
+type LocalServer struct {
+	ListenAddr     string
+	ListenAddrV6   string
+	Resolver       *Resolver
+	IsBusy         func() bool   // optional callback (e.g. Synthesizer.IsSynthesizing) to avoid AI probing mid-synthesis
+	IsGameRunning  func() string // optional callback returning active game name so periodic DNS probes stay silent mid-match
+	OnCacheFlushed func()        // optional hook (e.g. FlushWindowsDNS) fired when AI/Twitch DNS routes change
+	ruUpstream     string
+	aiUnlock       atomic.Bool
+
+	aiMu           sync.RWMutex
+	aiActiveURL    string
+	aiStatus       AIProviderStatus
+	geminiProxyIP  string
+	geminiProvider string
+	aiConsecFails  int
+	aiRefreshing   atomic.Bool
+
+	twitchUnlock      atomic.Bool
+	twitchMu          sync.RWMutex
+	twitchActiveURL   string
+	twitchStatus      AIProviderStatus
+	twitchConsecFails int
+	twitchRefreshing  atomic.Bool
+
+	cacheMu sync.RWMutex
+	cache   map[dnsCacheKey]dnsCacheEntry
+	sem     chan struct{}
+
+	antiDropECH         atomic.Bool
+	ipv6SuppressForeign atomic.Bool
+	quicDropMu          sync.RWMutex
+	quicDropSet         map[string]struct{}
+}
+
+// NewLocalServer creates a caching local DNS server bound to listenAddr (typically "127.0.0.1:53")
+// and best-effort IPv6 loopback "[::1]:53".
+func NewLocalServer(listenAddr string, resolver *Resolver) *LocalServer {
+	s := &LocalServer{
+		ListenAddr:   listenAddr,
+		ListenAddrV6: "[::1]:53",
+		Resolver:     resolver,
+		ruUpstream:   "77.88.8.8:53",
+		aiActiveURL:  aiSmartDoHCandidates[0].URL, // magicdns.ru live default until end-to-end probe completes
+		aiStatus: AIProviderStatus{
+			Enabled:  true,
+			Provider: aiSmartDoHCandidates[0].Name,
+		},
+		twitchActiveURL: twitchSmartDoHCandidates[0].URL, // xbox-dns.ru live default until end-to-end probe completes
+		twitchStatus: AIProviderStatus{
+			Enabled:  true,
+			Provider: twitchSmartDoHCandidates[0].Name,
+		},
+		cache: make(map[dnsCacheKey]dnsCacheEntry, 256),
+		sem:   make(chan struct{}, maxConcurrentQueries),
+	}
+	s.aiUnlock.Store(true)
+	s.twitchUnlock.Store(true)
+	s.antiDropECH.Store(true)
+	return s
+}
+
+// SetAntiDropECH toggles RFC 9460 HTTPS ECH/H3 sanitization and foreign IPv6-Guard suppression.
+func (s *LocalServer) SetAntiDropECH(enabled bool) {
+	if s == nil {
+		return
+	}
+	prev := s.antiDropECH.Swap(enabled)
+	if prev != enabled {
+		s.flushAllCache()
+	}
+}
+
+// SetQUICDropDomains sets the normalized set of domains whose HTTPS RR "h3" ALPN tokens
+// are stripped in DNS so browsers switch to TCP 443 in 0 ms without waiting for QUIC drops.
+func (s *LocalServer) SetQUICDropDomains(domains []string) {
+	if s == nil {
+		return
+	}
+	next := make(map[string]struct{}, len(domains))
+	for _, d := range domains {
+		norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		if norm != "" {
+			next[norm] = struct{}{}
+		}
+	}
+	s.quicDropMu.Lock()
+	changed := len(next) != len(s.quicDropSet)
+	if !changed {
+		for k := range next {
+			if _, ok := s.quicDropSet[k]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
+	s.quicDropSet = next
+	s.quicDropMu.Unlock()
+	if changed {
+		s.flushAllCache()
+	}
+}
+
+func (s *LocalServer) isQUICDropDomain(host string) bool {
+	if s == nil || host == "" {
+		return false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	s.quicDropMu.RLock()
+	defer s.quicDropMu.RUnlock()
+	if len(s.quicDropSet) == 0 {
+		return false
+	}
+	for dom := range s.quicDropSet {
+		if host == dom || strings.HasSuffix(host, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+// IPv6GuardActive reports whether foreign AAAA suppression is currently active due to blocked/broken IPv6.
+func (s *LocalServer) IPv6GuardActive() bool {
+	if s == nil {
+		return false
+	}
+	return s.ipv6SuppressForeign.Load()
+}
+
+// ProbeIPv6Health checks whether the host has global IPv6 connectivity that works for foreign TLS endpoints.
+// If global IPv6 exists on the adapter but foreign IPv6 TLS fails/times out while IPv4 succeeds,
+// foreign AAAA records are cleanly suppressed (keeping .ru IPv6 untouched) to avoid Happy Eyeballs stalls.
+func (s *LocalServer) ProbeIPv6Health(ctx context.Context) {
+	if s == nil || !hasGlobalIPv6Addr() {
+		if s != nil {
+			s.ipv6SuppressForeign.Store(false)
+		}
+		return
+	}
+
+	probeV6 := func(addr, sni string) bool {
+		dctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer cancel()
+		conn, err := (&net.Dialer{Timeout: 1400 * time.Millisecond}).DialContext(dctx, "tcp6", addr)
+		if err != nil {
+			return false
+		}
+		defer conn.Close()
+		tc := tls.Client(conn, &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12})
+		_ = conn.SetDeadline(time.Now().Add(1400 * time.Millisecond))
+		return tc.HandshakeContext(dctx) == nil
+	}
+	probeV4 := func(addr, sni string) bool {
+		dctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		defer cancel()
+		conn, err := (&net.Dialer{Timeout: 1400 * time.Millisecond}).DialContext(dctx, "tcp4", addr)
+		if err != nil {
+			return false
+		}
+		defer conn.Close()
+		tc := tls.Client(conn, &tls.Config{ServerName: sni, MinVersion: tls.VersionTLS12})
+		_ = conn.SetDeadline(time.Now().Add(1400 * time.Millisecond))
+		return tc.HandshakeContext(dctx) == nil
+	}
+
+	v6OK := probeV6("[2606:4700:4700::1111]:443", "cloudflare-dns.com") || probeV6("[2001:4860:4860::8888]:443", "dns.google")
+	if v6OK {
+		prev := s.ipv6SuppressForeign.Swap(false)
+		if prev {
+			s.flushAllCache()
+		}
+		return
+	}
+	v4OK := probeV4("1.1.1.1:443", "cloudflare-dns.com") || probeV4("8.8.8.8:443", "dns.google")
+	if v4OK {
+		prev := s.ipv6SuppressForeign.Swap(true)
+		if !prev {
+			log.Printf("[dns] IPv6-Guard: обнаружен нестабильный/блокируемый IPv6 на зарубежных сайтах — зарубежные AAAA переведены на IPv4 (.ru IPv6 сохранён)")
+			s.flushAllCache()
+		}
+	}
+}
+
+func hasGlobalIPv6Addr() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipn, ok := a.(*net.IPNet)
+			if !ok || ipn.IP == nil || ipn.IP.To4() != nil {
+				continue
+			}
+			if ipn.IP.IsGlobalUnicast() && !ipn.IP.IsPrivate() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SetAIUnlock toggles Smart-DoH routing for geo-blocked AI services (Gemini, Claude, ChatGPT)
+// and flushes cached AI DNS records so the browser immediately picks up the new routing.
+func (s *LocalServer) SetAIUnlock(enabled bool) {
+	if s == nil {
+		return
+	}
+	prev := s.aiUnlock.Swap(enabled)
+	s.aiMu.Lock()
+	s.aiStatus.Enabled = enabled
+	s.aiMu.Unlock()
+	if prev != enabled {
+		s.flushAICache()
+	}
+}
+
+// SetTwitchUnlock toggles Smart-DoH 1080p/1440p (2K) manifest routing for Twitch (usher.ttvnw.net + gql.twitch.tv).
+func (s *LocalServer) SetTwitchUnlock(enabled bool) {
+	if s == nil {
+		return
+	}
+	prev := s.twitchUnlock.Swap(enabled)
+	s.twitchMu.Lock()
+	s.twitchStatus.Enabled = enabled
+	s.twitchMu.Unlock()
+	if prev != enabled {
+		s.flushAICache()
+	}
+}
+
+// ActiveTwitchStatus returns the currently selected live Twitch 1080p/1440p Smart-DoH SNI-proxy status.
+func (s *LocalServer) ActiveTwitchStatus() AIProviderStatus {
+	if s == nil {
+		return AIProviderStatus{}
+	}
+	s.twitchMu.RLock()
+	defer s.twitchMu.RUnlock()
+	st := s.twitchStatus
+	st.Enabled = s.twitchUnlock.Load()
+	return st
+}
+
+// RefreshTwitchUpstream probes Twitch manifest Smart-DoH candidates end-to-end (verifying the returned
+// SNI proxy is NOT a direct Fastly/AWS IP and responds cleanly to TLS on gql.twitch.tv).
+func (s *LocalServer) RefreshTwitchUpstream(ctx context.Context) {
+	if s == nil || !s.twitchUnlock.Load() {
+		return
+	}
+	if !s.twitchRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.twitchRefreshing.Store(false)
+
+	for _, cand := range twitchSmartDoHCandidates {
+		if ctx.Err() != nil {
+			return
+		}
+		ip, latMs, reason, ok := s.probeTwitchUpstream(ctx, cand.URL)
+		if ok {
+			s.setActiveTwitch(cand.URL, AIProviderStatus{
+				Enabled:  s.twitchUnlock.Load(),
+				Checked:  true,
+				Provider: cand.Name,
+				ProxyIP:  ip,
+				PingMs:   latMs,
+			})
+			log.Printf("[dns] Twitch 1080p/2K: выбран живой SNI-прокси %s (%s, %d ms) для usher/gql (видео идёт напрямую)", cand.Name, ip, latMs)
+			return
+		}
+		log.Printf("[dns] Twitch 1080p/2K: кандидат %s пропущен (%s)", cand.Name, reason)
+	}
+
+	// Fallback: probe xbox-dns.ru direct UDP resolver (111.88.96.54:53) in case DoH is blocked on ISP
+	for _, udpAddr := range twitchUDPFallbacks {
+		if ctx.Err() != nil {
+			return
+		}
+		ip, latMs, reason, ok := s.probeTwitchUDP(ctx, udpAddr)
+		if ok {
+			s.setActiveTwitch("udp://"+udpAddr, AIProviderStatus{
+				Enabled:  s.twitchUnlock.Load(),
+				Checked:  true,
+				Provider: "xbox-dns-udp",
+				ProxyIP:  ip,
+				PingMs:   latMs,
+			})
+			log.Printf("[dns] Twitch 1080p/2K: выбран живой UDP-резолвер %s -> SNI-прокси %s (%d ms)", udpAddr, ip, latMs)
+			return
+		}
+		log.Printf("[dns] Twitch 1080p/2K: UDP %s пропущен (%s)", udpAddr, reason)
+	}
+
+	s.setActiveTwitch("", AIProviderStatus{
+		Enabled: s.twitchUnlock.Load(),
+		Checked: true,
+	})
+	log.Printf("[dns] Twitch 1080p/2K: SNI-прокси временно недоступны — используется обычный DoH")
+}
+
+func (s *LocalServer) setActiveTwitch(url string, st AIProviderStatus) {
+	s.twitchMu.Lock()
+	changed := s.twitchActiveURL != url || s.twitchStatus.ProxyIP != st.ProxyIP
+	s.twitchActiveURL = url
+	s.twitchStatus = st
+	s.twitchConsecFails = 0
+	s.twitchMu.Unlock()
+	if changed {
+		s.flushAICache()
+	}
+}
+
+// RefreshTwitchUpstreamPeriodic checks the currently pinned Twitch SNI-proxy IP directly and
+// only triggers a full provider failover after 2 consecutive failures (pausing during active games).
+func (s *LocalServer) RefreshTwitchUpstreamPeriodic(ctx context.Context) {
+	if s == nil || !s.twitchUnlock.Load() {
+		return
+	}
+	if s.IsBusy != nil && s.IsBusy() {
+		return
+	}
+	if s.IsGameRunning != nil && s.IsGameRunning() != "" {
+		return
+	}
+
+	s.twitchMu.RLock()
+	activeURL := s.twitchActiveURL
+	proxyIP := s.twitchStatus.ProxyIP
+	s.twitchMu.RUnlock()
+
+	if activeURL != "" && proxyIP != "" {
+		if ip := net.ParseIP(proxyIP).To4(); ip != nil {
+			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			_, latMs, _, ok := s.verifyTwitchProxyIP(pCtx, ip)
+			cancel()
+			if ok {
+				s.twitchMu.Lock()
+				s.twitchConsecFails = 0
+				s.twitchStatus.PingMs = latMs
+				s.twitchStatus.Checked = true
+				s.twitchMu.Unlock()
+				return
+			}
+			s.twitchMu.Lock()
+			s.twitchConsecFails++
+			fails := s.twitchConsecFails
+			s.twitchMu.Unlock()
+			if fails < 2 {
+				return
+			}
+		}
+	}
+	s.RefreshTwitchUpstream(ctx)
+}
+
+func (s *LocalServer) probeTwitchUpstream(ctx context.Context, dohURL string) (string, int64, string, bool) {
+	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	qA, err := encodeDNSQuery("gql.twitch.tv", TypeA)
+	if err != nil {
+		return "", 0, err.Error(), false
+	}
+	respWire, err := s.Resolver.doDoHPost(pCtx, dohURL, qA)
+	if err != nil {
+		return "", 0, "DoH: " + err.Error(), false
+	}
+	ips, _, err := decodeDNSResponse(respWire)
+	if err != nil || len(ips) == 0 {
+		return "", 0, "пустой A-ответ", false
+	}
+	return s.verifyTwitchProxyIP(pCtx, ips[0].To4())
+}
+
+func (s *LocalServer) probeTwitchUDP(ctx context.Context, udpAddr string) (string, int64, string, bool) {
+	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	qA, err := encodeDNSQuery("gql.twitch.tv", TypeA)
+	if err != nil {
+		return "", 0, err.Error(), false
+	}
+	respWire, err := forwardRawUDP(qA, udpAddr)
+	if err != nil {
+		return "", 0, "UDP: " + err.Error(), false
+	}
+	ips, _, err := decodeDNSResponse(respWire)
+	if err != nil || len(ips) == 0 {
+		return "", 0, "пустой A-ответ", false
+	}
+	return s.verifyTwitchProxyIP(pCtx, ips[0].To4())
+}
+
+func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (string, int64, string, bool) {
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+		return "", 0, fmt.Sprintf("некорректный IP %v", ip), false
+	}
+	// Ignore direct Fastly/Twitch IPs (151.101.*, 146.75.*) which are not SNI proxies
+	if (ip[0] == 151 && ip[1] == 101) || (ip[0] == 146 && ip[1] == 75) {
+		return "", 0, fmt.Sprintf("прямой Fastly IP %s (не прокси)", ip), false
+	}
+
+	start := time.Now()
+	client := &http.Client{
+		Timeout: 6500 * time.Millisecond,
+		Transport: &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "gql.twitch.tv"},
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+			},
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://gql.twitch.tv/gql", nil)
+	if err != nil {
+		return "", 0, err.Error(), false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, fmt.Sprintf("TLS %s: %v", ip, err), false
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+		return ip.String(), time.Since(start).Milliseconds(), "", true
+	}
+	return "", 0, fmt.Sprintf("HTTP %d от %s", resp.StatusCode, ip), false
+}
+
+// ActiveAIStatus returns the currently selected live AI Smart-DoH SNI-proxy status.
+func (s *LocalServer) ActiveAIStatus() AIProviderStatus {
+	if s == nil {
+		return AIProviderStatus{}
+	}
+	s.aiMu.RLock()
+	defer s.aiMu.RUnlock()
+	st := s.aiStatus
+	st.Enabled = s.aiUnlock.Load()
+	return st
+}
+
+// RefreshAIUpstream probes all configured AI Smart-DoH candidates end-to-end (rejecting Google /sorry/
+// redirects and HTTP 429 rate-limits!) and activates the first healthy SNI proxy (with optional Gemini split-pinning).
+func (s *LocalServer) RefreshAIUpstream(ctx context.Context) {
+	s.refreshAIInternal(ctx, false)
+}
+
+// RotateAIUpstream actively rotates away from the currently pinned AI/Gemini SNI-proxy IP(s).
+func (s *LocalServer) RotateAIUpstream(ctx context.Context) {
+	s.refreshAIInternal(ctx, true)
+}
+
+func reorderAICandidates(cands []aiUpstreamCandidate, activeProvider string) []aiUpstreamCandidate {
+	if activeProvider == "" || len(cands) <= 1 {
+		return cands
+	}
+	base := strings.TrimSpace(strings.TrimSuffix(activeProvider, " (ChatGPT)"))
+	if idx := strings.Index(base, "+"); idx > 0 {
+		base = strings.TrimSpace(base[:idx])
+	}
+	start := -1
+	for i, c := range cands {
+		if c.Name == base {
+			start = (i + 1) % len(cands)
+			break
+		}
+	}
+	if start <= 0 {
+		return cands
+	}
+	out := make([]aiUpstreamCandidate, 0, len(cands))
+	out = append(out, cands[start:]...)
+	out = append(out, cands[:start]...)
+	return out
+}
+
+func (s *LocalServer) dohSupportsClaude(ctx context.Context, dohURL string) bool {
+	pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	qA, err := encodeDNSQuery("claude.ai", TypeA)
+	if err != nil {
+		return false
+	}
+	respWire, err := s.Resolver.doDoHPost(pCtx, dohURL, qA)
+	if err != nil {
+		return false
+	}
+	ips, _, err := decodeDNSResponse(respWire)
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	ip := ips[0].To4()
+	return ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsPrivate()
+}
+
+type aiProbeCandidateResult struct {
+	cand  aiUpstreamCandidate
+	ip    string
+	latMs int64
+	ok    bool
+}
+
+func (s *LocalServer) pickFirstParallelAI(ctx context.Context, cands []aiUpstreamCandidate, host, path, avoidIP string, requireClaude bool) (aiProbeCandidateResult, bool) {
+	if len(cands) == 0 {
+		return aiProbeCandidateResult{}, false
+	}
+	res := make([]aiProbeCandidateResult, len(cands))
+	var wg sync.WaitGroup
+	for i, cand := range cands {
+		wg.Add(1)
+		go func(idx int, c aiUpstreamCandidate) {
+			defer wg.Done()
+			if ctx.Err() != nil {
+				return
+			}
+			ip, latMs, ok := s.probeAIUpstream(ctx, c.URL, host, path, avoidIP)
+			if ok && requireClaude && !s.dohSupportsClaude(ctx, c.URL) {
+				ok = false
+			}
+			if ok {
+				res[idx] = aiProbeCandidateResult{cand: c, ip: ip, latMs: latMs, ok: true}
+			}
+		}(i, cand)
+	}
+	wg.Wait()
+	for _, r := range res {
+		if r.ok {
+			return r, true
+		}
+	}
+	return aiProbeCandidateResult{}, false
+}
+
+func (s *LocalServer) refreshAIInternal(ctx context.Context, rotate bool) {
+	if s == nil || !s.aiUnlock.Load() {
+		return
+	}
+	if !s.aiRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.aiRefreshing.Store(false)
+
+	s.aiMu.RLock()
+	curProvider := s.aiStatus.Provider
+	avoidIP := ""
+	avoidGeminiIP := ""
+	if rotate {
+		avoidIP = strings.TrimSpace(s.aiStatus.ProxyIP)
+		avoidGeminiIP = strings.TrimSpace(s.geminiProxyIP)
+	}
+	s.aiMu.RUnlock()
+
+	cands := aiSmartDoHCandidates
+	if rotate {
+		cands = reorderAICandidates(aiSmartDoHCandidates, curProvider)
+	}
+
+	// Probe all candidates concurrently (keeping priority order!) so dead providers never stall startup for 18s:
+	// - Stage 1 checks full-AI providers for clean /sorry/-free Gemini + Claude
+	// - Simultaneously pre-probes xbox-dns.ru for clean Gemini split-pinning and main providers for ChatGPT+Claude
+	geminiCands := append([]aiUpstreamCandidate{{Name: "xbox-dns.ru", URL: "https://xbox-dns.ru/dns-query"}}, cands...)
+	gemAvoid := avoidGeminiIP
+	if gemAvoid == "" {
+		gemAvoid = avoidIP
+	}
+
+	var (
+		fullRes aiProbeCandidateResult
+		fullOK  bool
+		mainRes aiProbeCandidateResult
+		mainOK  bool
+		gemRes  aiProbeCandidateResult
+		gemOK   bool
+		wg      sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		fullRes, fullOK = s.pickFirstParallelAI(ctx, cands, "gemini.google.com", "/app", avoidIP, true)
+	}()
+	go func() {
+		defer wg.Done()
+		mainRes, mainOK = s.pickFirstParallelAI(ctx, cands, "chatgpt.com", "/", avoidIP, true)
+	}()
+	go func() {
+		defer wg.Done()
+		gemRes, gemOK = s.pickFirstParallelAI(ctx, geminiCands, "gemini.google.com", "/app", gemAvoid, false)
+	}()
+	wg.Wait()
+
+	if fullOK {
+		s.setActiveAI(fullRes.cand.URL, AIProviderStatus{
+			Enabled:  s.aiUnlock.Load(),
+			Checked:  true,
+			Provider: fullRes.cand.Name,
+			ProxyIP:  fullRes.ip,
+			PingMs:   fullRes.latMs,
+		}, "", "")
+		log.Printf("[dns] AI Unlock: выбран чистый SNI-прокси %s (%s, %d ms) для Gemini/Claude/ChatGPT", fullRes.cand.Name, fullRes.ip, fullRes.latMs)
+		return
+	}
+
+	// Retry without avoidIP on rotation if no alternative candidate survived
+	if !mainOK && avoidIP != "" && ctx.Err() == nil {
+		mainRes, mainOK = s.pickFirstParallelAI(ctx, cands, "chatgpt.com", "/", "", true)
+	}
+	if !gemOK && gemAvoid != "" && ctx.Err() == nil {
+		gemRes, gemOK = s.pickFirstParallelAI(ctx, geminiCands, "gemini.google.com", "/app", "", false)
+	}
+
+	mainURL, mainName, mainIP, mainLat := "", "", "", int64(0)
+	if mainOK {
+		mainURL, mainName, mainIP, mainLat = mainRes.cand.URL, mainRes.cand.Name, mainRes.ip, mainRes.latMs
+	}
+	gemName, gemIP, gemLat := "", "", int64(0)
+	if gemOK {
+		gemName, gemIP, gemLat = gemRes.cand.Name, gemRes.ip, gemRes.latMs
+	}
+
+	if mainURL != "" || gemIP != "" {
+		label := mainName
+		if gemIP != "" && mainName != "" {
+			label = mainName + " + " + gemName
+		} else if gemIP != "" {
+			label = gemName + " (Gemini)"
+		} else {
+			label = mainName + " (ChatGPT)"
+		}
+		lat := mainLat
+		if gemIP != "" && gemLat > 0 {
+			lat = gemLat
+		}
+		s.setActiveAI(mainURL, AIProviderStatus{
+			Enabled:  s.aiUnlock.Load(),
+			Checked:  true,
+			Provider: label,
+			ProxyIP:  mainIP,
+			PingMs:   lat,
+		}, gemIP, gemName)
+		if gemIP != "" && mainIP != "" {
+			log.Printf("[dns] AI Unlock: Gemini выделен на чистый SNI-прокси %s (%s, %d ms) без /sorry/, Claude/ChatGPT -> %s (%s)", gemName, gemIP, gemLat, mainName, mainIP)
+		} else if gemIP != "" {
+			log.Printf("[dns] AI Unlock: выбран чистый Gemini SNI-прокси %s (%s, %d ms)", gemName, gemIP, gemLat)
+		} else {
+			log.Printf("[dns] AI Unlock: Gemini-прокси недоступны, выбран резерв %s (%s, %d ms)", mainName, mainIP, mainLat)
+		}
+		return
+	}
+
+	// No healthy SNI proxy found — disable dead-IP hijacking so browser doesn't time out endlessly
+	s.setActiveAI("", AIProviderStatus{
+		Enabled: s.aiUnlock.Load(),
+		Checked: true,
+	}, "", "")
+	log.Printf("[dns] AI Unlock: все публичные SNI-прокси временно недоступны — используется обычный DoH")
+}
+
+func (s *LocalServer) setActiveAI(url string, st AIProviderStatus, geminiIP, geminiProv string) {
+	s.aiMu.Lock()
+	changed := s.aiActiveURL != url || s.aiStatus.ProxyIP != st.ProxyIP || s.geminiProxyIP != geminiIP
+	s.aiActiveURL = url
+	s.aiStatus = st
+	s.geminiProxyIP = geminiIP
+	s.geminiProvider = geminiProv
+	s.aiConsecFails = 0
+	s.aiMu.Unlock()
+	if changed {
+		s.flushAICache()
+	}
+}
+
+func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, path string) (int64, bool) {
+	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+		return 0, false
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	client := &http.Client{
+		Timeout: 4 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+		Transport: &http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+			},
+		},
+	}
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, fmt.Sprintf("https://%s%s", host, path), nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	if isGoogleSorryOrRateLimited(resp, body) {
+		return 0, false
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+		return time.Since(start).Milliseconds(), true
+	}
+	return 0, false
+}
+
+// RefreshAIUpstreamPeriodic checks the currently pinned AI/Gemini SNI-proxy IP(s) directly (anti-ban stickiness),
+// rejecting /sorry/ or 429 and triggering failover only after 2 consecutive failures.
+func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
+	if s == nil || !s.aiUnlock.Load() {
+		return
+	}
+	if s.IsBusy != nil && s.IsBusy() {
+		return
+	}
+	if s.IsGameRunning != nil && s.IsGameRunning() != "" {
+		return
+	}
+
+	s.aiMu.RLock()
+	activeURL := s.aiActiveURL
+	proxyIP := s.aiStatus.ProxyIP
+	geminiIP := s.geminiProxyIP
+	provider := s.aiStatus.Provider
+	s.aiMu.RUnlock()
+
+	if (activeURL != "" && proxyIP != "") || geminiIP != "" {
+		allOK := true
+		var latMs int64
+		if geminiIP != "" {
+			gl, ok := s.probeDirectAIProxyIP(ctx, geminiIP, "gemini.google.com", "/app")
+			if !ok {
+				allOK = false
+			} else {
+				latMs = gl
+			}
+		}
+		if allOK && activeURL != "" && proxyIP != "" {
+			host, path := "gemini.google.com", "/app"
+			if geminiIP != "" || strings.Contains(provider, "(ChatGPT)") {
+				host, path = "chatgpt.com", "/"
+			}
+			ml, ok := s.probeDirectAIProxyIP(ctx, proxyIP, host, path)
+			if !ok {
+				allOK = false
+			} else if latMs == 0 {
+				latMs = ml
+			}
+		}
+		if allOK {
+			s.aiMu.Lock()
+			s.aiConsecFails = 0
+			if latMs > 0 {
+				s.aiStatus.PingMs = latMs
+			}
+			s.aiStatus.Checked = true
+			s.aiMu.Unlock()
+			return
+		}
+		s.aiMu.Lock()
+		s.aiConsecFails++
+		fails := s.aiConsecFails
+		s.aiMu.Unlock()
+		if fails < 2 {
+			return
+		}
+	}
+	s.RefreshAIUpstream(ctx)
+}
+
+// RunAIRefreshLoop periodically verifies the pinned AI and Twitch Smart-DoH SNI-proxy IPs every 10 minutes
+// (initial startup probe is triggered directly by main.go right after Smart Startup finishes).
+func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if (s.IsBusy == nil || !s.IsBusy()) && (s.IsGameRunning == nil || s.IsGameRunning() == "") {
+				if s.aiUnlock.Load() {
+					s.RefreshAIUpstreamPeriodic(ctx)
+				}
+				if s.twitchUnlock.Load() {
+					s.RefreshTwitchUpstreamPeriodic(ctx)
+				}
+			}
+		}
+	}
+}
+
+func (s *LocalServer) probeAIUpstream(ctx context.Context, dohURL, host, path, avoidIP string) (string, int64, bool) {
+	qA, err := encodeDNSQuery(host, TypeA)
+	if err != nil {
+		return "", 0, false
+	}
+	tried := make(map[string]bool, 4)
+	if avoidIP != "" {
+		tried[avoidIP] = true
+	}
+
+	// Up to 2 DNS queries to catch round-robin clean nodes (e.g. magicdns.ru alternates 109.x / 217.x)
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return "", 0, false
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		respWire, derr := s.Resolver.doDoHPost(pCtx, dohURL, qA)
+		cancel()
+		if derr != nil {
+			return "", 0, false
+		}
+		ips, _, perr := decodeDNSResponse(respWire)
+		if perr != nil || len(ips) == 0 {
+			return "", 0, false
+		}
+		for _, rawIP := range ips {
+			ip := rawIP.To4()
+			if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+				continue
+			}
+			if host == "gemini.google.com" && isDirectGoogleIP(ip) {
+				continue
+			}
+			ipStr := ip.String()
+			if tried[ipStr] {
+				continue
+			}
+			tried[ipStr] = true
+			if latMs, ok := s.probeDirectAIProxyIP(ctx, ipStr, host, path); ok {
+				return ipStr, latMs, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func isGoogleSorryOrRateLimited(resp *http.Response, body []byte) bool {
+	if resp == nil {
+		return true
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.ToLower(resp.Header.Get("Location"))
+		if strings.Contains(loc, "/sorry") {
+			return true
+		}
+	}
+	if len(body) > 0 {
+		bl := strings.ToLower(string(body))
+		if strings.Contains(bl, "unusual traffic from your computer network") || strings.Contains(bl, "google.com/sorry") {
+			return true
+		}
+	}
+	return false
+}
+
+func isGeminiChatDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	for _, dom := range []string{
+		"gemini.google.com",
+		"geminiweb-pa.clients6.google.com",
+		"robinfrontend-pa.googleapis.com",
+		"proactivebackend-pa.googleapis.com",
+		"proactivebackend-pa.clients6.google.com",
+		"assistant-s3-pa.googleapis.com",
+	} {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDirectGoogleIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return (ip[0] == 142 && (ip[1] == 250 || ip[1] == 251)) ||
+		(ip[0] == 172 && ip[1] == 217) ||
+		(ip[0] == 216 && ip[1] == 58) ||
+		(ip[0] == 74 && ip[1] == 125) ||
+		(ip[0] == 64 && ip[1] == 233)
+}
+
+// ListenAndServe starts serving UDP AND TCP DNS queries on IPv4 (127.0.0.1:53) and best-effort IPv6 ([::1]:53)
+// until ctx is cancelled.
+func (s *LocalServer) ListenAndServe(ctx context.Context) error {
+	pc4, err := net.ListenPacket("udp4", s.ListenAddr)
+	if err != nil {
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		_ = pc4.Close()
+	}()
+
+	// TCP-53 listener for large DNS responses (TC=1 truncation fallback: DNSSEC/TXT/HTTPS RRs)
+	tcp4OK := false
+	if ln4, errTCP := net.Listen("tcp4", s.ListenAddr); errTCP == nil {
+		tcp4OK = true
+		go func() {
+			<-ctx.Done()
+			_ = ln4.Close()
+		}()
+		go s.serveTCPListener(ctx, ln4)
+	}
+
+	// Best-effort IPv6 loopback listeners (UDP + TCP) to prevent ISP IPv6 DNS leaks on dual-stack Windows hosts
+	v6Active := false
+	if s.ListenAddrV6 != "" {
+		if pc6, err6 := net.ListenPacket("udp6", s.ListenAddrV6); err6 == nil {
+			v6Active = true
+			go func() {
+				<-ctx.Done()
+				_ = pc6.Close()
+			}()
+			go s.servePacketConn(ctx, pc6)
+		}
+		if ln6, errTCP6 := net.Listen("tcp6", s.ListenAddrV6); errTCP6 == nil {
+			go func() {
+				<-ctx.Done()
+				_ = ln6.Close()
+			}()
+			go s.serveTCPListener(ctx, ln6)
+		}
+	}
+
+	if v6Active {
+		log.Printf("[dns] локальный DoH DNS-сервер запущен на %s + %s (UDP/TCP=%v, кеш TTL + защита IPv4/IPv6)", s.ListenAddr, s.ListenAddrV6, tcp4OK)
+	} else {
+		log.Printf("[dns] локальный DoH DNS-сервер запущен на %s (UDP/TCP=%v, кеш TTL + защита от подмены DNS)", s.ListenAddr, tcp4OK)
+	}
+
+	s.servePacketConn(ctx, pc4)
+	return nil
+}
+
+func (s *LocalServer) serveTCPListener(ctx context.Context, ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		select {
+		case s.sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() {
+					_ = c.Close()
+					<-s.sem
+				}()
+				s.serveTCPConn(ctx, c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (s *LocalServer) serveTCPConn(ctx context.Context, conn net.Conn) {
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
+		return
+	}
+	qLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if qLen < 12 || qLen > 4096 {
+		return
+	}
+	query := make([]byte, qLen)
+	if _, err := io.ReadFull(conn, query); err != nil {
+		return
+	}
+	resp, ok := s.resolveWireQuery(ctx, query)
+	if !ok || len(resp) < 12 || len(resp) > 65535 {
+		return
+	}
+	var out [2]byte
+	binary.BigEndian.PutUint16(out[:], uint16(len(resp)))
+	_, _ = conn.Write(out[:])
+	_, _ = conn.Write(resp)
+}
+
+func (s *LocalServer) servePacketConn(ctx context.Context, pc net.PacketConn) {
+	buf := make([]byte, 2048)
+	for {
+		n, addr, err := pc.ReadFrom(buf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			continue
+		}
+		pkt := make([]byte, n)
+		copy(pkt, buf[:n])
+
+		// Fast path: serve cache hits inline without spawning a goroutine (<0.05ms!)
+		if qname, qtype, ok := parseQuestion(pkt); ok {
+			if cached, hit := s.getCached(qname, qtype, pkt[0], pkt[1]); hit {
+				_, _ = pc.WriteTo(cached, addr)
+				continue
+			}
+		}
+
+		// Bounded concurrency for network upstream lookups
+		select {
+		case s.sem <- struct{}{}:
+			go func(p []byte, a net.Addr) {
+				defer func() { <-s.sem }()
+				s.handleQuery(ctx, pc, a, p)
+			}(pkt, addr)
+		default:
+			// Drop excess burst packet cleanly instead of exhausting memory/goroutines
+		}
+	}
+}
+
+func (s *LocalServer) getCached(qname string, qtype uint16, txID0, txID1 byte) ([]byte, bool) {
+	key := dnsCacheKey{qname: qname, qtype: qtype}
+	now := time.Now()
+	s.cacheMu.RLock()
+	ent, ok := s.cache[key]
+	s.cacheMu.RUnlock()
+	if !ok || now.After(ent.expiresAt) || len(ent.wire) < 12 {
+		return nil, false
+	}
+	out := make([]byte, len(ent.wire))
+	copy(out, ent.wire)
+	out[0], out[1] = txID0, txID1
+	return out, true
+}
+
+func (s *LocalServer) putCached(qname string, qtype uint16, resp []byte, isAI bool) {
+	s.putCachedTTL(qname, qtype, resp, isAI, 0)
+}
+
+func (s *LocalServer) putCachedTTL(qname string, qtype uint16, resp []byte, isAI bool, maxTTLSec uint32) {
+	if len(resp) < 12 {
+		return
+	}
+	// Only cache NOERROR (rcode 0) or NXDOMAIN (rcode 3) responses
+	rcode := resp[3] & 0x0F
+	if rcode != 0 && rcode != 3 {
+		return
+	}
+	ttlSec := extractMinTTL(resp)
+	if rcode == 3 {
+		ttlSec = 30
+	}
+	if ttlSec < 30 {
+		ttlSec = 30
+	}
+	if ttlSec > 300 {
+		ttlSec = 300
+	}
+	if maxTTLSec > 0 && ttlSec > maxTTLSec {
+		ttlSec = maxTTLSec
+	}
+	wire := make([]byte, len(resp))
+	copy(wire, resp)
+	wire[0], wire[1] = 0, 0
+
+	now := time.Now()
+	s.cacheMu.Lock()
+	if len(s.cache) >= maxDNSCacheEntries {
+		for k, v := range s.cache {
+			if now.After(v.expiresAt) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= maxDNSCacheEntries {
+			// Evict roughly half when still full
+			n := 0
+			for k := range s.cache {
+				delete(s.cache, k)
+				n++
+				if n >= maxDNSCacheEntries/2 {
+					break
+				}
+			}
+		}
+	}
+	s.cache[dnsCacheKey{qname: qname, qtype: qtype}] = dnsCacheEntry{
+		wire:      wire,
+		expiresAt: now.Add(time.Duration(ttlSec) * time.Second),
+		isAI:      isAI,
+	}
+	s.cacheMu.Unlock()
+}
+
+func (s *LocalServer) flushAllCache() {
+	s.cacheMu.Lock()
+	clear(s.cache)
+	s.cacheMu.Unlock()
+	if s.OnCacheFlushed != nil {
+		go s.OnCacheFlushed()
+	}
+}
+
+func (s *LocalServer) flushAICache() {
+	s.cacheMu.Lock()
+	for k, v := range s.cache {
+		if v.isAI || isAIDomain(k.qname) || isTwitchManifestDomain(k.qname) {
+			delete(s.cache, k)
+		}
+	}
+	s.cacheMu.Unlock()
+	if s.OnCacheFlushed != nil {
+		go s.OnCacheFlushed()
+	}
+}
+
+func extractMinTTL(msg []byte) uint32 {
+	if len(msg) < 12 {
+		return 60
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+	if anCount == 0 {
+		return 60
+	}
+	pos := 12
+	var err error
+	for i := 0; i < qdCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+4 > len(msg) {
+			return 60
+		}
+		pos += 4
+	}
+	var minTTL uint32 = 300
+	found := false
+	for i := 0; i < anCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+10 > len(msg) {
+			break
+		}
+		ttl := binary.BigEndian.Uint32(msg[pos+4 : pos+8])
+		rdLen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10 + rdLen
+		if pos > len(msg) {
+			break
+		}
+		if !found || ttl < minTTL {
+			minTTL = ttl
+			found = true
+		}
+	}
+	if !found {
+		return 60
+	}
+	return minTTL
+}
+
+func (s *LocalServer) handleQuery(ctx context.Context, pc net.PacketConn, clientAddr net.Addr, query []byte) {
+	if resp, ok := s.resolveWireQuery(ctx, query); ok {
+		_, _ = pc.WriteTo(resp, clientAddr)
+	}
+}
+
+func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byte, bool) {
+	if len(query) < 12 {
+		return nil, false
+	}
+	qname, qtype, ok := parseQuestion(query)
+	if !ok {
+		return nil, false
+	}
+	txID0, txID1 := query[0], query[1]
+
+	if cached, hit := s.getCached(qname, qtype, txID0, txID1); hit {
+		return cached, true
+	}
+
+	// Keep Russian and local domains fast and CDN-local via Yandex DNS (77.88.8.8)
+	if isRussianOrLocal(qname) {
+		if resp, err := forwardRawUDP(query, s.ruUpstream); err == nil {
+			s.putCached(qname, qtype, resp, false)
+			return resp, true
+		}
+	}
+
+	// Preserve client's DNS transaction ID while sending ID=0 over DoH (RFC 8484)
+	dohQuery := append([]byte(nil), query...)
+	dohQuery[0], dohQuery[1] = 0, 0
+
+	// Geo-blocked AI services -> route via the verified live Smart-DoH SNI-proxy upstream,
+	// pinning A-records strictly to s.aiStatus.ProxyIP (or s.geminiProxyIP for Gemini chat hosts when split-pinned)!
+	if s.aiUnlock.Load() && isAIDomain(qname) {
+		s.aiMu.RLock()
+		activeURL := s.aiActiveURL
+		pinnedIP := net.ParseIP(strings.TrimSpace(s.aiStatus.ProxyIP)).To4()
+		geminiPinnedIP := net.ParseIP(strings.TrimSpace(s.geminiProxyIP)).To4()
+		checked := s.aiStatus.Checked
+		s.aiMu.RUnlock()
+
+		// Dedicated clean /sorry/-free Gemini SNI-proxy pin (e.g. xbox-dns.ru 188.68.214.151)
+		if geminiPinnedIP != nil && isGeminiChatDomain(qname) {
+			if qtype == TypeHTTPS || qtype == TypeAAAA {
+				if empty := buildEmptyNOERROR(query); empty != nil {
+					return empty, true
+				}
+			}
+			if qtype == TypeA {
+				if pinnedResp := buildSingleAResponse(query, geminiPinnedIP, 120); pinnedResp != nil {
+					s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+					return pinnedResp, true
+				}
+			}
+		}
+
+		if activeURL != "" {
+			if qtype == TypeHTTPS || qtype == TypeAAAA {
+				if empty := buildEmptyNOERROR(query); empty != nil {
+					return empty, true
+				}
+			}
+			aiCtx, aiCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			var resp []byte
+			var err error
+			if strings.HasPrefix(activeURL, "udp://") {
+				resp, err = forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://"))
+			} else {
+				resp, err = s.Resolver.doDoHPost(aiCtx, activeURL, dohQuery)
+			}
+			aiCancel()
+
+			if err == nil && len(resp) >= 12 {
+				if qtype == TypeA {
+					if ips, _, derr := decodeDNSResponse(resp); derr == nil && len(ips) > 0 {
+						ip4 := ips[0].To4()
+						// Never return or cache 0.0.0.0 from an AI DoH provider that does not support a domain
+						if ip4 != nil && ip4.IsUnspecified() {
+							goto aiFallbackDoH
+						}
+						if checked && pinnedIP != nil && ip4 != nil && !isDirectMajorCDNOrGoogleIP(ip4) && !ip4.Equal(pinnedIP) {
+							if pinnedResp := buildSingleAResponse(query, pinnedIP, 120); pinnedResp != nil {
+								s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+								return pinnedResp, true
+							}
+						}
+					}
+				}
+				if !checked {
+					s.putCachedTTL(qname, qtype, resp, true, 5)
+				} else {
+					s.putCached(qname, qtype, resp, true)
+				}
+				resp[0], resp[1] = txID0, txID1
+				return resp, true
+			}
+
+			// Keep serving the verified pinned IP briefly if the Smart-DoH endpoint had a transient hiccup
+			if qtype == TypeA && checked && pinnedIP != nil {
+				if pinnedResp := buildSingleAResponse(query, pinnedIP, 60); pinnedResp != nil {
+					s.putCachedTTL(qname, qtype, pinnedResp, true, 60)
+					return pinnedResp, true
+				}
+			}
+		}
+	}
+aiFallbackDoH:
+
+	// Twitch 1080p/1440p (2K) manifest unlock -> route ONLY usher.ttvnw.net & gql.twitch.tv via Smart-DoH SNI proxy!
+	// Actual video chunks (video-weaver/video-edge) stay 100% direct through the user's ISP!
+	if s.twitchUnlock.Load() && isTwitchManifestDomain(qname) {
+		s.twitchMu.RLock()
+		activeURL := s.twitchActiveURL
+		twChecked := s.twitchStatus.Checked
+		s.twitchMu.RUnlock()
+		if activeURL != "" {
+			// Suppress Type 65 HTTPS/SVCB and AAAA so Chrome never bypasses our SNI proxy via ipv4hint/HTTP3/IPv6!
+			if qtype == TypeHTTPS || qtype == TypeAAAA {
+				if empty := buildEmptyNOERROR(query); empty != nil {
+					return empty, true
+				}
+			}
+			twCtx, twCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			if strings.HasPrefix(activeURL, "udp://") {
+				if resp, err := forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://")); err == nil {
+					twCancel()
+					if !twChecked {
+						s.putCachedTTL(qname, qtype, resp, true, 5)
+					} else {
+						s.putCached(qname, qtype, resp, true)
+					}
+					return resp, true
+				}
+			} else if resp, err := s.Resolver.doDoHPost(twCtx, activeURL, dohQuery); err == nil && len(resp) >= 12 {
+				twCancel()
+				if !twChecked {
+					s.putCachedTTL(qname, qtype, resp, true, 5)
+				} else {
+					s.putCached(qname, qtype, resp, true)
+				}
+				resp[0], resp[1] = txID0, txID1
+				return resp, true
+			}
+			twCancel()
+			for _, udpAddr := range twitchUDPFallbacks {
+				if resp, err := forwardRawUDP(query, udpAddr); err == nil {
+					s.putCached(qname, qtype, resp, true)
+					return resp, true
+				}
+			}
+		}
+	}
+
+	// Foreign IPv6-Guard: if startup probe confirmed ISP's foreign IPv6 is broken/blocked while IPv4 works,
+	// return clean NODATA for foreign AAAA so browsers skip 3-second Happy Eyeballs stalls (.ru keeps IPv6!).
+	if qtype == TypeAAAA && s.antiDropECH.Load() && s.ipv6SuppressForeign.Load() {
+		if empty := buildEmptyNOERROR(query); empty != nil {
+			return empty, true
+		}
+	}
+
+	// Independent per-upstream timeout (1.8s each) so a hung upstream fails over cleanly;
+	// Meta domains try ControlD p0 -> Cloudflare -> Quad9 first and skip RKN-blackholed 31.13.x / 157.240.205.x POPs.
+	isSpecial := isAIDomain(qname) || isTwitchManifestDomain(qname)
+	metaHost := isMetaDomain(qname)
+	var metaFallbackResp []byte
+	for _, up := range s.Resolver.upstreamsForHost(qname) {
+		upCtx, upCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		resp, err := s.Resolver.doDoHPost(upCtx, up.url, dohQuery)
+		upCancel()
+		if err == nil && len(resp) >= 12 {
+			if metaHost {
+				if qtype == TypeA {
+					if ips, _, derr := decodeDNSResponse(resp); derr == nil && allBlackholedMetaIPs(ips) {
+						if metaFallbackResp == nil {
+							metaFallbackResp = resp
+						}
+						continue
+					}
+				} else if qtype == TypeHTTPS {
+					if hintIPs, _, herr := decodeHTTPSResponse(resp); herr == nil && allBlackholedMetaIPs(hintIPs) {
+						if metaFallbackResp == nil {
+							metaFallbackResp = resp
+						}
+						continue
+					}
+				}
+			}
+			// RFC 9460 sanitization: strip ECH (blocks cloudflare-ech.com) and strip h3 ALPN for QUIC-drop domains.
+			if qtype == TypeHTTPS && s.antiDropECH.Load() {
+				if sanitized, changed := SanitizeHTTPSResponse(resp, true, s.isQUICDropDomain(qname)); changed {
+					resp = sanitized
+				}
+			}
+			// If an AI or Twitch manifest domain briefly fell back to regular DoH (e.g. SNI-proxy hiccup),
+			// tag it isAI=true and cap TTL to 15s so a direct RU IP never sticks for 5 minutes!
+			if isSpecial {
+				s.putCachedTTL(qname, qtype, resp, true, 15)
+			} else {
+				s.putCached(qname, qtype, resp, false)
+			}
+			resp[0], resp[1] = txID0, txID1
+			return resp, true
+		}
+	}
+	if metaFallbackResp != nil {
+		resp := metaFallbackResp
+		if qtype == TypeHTTPS && s.antiDropECH.Load() {
+			if sanitized, changed := SanitizeHTTPSResponse(resp, true, s.isQUICDropDomain(qname)); changed {
+				resp = sanitized
+			}
+		}
+		s.putCachedTTL(qname, qtype, resp, false, 30)
+		resp[0], resp[1] = txID0, txID1
+		return resp, true
+	}
+
+	// Fallback to Yandex DNS if DoH temporarily unreachable
+	if resp, err := forwardRawUDP(query, s.ruUpstream); err == nil {
+		s.putCached(qname, qtype, resp, false)
+		return resp, true
+	}
+	return nil, false
+}
+
+func forwardRawUDP(query []byte, upstream string) ([]byte, error) {
+	c, err := net.DialTimeout("udp4", upstream, 2*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Write(query); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 2048)
+	n, err := c.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	if n < 12 {
+		return nil, errors.New("short dns reply")
+	}
+	return buf[:n], nil
+}
+
+func parseQuestion(msg []byte) (string, uint16, bool) {
+	if len(msg) < 12 {
+		return "", 0, false
+	}
+	qd := binary.BigEndian.Uint16(msg[4:6])
+	if qd == 0 {
+		return "", 0, false
+	}
+	pos := 12
+	var labels []string
+	for pos < len(msg) {
+		l := int(msg[pos])
+		if l == 0 {
+			pos++
+			break
+		}
+		if l&0xC0 != 0 || pos+1+l > len(msg) {
+			return "", 0, false
+		}
+		labels = append(labels, string(msg[pos+1:pos+1+l]))
+		pos += 1 + l
+	}
+	if pos+4 > len(msg) {
+		return "", 0, false
+	}
+	qtype := binary.BigEndian.Uint16(msg[pos : pos+2])
+	return strings.ToLower(strings.Join(labels, ".")), qtype, true
+}
+
+func isRussianOrLocal(host string) bool {
+	if host == "" || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suf := range []string{".ru", ".su", ".xn--p1ai", ".local", ".lan", ".arpa", ".internal"} {
+		if strings.HasSuffix(host, suf) {
+			return true
+		}
+	}
+	for _, dom := range []string{"vk.com", "userapi.com", "vk-cdn.net", "yandex.com", "yandex.net", "yastatic.net"} {
+		if host == dom || strings.HasSuffix(host, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAIDomain matches major geo-blocked AI platforms and their required API/backend subdomains
+// (Google Gemini / AI Studio, Anthropic Claude, OpenAI ChatGPT, Grok, Copilot, Perplexity).
+func isAIDomain(host string) bool {
+	aiDomains := []string{
+		// Google Gemini & AI Studio (full SPA + backend RPC endpoints)
+		"gemini.google.com",
+		"geminiweb-pa.clients6.google.com",
+		"robinfrontend-pa.googleapis.com",
+		"proactivebackend-pa.googleapis.com",
+		"proactivebackend-pa.clients6.google.com",
+		"assistant-s3-pa.googleapis.com",
+		"aistudio.google.com",
+		"generativelanguage.googleapis.com",
+		"alkalimakersuite-pa.clients6.google.com",
+		"webchannel-alkalimakersuite-pa.clients6.google.com",
+		"aisandbox-pa.googleapis.com",
+		"aitestkitchen.withgoogle.com",
+		"notebooklm.google.com",
+		"notebook.google.com",
+		"labs.google",
+		"jules.google.com",
+		"stitch.withgoogle.com",
+		"flow.google.com",
+		"usercontent.goog",
+		// Anthropic Claude (chat, platform, Artifacts / Claude Design sandboxes)
+		"claude.ai",
+		"claude.com",
+		"claude.site",
+		"claudeusercontent.com",
+		"anthropic.com",
+		// OpenAI / ChatGPT / Sora
+		"chatgpt.com",
+		"openai.com",
+		"oaistatic.com",
+		"oaiusercontent.com",
+		"sora.com",
+		// Microsoft / GitHub Copilot, Grok, Perplexity, AI IDEs
+		"copilot.microsoft.com",
+		"githubcopilot.com",
+		"grok.com",
+		"x.ai",
+		"perplexity.ai",
+		"pplx.ai",
+		"cursor.sh",
+		"windsurf.com",
+	}
+	for _, dom := range aiDomains {
+		if host == dom || strings.HasSuffix(host, "."+dom) {
+			return true
+		}
+	}
+	return false
+}
+
+// isTwitchManifestDomain matches ONLY the two lightweight Twitch playlist/token endpoints
+// (never video-weaver/video-edge CDN servers!) so 1080p60/1440p60 unlocks at zero video bandwidth cost.
+func isTwitchManifestDomain(host string) bool {
+	return host == "usher.ttvnw.net" || host == "gql.twitch.tv"
+}
+
+// isDirectMajorCDNOrGoogleIP detects direct Google / Cloudflare edge IPs (not SNI-proxy exit nodes).
+func isDirectMajorCDNOrGoogleIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if isDirectGoogleIP(v4) {
+		return true
+	}
+	return (v4[0] == 104 && v4[1] >= 16 && v4[1] <= 31) ||
+		(v4[0] == 172 && v4[1] >= 64 && v4[1] <= 67) ||
+		(v4[0] == 162 && v4[1] == 159) ||
+		(v4[0] == 188 && v4[1] == 114)
+}
+
+// buildSingleAResponse synthesizes a valid RFC 1035 single-A-record reply pointing at ip.
+func buildSingleAResponse(query []byte, ip net.IP, ttlSec uint32) []byte {
+	v4 := ip.To4()
+	if v4 == nil || len(query) < 12 {
+		return nil
+	}
+	qd := binary.BigEndian.Uint16(query[4:6])
+	if qd == 0 {
+		return nil
+	}
+	pos := 12
+	var err error
+	for i := uint16(0); i < qd; i++ {
+		pos, err = skipDNSName(query, pos)
+		if err != nil || pos+4 > len(query) {
+			return nil
+		}
+		pos += 4
+	}
+	resp := make([]byte, pos+16)
+	copy(resp, query[:pos])
+	resp[2] = 0x81 // QR=1, RD=1
+	resp[3] = 0x80 // RA=1, RCODE=0 (NOERROR)
+	binary.BigEndian.PutUint16(resp[4:6], qd)
+	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT = 1
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+
+	// Answer RR: pointer 0xC00C -> question name at offset 12
+	resp[pos] = 0xC0
+	resp[pos+1] = 0x0C
+	binary.BigEndian.PutUint16(resp[pos+2:pos+4], TypeA)
+	binary.BigEndian.PutUint16(resp[pos+4:pos+6], 1) // Class IN
+	binary.BigEndian.PutUint32(resp[pos+6:pos+10], ttlSec)
+	binary.BigEndian.PutUint16(resp[pos+10:pos+12], 4)
+	copy(resp[pos+12:pos+16], v4)
+	return resp
+}
+
+// buildEmptyNOERROR constructs a valid RFC 1035 NODATA (NOERROR, 0 answers) response matching query's question
+// so browsers cleanly skip HTTPS/SVCB ipv4hint or AAAA leaks and strictly use our proxied A record.
+func buildEmptyNOERROR(query []byte) []byte {
+	if len(query) < 12 {
+		return nil
+	}
+	qd := binary.BigEndian.Uint16(query[4:6])
+	if qd == 0 {
+		return nil
+	}
+	pos := 12
+	var err error
+	for i := uint16(0); i < qd; i++ {
+		pos, err = skipDNSName(query, pos)
+		if err != nil || pos+4 > len(query) {
+			return nil
+		}
+		pos += 4
+	}
+	resp := make([]byte, pos)
+	copy(resp, query[:pos])
+	resp[2] = 0x81 // QR=1, RD=1
+	resp[3] = 0x80 // RA=1, RCODE=0 (NOERROR)
+	binary.BigEndian.PutUint16(resp[4:6], qd)
+	binary.BigEndian.PutUint16(resp[6:8], 0)
+	binary.BigEndian.PutUint16(resp[8:10], 0)
+	binary.BigEndian.PutUint16(resp[10:12], 0)
+	return resp
+}

@@ -1,0 +1,968 @@
+package l3engine
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"kordon/internal/dns"
+)
+
+// HealthTarget is a single real-world endpoint verified through the active winws2 L3/L4 filter.
+type HealthTarget struct {
+	Class    ServiceClass `json:"class"`
+	Name     string       `json:"name"`
+	Host     string       `json:"host"`
+	Port     int          `json:"port"`
+	Path     string       `json:"path"`
+	Check32K bool         `json:"check_32k"`
+}
+
+// HealthResult is the live check outcome for one HealthTarget.
+type HealthResult struct {
+	Class     ServiceClass `json:"class"`
+	Name      string       `json:"name"`
+	Host      string       `json:"host"`
+	OK        bool         `json:"ok"`
+	PingMs    int64        `json:"ping_ms,omitempty"`
+	LatencyMs int64        `json:"latency_ms"`
+	BytesRead int          `json:"bytes_read"`
+	Error     string       `json:"error,omitempty"`
+}
+
+// ClassScore records how well one strategy family performed on a single service class.
+type ClassScore struct {
+	StrategyID   string `json:"strategy_id"`
+	Passed       int    `json:"passed"`
+	Total        int    `json:"total"`
+	AvgLatencyMs int64  `json:"avg_latency_ms"`
+}
+
+// SynthesisReport summarizes a full per-service auto-synthesis run.
+type SynthesisReport struct {
+	StartedAt     time.Time                     `json:"started_at"`
+	DurationMs    int64                         `json:"duration_ms"`
+	BestProfile   Profile                       `json:"best_profile"`
+	Matrix        map[ServiceClass][]ClassScore `json:"matrix"`
+	FinalHealth   []HealthResult                `json:"final_health"`
+	PassedTargets int                           `json:"passed_targets"`
+	TotalTargets  int                           `json:"total_targets"`
+}
+
+// DefaultHealthTargets cover YouTube/GoogleVideo, Discord (Main+Gateway+CDN+Photos),
+// Cloudflare CDN (16-20KB + Edge), Fortnite/Epic, and real blocked foreign/16-20KB targets.
+var DefaultHealthTargets = []HealthTarget{
+	{Class: ClassYouTube, Name: "YouTube Web (>36KB)", Host: "www.youtube.com", Port: 443, Path: "/", Check32K: true},
+	{Class: ClassYouTube, Name: "GoogleVideo", Host: "redirector.googlevideo.com", Port: 443, Path: "/"},
+	{Class: ClassYouTube, Name: "YouTube Thumbnails", Host: "i.ytimg.com", Port: 443, Path: "/"},
+
+	{Class: ClassDiscord, Name: "Discord Main (>36KB)", Host: "discord.com", Port: 443, Path: "/app", Check32K: true},
+	{Class: ClassDiscord, Name: "Discord Gateway", Host: "gateway.discord.gg", Port: 443, Path: "/"},
+	{Class: ClassDiscord, Name: "Discord CDN (>36KB)", Host: "cdn.discordapp.com", Port: 443, Path: "/assets/og_img_discord_home.png", Check32K: true},
+	{Class: ClassDiscord, Name: "Discord Photos (>36KB)", Host: "media.discordapp.net", Port: 443, Path: "/assets/og_img_discord_home.png", Check32K: true},
+
+	{Class: ClassCloudflare, Name: "Cloudflare 16-20KB", Host: "cdnjs.cloudflare.com", Port: 443, Path: "/ajax/libs/jquery/3.7.1/jquery.min.js", Check32K: true},
+	{Class: ClassCloudflare, Name: "Cloudflare Edge", Host: "www.cloudflare.com", Port: 443, Path: "/"},
+	{Class: ClassCloudflare, Name: "X / Twitter (>24KB)", Host: "x.com", Port: 443, Path: "/home", Check32K: true},
+
+	{Class: ClassGames, Name: "Epic Games Web", Host: "www.epicgames.com", Port: 443, Path: "/robots.txt"},
+	{Class: ClassGames, Name: "Epic Store Covers (CDN)", Host: "cdn1.epicgames.com", Port: 443, Path: "/"},
+	{Class: ClassGames, Name: "Fortnite Matchmaking", Host: "account-public-service-prod.ol.epicgames.com", Port: 443, Path: "/"},
+
+	{Class: ClassGeneral, Name: "Instagram (>36KB)", Host: "www.instagram.com", Port: 443, Path: "/", Check32K: true},
+	{Class: ClassGeneral, Name: "Wintun.net (16KB block)", Host: "www.wintun.net", Port: 443, Path: "/builds/wintun-0.14.1.zip", Check32K: true},
+}
+
+var allSynthClasses = []ServiceClass{ClassYouTube, ClassDiscord, ClassCloudflare, ClassGames, ClassGeneral}
+
+// Synthesizer benchmarks all orthogonal zapret2 strategy families through real WinDivert packets
+// (preferring zero-restart parallel source-port multiplexing with automatic sequential fallback),
+// picks the Top-3 winners per service/CDN class, persists them, and activates the unified profile.
+type Synthesizer struct {
+	Manager       *Manager
+	Resolver      *dns.Resolver
+	ISPStore      *ISPProfileStore
+	IsGameRunning func() string // optional callback returning active game name so Watchdog stays silent mid-match
+
+	running atomic.Bool
+
+	mu            sync.RWMutex
+	progress      string
+	progressStep  int
+	progressTotal int
+	lastReport    *SynthesisReport
+	lastHealth    []HealthResult
+	lastHealthAt  time.Time
+}
+
+// NewSynthesizer creates a Synthesizer attached to a winws2 Manager and DoH Resolver.
+func NewSynthesizer(mgr *Manager, res *dns.Resolver) *Synthesizer {
+	return &Synthesizer{
+		Manager:  mgr,
+		Resolver: res,
+	}
+}
+
+func (s *Synthesizer) IsSynthesizing() bool {
+	return s.running.Load()
+}
+
+func (s *Synthesizer) Progress() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.progress
+}
+
+func (s *Synthesizer) ProgressStep() (step, total int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.progressStep, s.progressTotal
+}
+
+func (s *Synthesizer) LastReport() *SynthesisReport {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.lastReport
+}
+
+func (s *Synthesizer) LastHealth() ([]HealthResult, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]HealthResult, len(s.lastHealth))
+	copy(out, s.lastHealth)
+	return out, s.lastHealthAt
+}
+
+// CheckHealth probes all DefaultHealthTargets against the currently active winws2 configuration.
+func (s *Synthesizer) CheckHealth(ctx context.Context) []HealthResult {
+	results := s.probeTargets(ctx, DefaultHealthTargets)
+	s.mu.Lock()
+	s.lastHealth = results
+	s.lastHealthAt = time.Now()
+	s.mu.Unlock()
+	return results
+}
+
+// Synthesize evaluates every strategy family in Catalog across all 5 service/CDN classes,
+// selects Top-3 per class for live circular self-healing, persists the profile, and activates it.
+func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) {
+	if !s.running.CompareAndSwap(false, true) {
+		return nil, fmt.Errorf("синтез уже выполняется")
+	}
+	defer func() {
+		s.running.Store(false)
+		s.mu.Lock()
+		s.progress = ""
+		s.progressStep = 0
+		s.progressTotal = 0
+		s.mu.Unlock()
+	}()
+
+	startAll := time.Now()
+	baseProfile := s.Manager.Profile()
+	matrix := map[ServiceClass][]ClassScore{
+		ClassYouTube:    {},
+		ClassDiscord:    {},
+		ClassCloudflare: {},
+		ClassGames:      {},
+		ClassGeneral:    {},
+	}
+
+	// Pre-resolve DNS via DoH once so probes measure pure L3/L4 bypass effectiveness & speed.
+	for _, t := range DefaultHealthTargets {
+		_, _ = s.Resolver.Resolve(ctx, t.Host, false)
+	}
+
+	parallelOK := false
+	probeArgs, slotMap := BuildProbeWinwsArgs(s.Manager.EngineDir, Catalog)
+	if stopProbe, perr := s.Manager.StartProbeProcess(probeArgs); perr == nil {
+		s.synthesizeParallel(ctx, slotMap, matrix)
+		stopProbe()
+		parallelOK = ctx.Err() == nil
+	} else {
+		log.Printf("[synth] параллельный режим недоступен (%v) — переход на последовательный подбор", perr)
+	}
+
+	if !parallelOK && ctx.Err() == nil {
+		// Reset matrix cleanly before sequential fallback
+		for _, cls := range allSynthClasses {
+			matrix[cls] = nil
+		}
+		if err := s.synthesizeSequential(ctx, baseProfile, matrix); err != nil {
+			return nil, err
+		}
+	}
+
+	// Select Top-3 winners per class for live circular self-healing!
+	ytTop := pickTopForClass(ClassYouTube, matrix[ClassYouTube], baseProfile.YouTubeStrategy, 3)
+	dcTop := pickTopForClass(ClassDiscord, matrix[ClassDiscord], baseProfile.DiscordStrategy, 3)
+	cfTop := pickTopForClass(ClassCloudflare, matrix[ClassCloudflare], baseProfile.CloudflareStrategy, 3)
+	gmTop := pickTopForClass(ClassGames, matrix[ClassGames], baseProfile.GamesStrategy, 3)
+	genTop := pickTopForClass(ClassGeneral, matrix[ClassGeneral], baseProfile.GeneralStrategy, 3)
+
+	best := baseProfile
+	best.YouTubeStrategy = ytTop[0]
+	best.DiscordStrategy = dcTop[0]
+	best.CloudflareStrategy = cfTop[0]
+	best.GamesStrategy = gmTop[0]
+	best.GeneralStrategy = genTop[0]
+	best.FallbackStrategies = map[ServiceClass][]string{
+		ClassYouTube:    ytTop,
+		ClassDiscord:    dcTop,
+		ClassCloudflare: cfTop,
+		ClassGeneral:    genTop,
+	}
+	best.SynthVersion = CurrentSynthVersion
+	best.LastSynthesized = time.Now()
+
+	s.setProgressStep(len(Catalog), len(Catalog), "Применение лучшей конфигурации...")
+	if s.Manager.Status().Running && !winwsProfileChanged(baseProfile, best) {
+		if err := SaveProfile(s.Manager.ProfilePath, best); err != nil {
+			return nil, err
+		}
+		s.Manager.mu.Lock()
+		s.Manager.profile = best
+		s.Manager.mu.Unlock()
+	} else {
+		if err := s.Manager.ApplyProfileAndEnsureRunning(best); err != nil {
+			return nil, err
+		}
+		FlushWindowsDNS()
+		// Brief settle window so newly started winws2.exe finishes WinDivert/Lua init before final health probe
+		time.Sleep(450 * time.Millisecond)
+	}
+
+	if s.ISPStore != nil {
+		if sig := DetectNetworkSignature(); sig.Key != "" {
+			_ = s.ISPStore.Save(sig, best)
+		}
+	}
+
+	finalHealth := s.CheckHealth(ctx)
+	passedTotal := 0
+	var failedHosts []string
+	for _, h := range finalHealth {
+		if h.OK {
+			passedTotal++
+		} else {
+			failedHosts = append(failedHosts, h.Host)
+		}
+	}
+
+	rep := &SynthesisReport{
+		StartedAt:     startAll,
+		DurationMs:    time.Since(startAll).Milliseconds(),
+		BestProfile:   best,
+		Matrix:        matrix,
+		FinalHealth:   finalHealth,
+		PassedTargets: passedTotal,
+		TotalTargets:  len(finalHealth),
+	}
+
+	s.mu.Lock()
+	s.lastReport = rep
+	s.progress = ""
+	s.progressStep = 0
+	s.progressTotal = 0
+	s.mu.Unlock()
+
+	if len(failedHosts) > 0 {
+		log.Printf("[synth] синтез завершён за %d ms (parallel=%v)! Профиль: YT=%s | Discord=%s | CF=%s | Games=%s | General=%s (%d/%d целей OK | fail: %s)",
+			rep.DurationMs, parallelOK, best.YouTubeStrategy, best.DiscordStrategy, best.CloudflareStrategy, best.GamesStrategy, best.GeneralStrategy,
+			passedTotal, len(finalHealth), strings.Join(failedHosts, ", "))
+	} else {
+		log.Printf("[synth] синтез завершён за %d ms (parallel=%v)! Профиль: YT=%s | Discord=%s | CF=%s | Games=%s | General=%s (%d/%d целей OK)",
+			rep.DurationMs, parallelOK, best.YouTubeStrategy, best.DiscordStrategy, best.CloudflareStrategy, best.GamesStrategy, best.GeneralStrategy,
+			passedTotal, len(finalHealth))
+	}
+	return rep, nil
+}
+
+func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string]int, matrix map[ServiceClass][]ClassScore) {
+	type stratJob struct {
+		idx     int
+		spec    StrategySpec
+		slot    int
+		targets []HealthTarget
+	}
+	var jobs []stratJob
+	for i, spec := range Catalog {
+		slot, ok := slotMap[spec.ID]
+		if !ok {
+			continue
+		}
+		tgts := DefaultHealthTargets
+		if spec.ID == "direct_none" {
+			tgts = filterTargets(DefaultHealthTargets, ClassGames)
+		}
+		jobs = append(jobs, stratJob{idx: i, spec: spec, slot: slot, targets: tgts})
+	}
+
+	totalJobs := len(jobs)
+	s.setProgressStep(0, totalJobs, fmt.Sprintf("Параллельный подбор %d стратегий без обрыва сети…", totalJobs))
+
+	results := make([]map[ServiceClass]ClassScore, len(Catalog))
+	var completed atomic.Int32
+	sem := make(chan struct{}, 16)
+	var wg sync.WaitGroup
+
+	for _, job := range jobs {
+		wg.Add(1)
+		go func(j stratJob) {
+			defer wg.Done()
+			var slotCounter uint32 = uint32(time.Now().UnixNano() % ProbePortStride)
+			r1 := make([]HealthResult, len(j.targets))
+			r2 := make([]HealthResult, len(j.targets))
+
+			var twg sync.WaitGroup
+			for tIdx, tgt := range j.targets {
+				twg.Add(2)
+				go func(idx int, t HealthTarget) {
+					defer twg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					r1[idx] = s.probeOneFromSlot(ctx, t, j.slot, &slotCounter)
+				}(tIdx, tgt)
+				go func(idx int, t HealthTarget) {
+					defer twg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					r2[idx] = s.probeOneFromSlot(ctx, t, j.slot, &slotCounter)
+				}(tIdx, tgt)
+			}
+			twg.Wait()
+
+			classScores := make(map[ServiceClass]ClassScore, len(allSynthClasses))
+			if j.spec.ID == "direct_none" {
+				classScores[ClassGames] = scoreClassPair(ClassGames, j.spec.ID, r1, r2, true)
+			} else {
+				for _, cls := range allSynthClasses {
+					classScores[cls] = scoreClassPair(cls, j.spec.ID, r1, r2, false)
+				}
+			}
+			results[j.idx] = classScores
+
+			done := int(completed.Add(1))
+			s.setProgressStep(done, totalJobs, fmt.Sprintf("Параллельный подбор: %d из %d (%s)", done, totalJobs, j.spec.Name))
+		}(job)
+	}
+	wg.Wait()
+
+	// Append scores in deterministic Catalog order
+	for i := range Catalog {
+		csMap := results[i]
+		if csMap == nil {
+			continue
+		}
+		for _, cls := range allSynthClasses {
+			if sc, ok := csMap[cls]; ok {
+				matrix[cls] = append(matrix[cls], sc)
+			}
+		}
+	}
+}
+
+func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Profile, matrix map[ServiceClass][]ClassScore) error {
+	for i, spec := range Catalog {
+		if ctx.Err() != nil {
+			break
+		}
+		if spec.ID == "direct_none" {
+			s.setProgressStep(len(Catalog)-1, len(Catalog), "Проверка прямого доступа для игр...")
+			s.Manager.StopWinwsOnly()
+			r1 := s.probeTargets(ctx, filterTargets(DefaultHealthTargets, ClassGames))
+			r2 := s.probeTargets(ctx, filterTargets(DefaultHealthTargets, ClassGames))
+			matrix[ClassGames] = append(matrix[ClassGames], scoreClassPair(ClassGames, spec.ID, r1, r2, true))
+			continue
+		}
+
+		s.setProgressStep(i+1, len(Catalog), fmt.Sprintf("Подбор %d из %d: %s", i+1, len(Catalog)-1, spec.Name))
+		log.Printf("[synth] [%d/%d] тестирование семейства %s (%s)...", i+1, len(Catalog)-1, spec.ID, spec.Name)
+
+		trial := baseProfile
+		trial.YouTubeStrategy = spec.ID
+		trial.DiscordStrategy = spec.ID
+		trial.CloudflareStrategy = spec.ID
+		trial.GamesStrategy = spec.ID
+		trial.GeneralStrategy = spec.ID
+		trial.FallbackStrategies = nil
+		trial.DisableAntiDropECH = true // isolate single strategy family cleanly
+
+		if err := s.Manager.StartWithProfile(trial); err != nil {
+			log.Printf("[synth] не удалось запустить winws2 для %s: %v", spec.ID, err)
+			return err
+		}
+
+		r1 := s.probeTargets(ctx, DefaultHealthTargets)
+		r2 := s.probeTargets(ctx, DefaultHealthTargets)
+		for _, cls := range allSynthClasses {
+			matrix[cls] = append(matrix[cls], scoreClassPair(cls, spec.ID, r1, r2, false))
+		}
+	}
+	return nil
+}
+
+func scoreClassPair(cls ServiceClass, stratID string, r1, r2 []HealthResult, directBonus bool) ClassScore {
+	var passed, total int
+	var sumLat int64
+	for idx, r := range r1 {
+		if r.Class != cls {
+			continue
+		}
+		total += 2
+		if r.OK {
+			passed++
+			sumLat += r.LatencyMs
+		}
+		if r2[idx].OK {
+			passed++
+			sumLat += r2[idx].LatencyMs
+		}
+	}
+	var avg int64
+	if passed > 0 {
+		avg = sumLat / int64(passed)
+	}
+	// Prefer direct_none on ties (zero interference with Epic covers & game ping!)
+	if directBonus && avg > 25 {
+		avg -= 25
+	}
+	return ClassScore{
+		StrategyID:   stratID,
+		Passed:       passed,
+		Total:        total,
+		AvgLatencyMs: avg,
+	}
+}
+
+// watchdogCanaryTargets are lightweight endpoints checked by RunWatchdog
+// so background monitoring NEVER causes bandwidth spikes or ping jitter.
+var watchdogCanaryTargets = []HealthTarget{
+	{Class: ClassYouTube, Name: "YouTube Web", Host: "www.youtube.com", Port: 443, Path: "/robots.txt"},
+	{Class: ClassDiscord, Name: "Discord Main (>36KB)", Host: "discord.com", Port: 443, Path: "/app", Check32K: true},
+	{Class: ClassDiscord, Name: "Discord CDN (>36KB)", Host: "cdn.discordapp.com", Port: 443, Path: "/assets/og_img_discord_home.png", Check32K: true},
+	{Class: ClassDiscord, Name: "Discord Photos (>36KB)", Host: "media.discordapp.net", Port: 443, Path: "/assets/og_img_discord_home.png", Check32K: true},
+	{Class: ClassCloudflare, Name: "X / Twitter (>24KB)", Host: "x.com", Port: 443, Path: "/home", Check32K: true},
+}
+
+// watchdogFailStale reports whether a prior single Watchdog failure is too old
+// (e.g. from before a 20-minute game pause or PC sleep) to count as consecutive.
+func watchdogFailStale(lastFailAt, now time.Time, interval time.Duration) bool {
+	if lastFailAt.IsZero() {
+		return false
+	}
+	maxAge := interval * 2
+	if maxAge < 10*time.Minute {
+		maxAge = 10 * time.Minute
+	}
+	return now.Sub(lastFailAt) > maxAge
+}
+
+// RunWatchdog periodically verifies live service health using lightweight canaries and triggers
+// automatic re-synthesis only if TSPU breaks YouTube/Discord/X twice in a row while no game is running.
+func (s *Synthesizer) RunWatchdog(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 4 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	consecutiveFails := 0
+	var lastFailAt time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			st := s.Manager.Status()
+			if !st.Running || st.PausedAntiCheat || !st.Profile.WatchdogEnabled || s.IsSynthesizing() {
+				continue
+			}
+			if s.IsGameRunning != nil && s.IsGameRunning() != "" {
+				// Never carry a pre-match single failure across an entire game session
+				consecutiveFails = 0
+				lastFailAt = time.Time{}
+				continue
+			}
+
+			health := s.probeTargets(ctx, watchdogCanaryTargets)
+			criticalDown := 0
+			var failedHosts []string
+			for _, h := range health {
+				if !h.OK {
+					criticalDown++
+					failedHosts = append(failedHosts, h.Host)
+				}
+			}
+			if criticalDown >= 1 {
+				now := time.Now()
+				if consecutiveFails > 0 && watchdogFailStale(lastFailAt, now, interval) {
+					consecutiveFails = 0
+				}
+				consecutiveFails++
+				lastFailAt = now
+				log.Printf("[watchdog] обнаружена деградация %d/%d ключевых сервисов (подряд: %d/2 | fail: %s)",
+					criticalDown, len(watchdogCanaryTargets), consecutiveFails, strings.Join(failedHosts, ", "))
+				if consecutiveFails >= 2 {
+					if s.IsGameRunning != nil && s.IsGameRunning() != "" {
+						consecutiveFails = 0
+						lastFailAt = time.Time{}
+						continue
+					}
+					consecutiveFails = 0
+					lastFailAt = time.Time{}
+					log.Printf("[watchdog] запуск автоматического ре-синтеза стратегий...")
+					_, _ = s.Synthesize(ctx)
+				}
+			} else {
+				consecutiveFails = 0
+				lastFailAt = time.Time{}
+			}
+		}
+	}
+}
+
+func (s *Synthesizer) setProgressStep(step, total int, msg string) {
+	s.mu.Lock()
+	s.progressStep = step
+	s.progressTotal = total
+	s.progress = msg
+	s.mu.Unlock()
+}
+
+func filterTargets(all []HealthTarget, cls ServiceClass) []HealthTarget {
+	var out []HealthTarget
+	for _, t := range all {
+		if t.Class == cls {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func pickWinner(scores []ClassScore, fallback string) string {
+	return pickWinnerForClass("", scores, fallback)
+}
+
+func isFakeStrategy(id string) bool {
+	return id != "seqovl_clean" && id != "hostfakesplit_ts" && id != "direct_none"
+}
+
+func pickWinnerForClass(cls ServiceClass, scores []ClassScore, fallback string) string {
+	return pickTopForClass(cls, scores, fallback, 1)[0]
+}
+
+// pickTopForClass ranks strategy scores (higher Passed, fake preference on Discord/Cloudflare ties,
+// then lower AvgLatencyMs) and returns up to maxN distinct winning strategy IDs.
+func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, maxN int) []string {
+	if maxN <= 0 {
+		maxN = 1
+	}
+	if len(scores) == 0 {
+		if fallback == "" {
+			return []string{Catalog[0].ID}
+		}
+		return []string{fallback}
+	}
+
+	ranked := make([]ClassScore, len(scores))
+	copy(ranked, scores)
+	preferFake := cls == ClassDiscord || cls == ClassCloudflare
+	preferDirect := cls == ClassGames
+
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.Passed != b.Passed {
+			return a.Passed > b.Passed
+		}
+		if a.Passed > 0 && preferDirect {
+			ad, bd := a.StrategyID == "direct_none", b.StrategyID == "direct_none"
+			if ad != bd {
+				return ad
+			}
+		}
+		if a.Passed > 0 && preferFake {
+			af, bf := isFakeStrategy(a.StrategyID), isFakeStrategy(b.StrategyID)
+			if af != bf {
+				return af
+			}
+		}
+		aLat, bLat := a.AvgLatencyMs, b.AvgLatencyMs
+		if aLat <= 0 {
+			aLat = 1<<62 - 1
+		}
+		if bLat <= 0 {
+			bLat = 1<<62 - 1
+		}
+		return aLat < bLat
+	})
+
+	if ranked[0].Passed <= 0 && fallback != "" {
+		return []string{fallback}
+	}
+
+	seen := make(map[string]bool, maxN)
+	out := make([]string, 0, maxN)
+	for _, sc := range ranked {
+		if sc.StrategyID == "" || seen[sc.StrategyID] {
+			continue
+		}
+		// Never populate fallback slots with completely dead strategies (0 passed) when winners exist
+		if len(out) > 0 && sc.Passed <= 0 {
+			break
+		}
+		seen[sc.StrategyID] = true
+		out = append(out, sc.StrategyID)
+		if len(out) >= maxN {
+			break
+		}
+	}
+	if len(out) == 0 {
+		if fallback == "" {
+			return []string{Catalog[0].ID}
+		}
+		return []string{fallback}
+	}
+	return out
+}
+
+func (s *Synthesizer) probeTargets(ctx context.Context, targets []HealthTarget) []HealthResult {
+	out := make([]HealthResult, len(targets))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+
+	for i, t := range targets {
+		wg.Add(1)
+		go func(idx int, tgt HealthTarget) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			out[idx] = s.probeOneFromSlot(ctx, tgt, -1, nil)
+		}(i, t)
+	}
+	wg.Wait()
+	return out
+}
+
+func (s *Synthesizer) probeOne(ctx context.Context, t HealthTarget) HealthResult {
+	return s.probeOneFromSlot(ctx, t, -1, nil)
+}
+
+func (s *Synthesizer) probeOneFromSlot(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32) HealthResult {
+	var last HealthResult
+	for attempt := 0; attempt < 2; attempt++ {
+		last = s.probeAttempt(ctx, t, slot, slotCounter)
+		if last.OK {
+			return last
+		}
+		if attempt == 0 && (t.Class == ClassYouTube || t.Class == ClassDiscord || t.Class == ClassCloudflare) {
+			time.Sleep(220 * time.Millisecond)
+			continue
+		}
+		break
+	}
+	return last
+}
+
+func (s *Synthesizer) dialWithOptionalSlot(ctx context.Context, targetAddr string, slot int, slotCounter *uint32) (net.Conn, error) {
+	if slot < 0 || slotCounter == nil {
+		return (&net.Dialer{Timeout: 3000 * time.Millisecond}).DialContext(ctx, "tcp", targetAddr)
+	}
+
+	var lastErr error
+	for retry := 0; retry < ProbePortStride; retry++ {
+		if retry >= 16 {
+			break
+		}
+		off := int(atomic.AddUint32(slotCounter, 1)-1) % ProbePortStride
+		port := ProbePortBase + slot*ProbePortStride + off
+		dialer := &net.Dialer{
+			Timeout:   3000 * time.Millisecond,
+			LocalAddr: &net.TCPAddr{IP: net.IPv4zero, Port: port},
+		}
+		conn, err := dialer.DialContext(ctx, "tcp4", targetAddr)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		errLower := strings.ToLower(err.Error())
+		if strings.Contains(errLower, "address already in use") || strings.Contains(errLower, "only one usage") || strings.Contains(errLower, "bind:") {
+			continue
+		}
+		return nil, err
+	}
+	return nil, lastErr
+}
+
+func (s *Synthesizer) probeAttempt(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32) HealthResult {
+	res := HealthResult{
+		Class: t.Class,
+		Name:  t.Name,
+		Host:  t.Host,
+	}
+
+	dnsRes, err := s.Resolver.Resolve(ctx, t.Host, false)
+	if err != nil || len(dnsRes.IPs) == 0 {
+		res.Error = fmt.Sprintf("dns: %v", err)
+		return res
+	}
+
+	start := time.Now()
+	tcpStart := start
+	dialCtx, dialCancel := context.WithTimeout(ctx, 3000*time.Millisecond)
+	defer dialCancel()
+
+	rawConn, err := s.dialWithOptionalSlot(dialCtx, net.JoinHostPort(dnsRes.IPs[0].String(), strconv.Itoa(t.Port)), slot, slotCounter)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	tcpMs := time.Since(tcpStart).Milliseconds()
+	if tcpMs < 1 {
+		tcpMs = 1
+	}
+	defer rawConn.Close()
+
+	tlsTimeout := 3500 * time.Millisecond
+	if t.Class == ClassYouTube {
+		tlsTimeout = 4500 * time.Millisecond
+	}
+	tlsCtx, tlsCancel := context.WithTimeout(ctx, tlsTimeout)
+	defer tlsCancel()
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName: t.Host,
+		MinVersion: tls.VersionTLS12,
+	})
+	_ = rawConn.SetDeadline(time.Now().Add(tlsTimeout))
+	if err := tlsConn.HandshakeContext(tlsCtx); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", t.Path, t.Host)
+	if _, err := tlsConn.Write([]byte(req)); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+
+	need := 512
+	readWait := 2500 * time.Millisecond
+	if t.Check32K {
+		need = 36 * 1024
+		readWait = 4500 * time.Millisecond
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(readWait))
+
+	buf := make([]byte, 8192)
+	total := 0
+	for total < need {
+		n, rerr := tlsConn.Read(buf)
+		total += n
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			if total >= 200 && !t.Check32K {
+				break
+			}
+			res.BytesRead = total
+			res.Error = rerr.Error()
+			return res
+		}
+	}
+	if total == 0 {
+		res.Error = "empty response"
+		return res
+	}
+
+	res.OK = true
+	res.PingMs = tcpMs
+	res.BytesRead = total
+	res.LatencyMs = time.Since(start).Milliseconds()
+	return res
+}
+
+// SiteStrategyResult holds the outcome of probing one catalog strategy against a single user-specified host.
+type SiteStrategyResult struct {
+	StrategyID   string `json:"strategy_id"`
+	StrategyName string `json:"strategy_name"`
+	OK           bool   `json:"ok"`
+	PingMs       int64  `json:"ping_ms,omitempty"`
+	LatencyMs    int64  `json:"latency_ms,omitempty"`
+	BytesRead    int    `json:"bytes_read,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+// SiteProbeReport summarizes a zero-restart parallel probe of ALL catalog strategies against one domain.
+type SiteProbeReport struct {
+	Host             string               `json:"host"`
+	ResolvedIP       string               `json:"resolved_ip,omitempty"`
+	TargetClass      ServiceClass         `json:"target_class"`
+	DurationMs       int64                `json:"duration_ms"`
+	PassedCount      int                  `json:"passed_count"`
+	TotalCount       int                  `json:"total_count"`
+	BestStrategyID   string               `json:"best_strategy_id,omitempty"`
+	BestStrategyName string               `json:"best_strategy_name,omitempty"`
+	BestLatencyMs    int64                `json:"best_latency_ms,omitempty"`
+	Summary          string               `json:"summary"`
+	Results          []SiteStrategyResult `json:"results"`
+}
+
+func classifyHostForStrategy(host string, ip net.IP) ServiceClass {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, dom := range []string{"youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "ggpht.com"} {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return ClassYouTube
+		}
+	}
+	for _, dom := range []string{"discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media", "discordcdn.com"} {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return ClassDiscord
+		}
+	}
+	if IsCloudflareIP(ip) {
+		return ClassCloudflare
+	}
+	return ClassGeneral
+}
+
+// ProbeSiteStrategies runs a fast (~3-4s) zero-restart parallel test of ALL catalog strategies
+// against a single domain via isolated probe ports 41000..42999 (never disrupts active Discord/YouTube/games!).
+func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (*SiteProbeReport, error) {
+	host := NormalizeHostInput(rawHost)
+	if host == "" {
+		return nil, fmt.Errorf("некорректный адрес сайта")
+	}
+	if !s.running.CompareAndSwap(false, true) {
+		return nil, fmt.Errorf("сейчас уже выполняется подбор стратегий — дождитесь окончания")
+	}
+	defer s.running.Store(false)
+
+	startAll := time.Now()
+	dnsRes, err := s.Resolver.Resolve(ctx, host, false)
+	if err != nil || len(dnsRes.IPs) == 0 {
+		return nil, fmt.Errorf("не удалось определить IP для %s: %v", host, err)
+	}
+	resolvedIP := dnsRes.IPs[0]
+	targetClass := classifyHostForStrategy(host, resolvedIP)
+
+	probeArgs, slotMap := BuildProbeWinwsArgs(s.Manager.EngineDir, Catalog)
+	stopProbe, perr := s.Manager.StartProbeProcess(probeArgs)
+	if perr != nil {
+		return nil, fmt.Errorf("не удалось запустить изолированный тест стратегий: %v", perr)
+	}
+	defer stopProbe()
+
+	tgt := HealthTarget{
+		Class:    targetClass,
+		Name:     host,
+		Host:     host,
+		Port:     443,
+		Path:     "/",
+		Check32K: true,
+	}
+
+	results := make([]SiteStrategyResult, len(Catalog))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 14)
+
+	for i, spec := range Catalog {
+		slot, ok := slotMap[spec.ID]
+		if !ok {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, sp StrategySpec, sl int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var counter uint32 = uint32((time.Now().UnixNano() + int64(idx*7)) % ProbePortStride)
+			hr := s.probeAttempt(ctx, tgt, sl, &counter)
+			results[idx] = SiteStrategyResult{
+				StrategyID:   sp.ID,
+				StrategyName: sp.Name,
+				OK:           hr.OK,
+				PingMs:       hr.PingMs,
+				LatencyMs:    hr.LatencyMs,
+				BytesRead:    hr.BytesRead,
+				Error:        hr.Error,
+			}
+		}(i, spec, slot)
+	}
+	wg.Wait()
+
+	// Rank results: OK first -> non-direct preferred if direct didn't beat it unless direct is fastest & OK ->
+	// multi-fake preferred on Cloudflare/Discord ties -> lowest LatencyMs.
+	ranked := make([]SiteStrategyResult, 0, len(results))
+	passed := 0
+	for _, r := range results {
+		if r.StrategyID == "" {
+			continue
+		}
+		if r.OK {
+			passed++
+		}
+		ranked = append(ranked, r)
+	}
+	preferFake := targetClass == ClassCloudflare || targetClass == ClassDiscord
+	sort.SliceStable(ranked, func(i, j int) bool {
+		a, b := ranked[i], ranked[j]
+		if a.OK != b.OK {
+			return a.OK
+		}
+		if !a.OK {
+			return a.BytesRead > b.BytesRead
+		}
+		if preferFake {
+			af, bf := isFakeStrategy(a.StrategyID), isFakeStrategy(b.StrategyID)
+			if af != bf {
+				return af
+			}
+		}
+		return a.LatencyMs < b.LatencyMs
+	})
+
+	rep := &SiteProbeReport{
+		Host:        host,
+		ResolvedIP:  resolvedIP.String(),
+		TargetClass: targetClass,
+		DurationMs:  time.Since(startAll).Milliseconds(),
+		PassedCount: passed,
+		TotalCount:  len(ranked),
+		Results:     ranked,
+	}
+
+	// Pick best non-direct strategy (or direct_none if ONLY direct worked!)
+	for _, r := range ranked {
+		if r.OK && r.StrategyID != "direct_none" {
+			rep.BestStrategyID = r.StrategyID
+			rep.BestStrategyName = r.StrategyName
+			rep.BestLatencyMs = r.LatencyMs
+			break
+		}
+	}
+	if rep.BestStrategyID == "" && len(ranked) > 0 && ranked[0].OK {
+		rep.BestStrategyID = ranked[0].StrategyID
+		rep.BestStrategyName = ranked[0].StrategyName
+		rep.BestLatencyMs = ranked[0].LatencyMs
+	}
+
+	if rep.PassedCount == 0 {
+		rep.Summary = fmt.Sprintf("Ни одна из %d DPI-стратегий не пробила %s (IP %s) — сайт заблокирован по IP или нужен прокси/VPN.", rep.TotalCount, host, resolvedIP)
+	} else if rep.BestStrategyID == "direct_none" {
+		rep.Summary = fmt.Sprintf("%s открывается напрямую (%d мс) — добавьте его в «Исключения».", host, rep.BestLatencyMs)
+	} else {
+		rep.Summary = fmt.Sprintf("Пробито %d/%d стратегий! Лучшая для %s: %s (%d мс).", rep.PassedCount, rep.TotalCount, host, rep.BestStrategyName, rep.BestLatencyMs)
+	}
+	return rep, nil
+}

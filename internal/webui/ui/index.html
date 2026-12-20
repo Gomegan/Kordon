@@ -1,0 +1,2609 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Kordon</title>
+<style>
+  /*
+   * Kordon Desktop UI — Native Windows 11 / Fluent 2 Dark Theme + Material 3 Tonal Hierarchy
+   * Surfaces: #171719 (NavView) -> #1E1E21 (Canvas) -> #252529 (Card) -> #2F2F35 (Control)
+   * Single desaturated steel-blue accent: #7A9EC2 (zero neon, zero glow)
+   */
+  :root {
+    color-scheme: dark;
+    --nav-bg: #171719;
+    --canvas: #1E1E21;
+    --card: #252529;
+    --card-hover: #2A2A30;
+    --ctrl: #2F2F35;
+    --ctrl-hover: #37373F;
+    --ctrl-active: #28282E;
+    --input-bg: #1B1B1E;
+    --log-bg: #161618;
+
+    --stroke: #303036;
+    --stroke-subtle: #27272C;
+    --stroke-strong: #41414A;
+
+    --text: #F2F2F4;
+    --text-secondary: #9A9AA2;
+    --text-muted: #707078;
+
+    --accent: #7A9EC2;
+    --accent-hover: #8AAED1;
+    --accent-ink: #12151A;
+    --accent-soft: rgba(122, 158, 194, 0.14);
+    --accent-border: rgba(122, 158, 194, 0.34);
+
+    --ok-dot: #7A9EC2;
+    --warn-dot: #C9A45C;
+    --warn-bg: #262219;
+    --warn-border: #4D422A;
+    --warn-text: #E2C78A;
+
+    --err-dot: #C97878;
+    --err-bg: #281B1D;
+    --err-border: #523035;
+    --err-text: #E5A1A1;
+
+    --radius-sm: 4px;
+    --radius-md: 6px;
+    --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --font-mono: 'Cascadia Mono', 'Consolas', ui-monospace, monospace;
+
+    accent-color: var(--accent);
+    scrollbar-color: #3C3C44 #1E1E21;
+    scrollbar-width: thin;
+  }
+
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--canvas);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.42;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  input, textarea, pre, code, .selectable {
+    user-select: text;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+
+  :where(button, a, input, select, textarea):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #3A3A42;
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #4B4B55;
+  }
+
+  /* Two-Column Windows 11 Shell */
+  .shell {
+    display: grid;
+    grid-template-columns: 196px minmax(0, 1fr);
+    width: 100%;
+    height: 100vh;
+    background: var(--canvas);
+  }
+
+  /* Left Fluent 2 NavigationView */
+  .nav {
+    background: var(--nav-bg);
+    border-right: 1px solid var(--stroke-subtle);
+    padding: 12px 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 0;
+  }
+
+  .nav-top {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .nav-brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 4px 10px 6px;
+  }
+
+  .nav-brand svg {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 16px;
+  }
+
+  .nav-brand-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--text);
+  }
+
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .nav-btn {
+    position: relative;
+    width: 100%;
+    height: 36px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 400;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .nav-btn:hover {
+    background: #212126;
+    color: var(--text);
+  }
+
+  .nav-btn.active {
+    background: #242429;
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .nav-btn.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 9px;
+    bottom: 9px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--accent);
+  }
+
+  .nav-btn svg {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    opacity: 0.82;
+  }
+
+  .nav-btn.active svg {
+    opacity: 1;
+  }
+
+  .nav-bottom {
+    border-top: 1px solid var(--stroke-subtle);
+    padding: 10px 10px 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .nav-meta {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .nav-quit {
+    width: 100%;
+    height: 32px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .nav-quit:hover {
+    background: #222227;
+    color: var(--text);
+  }
+
+  .nav-quit[data-armed="1"] {
+    background: var(--err-bg);
+    border-color: var(--err-border);
+    color: var(--err-text);
+  }
+
+  .nav-quit svg {
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+  }
+
+  /* Main Scrollable Content Area */
+  .main {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    overflow-y: auto;
+    padding: 18px 22px 20px;
+  }
+
+  .page {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    max-width: 720px;
+  }
+
+  .page.full-height {
+    height: 100%;
+    max-width: none;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .page-title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+
+  .page-sub {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Contextual Alert Banner (only shown on real issues) */
+  .banner {
+    display: none;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 11px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    font-size: 12.5px;
+    line-height: 1.42;
+  }
+
+  .banner.visible {
+    display: flex;
+  }
+
+  .banner[data-tone="err"] {
+    border-color: var(--err-border);
+    background: var(--err-bg);
+    color: var(--err-text);
+  }
+
+  .banner-icon {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 16px;
+    margin-top: 1px;
+  }
+
+  .banner-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .banner-body strong {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 2px;
+  }
+
+  .banner-act {
+    margin-top: 8px;
+  }
+
+  /* Fluent 2 Settings Card */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--stroke);
+    border-radius: var(--radius-md);
+  }
+
+  .card-pad {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .card-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .card-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .card-desc {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  /* Top Status Card */
+  .status-card {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .status-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .status-left {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .status-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: 0 0 8px;
+    background: var(--text-muted);
+  }
+
+  .status-dot[data-tone="ok"] { background: var(--ok-dot); }
+  .status-dot[data-tone="warn"] { background: var(--warn-dot); }
+  .status-dot[data-tone="err"] { background: var(--err-dot); }
+
+  .status-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .status-meta {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .progress-wrap {
+    display: none;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 2px;
+  }
+
+  .progress-wrap.visible {
+    display: flex;
+  }
+
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--warn-text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  progress.f-progress {
+    width: 100%;
+    height: 4px;
+    appearance: none;
+    border: none;
+    border-radius: 2px;
+    background: #32323A;
+    overflow: hidden;
+  }
+  progress.f-progress::-webkit-progress-bar {
+    background: #32323A;
+  }
+  progress.f-progress::-webkit-progress-value {
+    background: var(--warn-dot);
+    transition: width 200ms ease;
+  }
+
+  /* Fluent 2 Buttons */
+  .btn {
+    height: 32px;
+    padding: 0 14px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke-strong);
+    background: var(--ctrl);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--ctrl-hover);
+    border-color: #4D4D58;
+  }
+
+  .btn:active:not(:disabled) {
+    background: var(--ctrl-active);
+  }
+
+  .btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .btn-accent {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .btn-accent:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+
+  .btn-sm {
+    height: 28px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+
+  .text-link {
+    border: none;
+    background: transparent;
+    padding: 2px 4px;
+    border-radius: var(--radius-sm);
+    color: var(--accent);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color 120ms ease, background-color 120ms ease;
+  }
+
+  .text-link:hover:not(:disabled) {
+    color: var(--accent-hover);
+    background: var(--accent-soft);
+  }
+
+  .text-link:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  /* Grouped Fluent 2 Toggle Rows */
+  .list-row {
+    padding: 11px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    border-top: 1px solid #2E2E34;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }
+
+  .list-row:first-child {
+    border-top: none;
+    border-radius: var(--radius-md) var(--radius-md) 0 0;
+  }
+
+  .list-row:last-child {
+    border-radius: 0 0 var(--radius-md) var(--radius-md);
+  }
+
+  .list-row:hover {
+    background: var(--card-hover);
+  }
+
+  .lr-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .lr-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text);
+  }
+
+  .lr-desc {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Authentic Windows 11 Dark ToggleSwitch */
+  .w-switch {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 40px;
+    height: 20px;
+    border-radius: 10px;
+    background: transparent;
+    border: 1px solid #76767F;
+    position: relative;
+    cursor: pointer;
+    flex: 0 0 40px;
+    margin: 0;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .w-switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #A4A4AC;
+    transition: transform 140ms ease, background-color 140ms ease;
+  }
+
+  .w-switch:hover:not(:checked) {
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .w-switch:checked {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .w-switch:checked::after {
+    transform: translateX(20px);
+    background: #141417;
+  }
+
+  .w-switch:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Section Header & 5-Column Services Strip */
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: -6px;
+  }
+
+  .sec-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .svc-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
+  .svc-cell {
+    padding: 10px 12px;
+    border-left: 1px solid #2E2E34;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .svc-cell:first-child {
+    border-left: none;
+  }
+
+  .svc-name {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .svc-val {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .svc-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    flex: 0 0 5px;
+    background: var(--text-muted);
+  }
+
+  .svc-val[data-state="ok"] .svc-dot { background: var(--ok-dot); }
+  .svc-val[data-state="warn"] .svc-dot { background: var(--warn-dot); }
+  .svc-val[data-state="err"] .svc-dot { background: var(--err-dot); }
+  .svc-val[data-state="err"] { color: var(--err-text); }
+  .svc-val[data-state="warn"] { color: var(--warn-text); }
+  .svc-val[data-state="idle"] { color: var(--text-muted); }
+
+  /* Routes / Advanced Controls */
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .field-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 12px;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .field.full {
+    grid-column: 1 / -1;
+  }
+
+  .field label {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .field select,
+  .field input[type="text"],
+  .field textarea {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke-strong);
+    background: var(--input-bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+  }
+
+  .field select:hover,
+  .field input[type="text"]:hover,
+  .field textarea:hover {
+    border-color: #50505C;
+  }
+
+  .field textarea {
+    min-height: 64px;
+    resize: vertical;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 13px;
+    color: var(--text);
+    cursor: pointer;
+  }
+
+  .check-row input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .ai-results {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid #2E2E34;
+    padding-top: 8px;
+    gap: 6px;
+  }
+
+  .ai-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+  }
+
+  .ai-ok {
+    font-family: var(--font-mono);
+    color: var(--accent);
+  }
+
+  .ai-err {
+    font-family: var(--font-mono);
+    color: var(--err-text);
+  }
+
+  /* Tools: Telegram Proxies & Site Doctor */
+  .inline-form {
+    display: flex;
+    gap: 8px;
+  }
+
+  .inline-form input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke-strong);
+    background: var(--input-bg);
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+  }
+
+  .proxy-list {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid #2E2E34;
+    border-radius: var(--radius-sm);
+    background: var(--input-bg);
+    max-height: 250px;
+    overflow-y: auto;
+  }
+
+  .proxy-empty {
+    padding: 14px 12px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .proxy-row {
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-top: 1px solid #26262C;
+  }
+
+  .proxy-row:first-child {
+    border-top: none;
+  }
+
+  .proxy-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .proxy-host {
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .proxy-sub {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .proxy-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .diag-box {
+    padding: 11px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke);
+    background: var(--input-bg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+  }
+
+  .diag-box[data-tone="ok"] {
+    border-color: var(--accent-border);
+  }
+  .diag-box[data-tone="warn"] {
+    border-color: var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+  }
+  .diag-box[data-tone="err"] {
+    border-color: var(--err-border);
+    background: var(--err-bg);
+    color: var(--err-text);
+  }
+
+  .diag-meta {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  /* Log Viewer */
+  .log-box {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--stroke);
+    background: var(--log-bg);
+    color: #C8C8D0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Non-blocking Fluent Toast (always on top, no modals!) */
+  .toast {
+    position: fixed;
+    right: 18px;
+    bottom: 16px;
+    z-index: 90;
+    padding: 9px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--stroke-strong);
+    background: #2C2C33;
+    color: var(--text);
+    font-size: 12.5px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    transform: translateY(6px);
+    pointer-events: none;
+    transition: opacity 150ms ease, transform 150ms ease;
+  }
+
+  .toast.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  /* Compact Fluent 2 domain chip lists & maintenance controls */
+  .domain-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid #2E2E34;
+    background: var(--input-bg);
+  }
+
+  .domain-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-height: 22px;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px 2px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke-strong);
+    background: var(--surface);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .chip-del {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 0 2px;
+    font-size: 13px;
+    line-height: 1;
+  }
+
+  .chip-del:hover {
+    color: var(--err-text);
+  }
+
+  .chip-empty {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .chip-add {
+    display: flex;
+    gap: 6px;
+  }
+
+  .chip-add input {
+    flex: 1;
+    min-width: 0;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke-strong);
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+  }
+
+  .diag-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .maint-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .btn-danger-armed {
+    border-color: var(--err-border) !important;
+    background: var(--err-bg) !important;
+    color: var(--err-text) !important;
+  }
+
+  @media (max-width: 640px) {
+    .shell {
+      grid-template-columns: 164px minmax(0, 1fr);
+    }
+    .field-grid {
+      grid-template-columns: 1fr;
+    }
+    .svc-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Left Windows 11 NavigationView -->
+  <aside class="nav" aria-label="Разделы Kordon">
+    <div class="nav-top">
+      <div class="nav-brand">
+        <svg viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <rect x="3" y="2.5" width="2.4" height="13" fill="#EAEAEF"/>
+          <rect x="12.6" y="2.5" width="2.4" height="13" fill="#EAEAEF"/>
+          <rect x="5.4" y="6.2" width="4.4" height="2" fill="#7A9EC2"/>
+          <rect x="8.2" y="9.8" width="4.4" height="2" fill="#EAEAEF"/>
+        </svg>
+        <span class="nav-brand-name">Kordon</span>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-btn active" data-tab="overview">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+            <rect x="2" y="2" width="5" height="5" rx="1"/>
+            <rect x="9" y="2" width="5" height="5" rx="1"/>
+            <rect x="2" y="9" width="5" height="5" rx="1"/>
+            <rect x="9" y="9" width="5" height="5" rx="1"/>
+          </svg>
+          <span>Обзор</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="routes">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/>
+            <circle cx="5.5" cy="4" r="1.4" fill="#171719"/>
+            <circle cx="10.5" cy="8" r="1.4" fill="#171719"/>
+            <circle cx="6.5" cy="12" r="1.4" fill="#171719"/>
+          </svg>
+          <span>Маршруты</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="tools">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5"/>
+            <path d="M10.5 10.5L14 14"/>
+          </svg>
+          <span>Инструменты</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="logs">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+            <rect x="2" y="2.5" width="12" height="11" rx="1.5"/>
+            <path d="M4.5 6h7M4.5 9h5"/>
+          </svg>
+          <span>Журнал</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="nav-bottom">
+      <div class="nav-meta" id="navMeta">Проверка сети…</div>
+      <button type="button" class="nav-quit" id="btnQuit">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+          <path d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 11L13.5 8L10.5 5M13.5 8H6"/>
+        </svg>
+        <span id="btnQuitText">Выйти</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- Right Main Content Area -->
+  <main class="main" id="mainScroll">
+    <!-- TAB 1: Overview -->
+    <section class="page" id="tab-overview">
+      <div class="page-head">
+        <h1 class="page-title">Обзор</h1>
+        <span class="page-sub" id="ovProfileSub">Загрузка…</span>
+      </div>
+
+      <div class="banner" id="alertBanner" role="alert">
+        <svg class="banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+        <div class="banner-body">
+          <strong id="alertTitle"></strong>
+          <span id="alertText"></span>
+          <div class="banner-act btn-row" id="alertActWrap" hidden>
+            <button type="button" class="btn btn-sm" id="alertActBtn"></button>
+            <button type="button" class="btn btn-sm" id="alertActBtn2" hidden></button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card status-card">
+        <div class="status-top">
+          <div class="status-left">
+            <div class="status-title-row">
+              <span class="status-dot" id="stDot" data-tone="idle"></span>
+              <span class="status-title" id="stTitle">Подключение…</span>
+            </div>
+            <div class="status-meta" id="stMeta">Проверяем соединение с провайдером</div>
+          </div>
+          <button type="button" class="btn" id="btnPower">Приостановить</button>
+        </div>
+
+        <div class="progress-wrap" id="progressWrap">
+          <div class="progress-meta">
+            <span id="progressLabel">Настройка под провайдера…</span>
+            <span id="progressCount"></span>
+          </div>
+          <progress class="f-progress" id="progressBar" max="10" value="1"></progress>
+        </div>
+      </div>
+
+      <div class="card">
+        <label class="list-row" for="swGames">
+          <span class="lr-copy">
+            <span class="lr-title">Игры и Discord без лишнего пинга</span>
+            <span class="lr-desc" id="descGames">Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP</span>
+          </span>
+          <input class="w-switch" type="checkbox" role="switch" id="swGames" checked>
+        </label>
+
+        <label class="list-row" for="swAI">
+          <span class="lr-copy">
+            <span class="lr-title">Нейросети</span>
+            <span class="lr-desc" id="descAI">Gemini, Claude, ChatGPT и артефакты</span>
+          </span>
+          <input class="w-switch" type="checkbox" role="switch" id="swAI" checked>
+        </label>
+
+        <label class="list-row" for="swTwitch">
+          <span class="lr-copy">
+            <span class="lr-title">Twitch 1080p и 2K</span>
+            <span class="lr-desc" id="descTwitch">Манифест через прокси · видеопоток напрямую</span>
+          </span>
+          <input class="w-switch" type="checkbox" role="switch" id="swTwitch" checked>
+        </label>
+
+        <label class="list-row" for="swAutostart">
+          <span class="lr-copy">
+            <span class="lr-title">Запускать с Windows</span>
+            <span class="lr-desc">Тихо в системном трее при старте системы</span>
+          </span>
+          <input class="w-switch" type="checkbox" role="switch" id="swAutostart">
+        </label>
+      </div>
+
+      <div class="sec-head">
+        <span class="sec-label">Состояние сервисов</span>
+        <button type="button" class="text-link" id="btnCheckAll">Проверить</button>
+      </div>
+
+      <div class="card svc-grid" aria-label="Доступность сервисов">
+        <div class="svc-cell">
+          <span class="svc-name">YouTube</span>
+          <span class="svc-val" id="svcYT" data-state="idle"><span class="svc-dot"></span><span>…</span></span>
+        </div>
+        <div class="svc-cell">
+          <span class="svc-name">Discord</span>
+          <span class="svc-val" id="svcDC" data-state="idle"><span class="svc-dot"></span><span>…</span></span>
+        </div>
+        <div class="svc-cell">
+          <span class="svc-name">Игры</span>
+          <span class="svc-val" id="svcGM" data-state="idle"><span class="svc-dot"></span><span>…</span></span>
+        </div>
+        <div class="svc-cell">
+          <span class="svc-name">Twitch</span>
+          <span class="svc-val" id="svcTW" data-state="idle"><span class="svc-dot"></span><span>…</span></span>
+        </div>
+        <div class="svc-cell">
+          <span class="svc-name">ИИ</span>
+          <span class="svc-val" id="svcAI" data-state="idle"><span class="svc-dot"></span><span>…</span></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Routes & Advanced Settings -->
+    <section class="page" id="tab-routes" hidden>
+      <div class="page-head">
+        <h1 class="page-title">Маршруты и стратегии</h1>
+        <button type="button" class="btn btn-sm" id="btnSynth">Подобрать под провайдера</button>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title-row">
+          <h2 class="card-title">Обслуживание</h2>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" id="btnAC">Пауза для античита</button>
+          <button type="button" class="btn btn-sm" id="btnECMPReprobe">Переподобрать голос Discord</button>
+          <button type="button" class="btn btn-sm" id="btnAICheck">Проверить нейросети</button>
+          <button type="button" class="btn btn-sm" id="btnAIRefresh">Сменить ИИ-прокси</button>
+        </div>
+        <div class="ai-results" id="aiCheckBox" hidden></div>
+      </div>
+
+      <div class="card card-pad">
+        <h2 class="card-title">Стратегии обхода</h2>
+        <div class="field-grid">
+          <div class="field">
+            <label for="pYT">YouTube</label>
+            <select id="pYT"></select>
+          </div>
+          <div class="field">
+            <label for="pDC">Discord и медиа</label>
+            <select id="pDC"></select>
+          </div>
+          <div class="field">
+            <label for="pCF">Cloudflare (16 КБ)</label>
+            <select id="pCF"></select>
+          </div>
+          <div class="field">
+            <label for="pGM">Игры и лаунчеры</label>
+            <select id="pGM"></select>
+          </div>
+          <div class="field full">
+            <label for="pGEN">Остальные сайты</label>
+            <select id="pGEN"></select>
+          </div>
+          <div class="field full">
+            <label for="pDCV">Голос Discord (UDP)</label>
+            <select id="pDCV">
+              <option value="zero_ping">Zero-Ping + Умный маршрут ECMP (рекомендуется)</option>
+              <option value="boost">Boost (winws2 + udplen, резерв для жёсткого ТСПУ)</option>
+              <option value="standard">Standard (winws2 базовый)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pGF">Игровой UDP-фильтр</label>
+            <select id="pGF">
+              <option value="handshake">Handshake-Only 0 мс</option>
+              <option value="off">Выключен</option>
+              <option value="smart">Умный (winws2)</option>
+              <option value="all">Все порты (winws2)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pWS">YouTube Window</label>
+            <select id="pWS">
+              <option value="ws-disorder">WS + Disorder</option>
+              <option value="ws-disorder2">WS + MultiDisorder</option>
+              <option value="ws-fake">WS + Fake</option>
+              <option value="disabled">Выключен</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label for="pCov">Охват зарубежных сайтов</label>
+            <select id="pCov">
+              <option value="all_foreign">Автоматически для всех зарубежных</option>
+              <option value="autohostlist">Автообучение (по сбоям)</option>
+              <option value="lists_only">Только встроенные списки</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="check-list">
+          <label class="check-row" for="pAntiDropECH">
+            <input type="checkbox" id="pAntiDropECH" checked>
+            <span>Защита от фальшивых обрывов ТСПУ, ECH-ловушек и самолечение сайтов</span>
+          </label>
+          <label class="check-row" for="pDCEcmp">
+            <input type="checkbox" id="pDCEcmp" checked>
+            <span>Умный маршрут Discord (защита от скачков пинга ECMP)</span>
+          </label>
+          <label class="check-row" for="pYTQuic">
+            <input type="checkbox" id="pYTQuic">
+            <span>Сбрасывать QUIC для YouTube (принудительный TCP)</span>
+          </label>
+          <label class="check-row" for="pWD">
+            <input type="checkbox" id="pWD">
+            <span>Автовосстановление при сбоях (Watchdog)</span>
+          </label>
+          <label class="check-row" for="pAC">
+            <input type="checkbox" id="pAC">
+            <span>Автопауза при FACEIT / Riot Vanguard</span>
+          </label>
+          <label class="check-row" for="pNoDriver">
+            <input type="checkbox" id="pNoDriver" checked>
+            <span>Бездрайверный режим для браузера во время паузы античита</span>
+          </label>
+          <label class="check-row" for="pSS">
+            <input type="checkbox" id="pSS">
+            <span>Умная проверка профиля при запуске</span>
+          </label>
+        </div>
+
+        <div class="domain-group">
+          <div class="domain-group-head">
+            <span>Домены в обходе (принудительно)</span>
+            <span class="chip-empty" id="cntCustom">0</span>
+          </div>
+          <div class="chip-list" id="listCustom"></div>
+          <div class="chip-add">
+            <input type="text" id="addCustomIn" placeholder="example.com" autocomplete="off">
+            <button type="button" class="btn btn-sm" id="btnAddCustom">Добавить</button>
+          </div>
+        </div>
+
+        <div class="domain-group">
+          <div class="domain-group-head">
+            <span>Исключения (напрямую без обхода)</span>
+            <span class="chip-empty" id="cntExclude">0</span>
+          </div>
+          <div class="chip-list" id="listExclude"></div>
+          <div class="chip-add">
+            <input type="text" id="addExcludeIn" placeholder="site.ru или IP" autocomplete="off">
+            <button type="button" class="btn btn-sm" id="btnAddExclude">Добавить</button>
+          </div>
+        </div>
+
+        <div class="domain-group">
+          <div class="domain-group-head">
+            <span>Без QUIC (принудительный TCP 443)</span>
+            <span class="chip-empty" id="cntQuic">0</span>
+          </div>
+          <div class="chip-list" id="listQuic"></div>
+          <div class="chip-add">
+            <input type="text" id="addQuicIn" placeholder="slow-site.com" autocomplete="off">
+            <button type="button" class="btn btn-sm" id="btnAddQuic">Добавить</button>
+          </div>
+        </div>
+
+        <div>
+          <button type="button" class="btn btn-accent" id="btnSaveAdv">Сохранить стратегии</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Tools (Telegram Proxy + Site Doctor) -->
+    <section class="page" id="tab-tools" hidden>
+      <div class="page-head">
+        <h1 class="page-title">Инструменты</h1>
+        <span class="page-sub">MTProto · Диагностика сайтов</span>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title-row">
+          <h2 class="card-title">Прокси для Telegram (MTProto)</h2>
+          <button type="button" class="btn btn-sm" id="btnRefreshTG">Найти серверы</button>
+        </div>
+        <p class="card-desc" id="tgStatus">Telegram блокируется по IP — нажмите «Найти серверы», выберите быстрый прокси и нажмите «Подключить», чтобы открыть его в Telegram Desktop.</p>
+        <div class="proxy-list" id="tgList">
+          <div class="proxy-empty">Нажмите «Найти серверы» для криптографической проверки живых MTProto-прокси.</div>
+        </div>
+      </div>
+
+      <div class="card card-pad">
+        <h2 class="card-title">Проверка сайта</h2>
+        <p class="card-desc">Введите адрес сайта, который не открывается или тормозит. Kordon проверит DNS, TCP, TLS и геоблок и предложит исправление в один клик.</p>
+        <form class="inline-form" id="docForm">
+          <input type="text" id="docInput" placeholder="например: instagram.com" autocomplete="off">
+          <button type="submit" class="btn btn-accent" id="btnDocRun">Проверить</button>
+        </form>
+        <div id="docResult" hidden></div>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title-row">
+          <h2 class="card-title">Обслуживание</h2>
+          <span class="page-sub" id="appVersion">v1.0.0</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" id="btnToolsDiag">Скопировать диагностику</button>
+          <button type="button" class="btn btn-sm" id="btnRouterExport">Экспорт для роутера</button>
+          <button type="button" class="btn btn-sm" id="btnCheckUpdate">Проверить обновления</button>
+          <button type="button" class="btn btn-sm" id="btnRestoreDNS">Восстановить системный DNS</button>
+          <button type="button" class="btn btn-sm" id="btnUninstall">Полный сброс и удаление следов</button>
+        </div>
+        <div class="maint-note" id="updateStatus" hidden></div>
+        <div class="diag-box" id="routerBox" hidden>
+          <div class="card-title-row">
+            <strong id="routerSummary">Конфиг nfqws2 для OpenWrt / Keenetic</strong>
+            <button type="button" class="btn btn-accent btn-sm" id="btnCopyRouter">Скопировать конфиг</button>
+          </div>
+          <pre class="log-box" id="routerConfig" style="max-height:210px;"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Live Log -->
+    <section class="page full-height" id="tab-logs" hidden>
+      <div class="page-head">
+        <h1 class="page-title">Журнал работы</h1>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm" id="btnDiagReport">Отчёт для поддержки</button>
+          <button type="button" class="btn btn-sm" id="btnLogBottom">В конец</button>
+          <button type="button" class="btn btn-sm" id="btnCopyLog">Скопировать</button>
+        </div>
+      </div>
+      <pre class="log-box" id="logBox">Загрузка журнала…</pre>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+let latestStatus = null;
+let profileSynced = false;
+let advDirty = false;
+let busyPower = false;
+let quitArmedUntil = 0;
+let uninstallArmedUntil = 0;
+let toastTimer = null;
+let currentTab = 'overview';
+let tgLoadedOnce = false;
+
+function showToast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+async function postJSON(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Kordon-UI': '1' },
+    body: body !== undefined ? JSON.stringify(body) : '{}'
+  });
+  let data = null;
+  let rawText = '';
+  try {
+    rawText = await res.text();
+    data = rawText ? JSON.parse(rawText) : null;
+  } catch (_) {}
+  if (!res.ok) {
+    const msg = (data && data.error) || (rawText && rawText.trim()) || ('HTTP ' + res.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+function escapeHTML(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+function setSvcVal(el, state, text) {
+  el.dataset.state = state;
+  el.innerHTML = '<span class="svc-dot"></span><span>' + escapeHTML(text) + '</span>';
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  for (const btn of document.querySelectorAll('.nav-btn')) {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  }
+  for (const sec of document.querySelectorAll('.page')) {
+    sec.hidden = sec.id !== ('tab-' + tab);
+  }
+  if (tab === 'logs' && latestStatus && Array.isArray(latestStatus.logs)) {
+    const box = $('logBox');
+    box.textContent = latestStatus.logs.length ? latestStatus.logs.join('\n') : 'Журнал пока пуст';
+    box.scrollTop = box.scrollHeight;
+  }
+  if (tab === 'tools' && !tgLoadedOnce) {
+    tgLoadedOnce = true;
+    loadTelegramProxies();
+  }
+  $('mainScroll').scrollTop = 0;
+}
+
+for (const btn of document.querySelectorAll('.nav-btn')) {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+}
+
+function populateCatalog(catalog) {
+  if (!catalog || $('pYT').options.length > 0) return;
+  const fields = [
+    { id: 'pYT', allowDirect: false },
+    { id: 'pDC', allowDirect: false },
+    { id: 'pCF', allowDirect: false },
+    { id: 'pGM', allowDirect: true },
+    { id: 'pGEN', allowDirect: false }
+  ];
+  for (const f of fields) {
+    const sel = $(f.id);
+    sel.innerHTML = '';
+    for (const spec of catalog) {
+      if (spec.id === 'direct_none' && !f.allowDirect) continue;
+      const opt = document.createElement('option');
+      opt.value = spec.id;
+      opt.textContent = spec.name;
+      sel.appendChild(opt);
+    }
+  }
+}
+
+function renderDomainChips(listId, countId, domains, removeAction) {
+  const box = $(listId);
+  const items = Array.isArray(domains) ? domains.filter(Boolean) : [];
+  $(countId).textContent = items.length ? String(items.length) : '';
+  box.innerHTML = '';
+  if (!items.length) {
+    const empty = document.createElement('span');
+    empty.className = 'chip-empty';
+    empty.textContent = 'Список пуст';
+    box.appendChild(empty);
+    return;
+  }
+  for (const dom of items) {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const lbl = document.createElement('span');
+    lbl.textContent = dom;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'chip-del';
+    del.textContent = '×';
+    del.title = 'Убрать ' + dom;
+    del.addEventListener('click', async () => {
+      del.disabled = true;
+      try {
+        await postJSON('/api/site/action', { host: dom, action: removeAction });
+        showToast('Удалено: ' + dom);
+        await pollStatus();
+      } catch (e) {
+        showToast('Ошибка: ' + e.message);
+      }
+    });
+    chip.appendChild(lbl);
+    chip.appendChild(del);
+    box.appendChild(chip);
+  }
+}
+
+function syncProfileControls(p) {
+  if (!p) return;
+  $('swGames').checked = p.game_filter_mode !== 'off';
+  $('swAI').checked = !!p.ai_unlock_enabled;
+  $('swTwitch').checked = !!p.twitch_unlock_enabled;
+
+  renderDomainChips('listCustom', 'cntCustom', p.custom_domains, 'remove_custom');
+  renderDomainChips('listExclude', 'cntExclude', p.exclude_domains, 'remove_exclude');
+  renderDomainChips('listQuic', 'cntQuic', p.quic_drop_domains, 'remove_quic_drop');
+
+  if (!advDirty || !profileSynced) {
+    $('pYT').value = p.youtube_strategy || 'fake_sochi_disorder';
+    $('pDC').value = p.discord_strategy || 'fake_ts_up';
+    $('pCF').value = p.cloudflare_strategy || p.general_strategy || 'fake_clone_autottl';
+    $('pGM').value = p.games_strategy || 'direct_none';
+    $('pGEN').value = p.general_strategy || 'fake_ts_up';
+    $('pDCV').value = p.discord_voice_mode || 'zero_ping';
+    $('pGF').value = p.game_filter_mode || 'handshake';
+    $('pWS').value = p.youtube_ws_mode || 'ws-disorder';
+    $('pCov').value = p.coverage_mode || 'all_foreign';
+    $('pAntiDropECH').checked = !p.disable_anti_drop_ech;
+    $('pDCEcmp').checked = !p.discord_ecmp_disabled;
+    $('pYTQuic').checked = !!p.youtube_quic_drop;
+    $('pWD').checked = !!p.watchdog_enabled;
+    $('pAC').checked = !!p.anticheat_auto;
+    $('pNoDriver').checked = !p.disable_nodriver_fallback;
+    $('pSS').checked = !!p.synth_on_startup;
+    profileSynced = true;
+  }
+}
+
+function renderBanner(st) {
+  const banner = $('alertBanner');
+  const title = $('alertTitle');
+  const text = $('alertText');
+  const actWrap = $('alertActWrap');
+  const actBtn = $('alertActBtn');
+  const actBtn2 = $('alertActBtn2');
+  const eng = st.engine || {};
+  const ac = st.anticheat || {};
+  const nd = st.nodriver || {};
+  const errStr = eng.last_error || '';
+
+  actWrap.hidden = true;
+  actBtn.className = 'btn btn-sm';
+  actBtn.onclick = null;
+  actBtn2.hidden = true;
+  actBtn2.onclick = null;
+
+  if (!st.synthesizing && errStr) {
+    banner.classList.add('visible');
+    banner.dataset.tone = 'err';
+    if (errStr.includes('код 10') || errStr.includes('exit status 10') || errStr.includes('EasyAntiCheat')) {
+      title.textContent = 'Античит заблокировал запуск';
+      text.textContent = 'Закройте игру (например, Fortnite), нажмите «Повторить», и только потом запускайте игру.';
+    } else {
+      title.textContent = 'Не удалось запустить защиту';
+      text.textContent = errStr;
+    }
+    actWrap.hidden = false;
+    actBtn.textContent = 'Повторить';
+    actBtn.onclick = () => togglePower(true);
+    return;
+  }
+
+  if (eng.paused_anticheat) {
+    banner.classList.add('visible');
+    banner.dataset.tone = 'warn';
+    title.textContent = nd.running ? 'Пауза ради античита · Бездрайверный режим' : 'Пауза ради античита';
+    text.textContent = (eng.paused_by || 'Античит') + ' не совместим с WinDivert. ' +
+      (nd.running
+        ? 'Драйвер выгружен, браузер работает через бездрайверный TCP-прокси (' + (nd.listen_addr || '127.0.0.1:10808') + '). Основной движок вернётся после закрытия игры.'
+        : 'Защита вернётся автоматически после закрытия игры.');
+    actWrap.hidden = false;
+    actBtn.textContent = 'Включить сейчас';
+    actBtn.onclick = () => togglePower(true);
+    return;
+  }
+
+  if (ac.conflicts && ac.conflicts.length > 0) {
+    banner.classList.add('visible');
+    banner.dataset.tone = 'warn';
+    title.textContent = 'Найден другой обходчик';
+    text.textContent = 'Конфликтующая служба: ' + ac.conflicts.join(', ') + '. Остановите её, чтобы не мешала Kordon.';
+    actWrap.hidden = false;
+    actBtn.className = 'btn btn-accent btn-sm';
+    actBtn.textContent = 'Остановить конфликты';
+    actBtn.onclick = async () => {
+      actBtn.disabled = true;
+      try {
+        const res = await postJSON('/api/conflicts/stop');
+        const names = (res && res.stopped) || [];
+        showToast(names.length ? ('Остановлено: ' + names.join(', ')) : 'Конфликтующие службы остановлены');
+        await pollStatus();
+      } catch (e) {
+        showToast('Ошибка: ' + e.message);
+      } finally {
+        actBtn.disabled = false;
+      }
+    };
+    return;
+  }
+
+  if (ac.active_vpn) {
+    banner.classList.add('visible');
+    banner.dataset.tone = 'warn';
+    title.textContent = 'Включён сторонний VPN';
+    text.textContent = 'Обнаружен ' + ac.active_vpn + '. Одновременная работа с VPN вызывает скачки пинга и конфликты маршрутов.';
+    actWrap.hidden = false;
+    actBtn.className = 'btn btn-accent btn-sm';
+    actBtn.textContent = 'Остановить VPN';
+    actBtn.onclick = async () => {
+      actBtn.disabled = true;
+      try {
+        const res = await postJSON('/api/vpns/stop');
+        const names = (res && res.stopped) || [];
+        showToast(names.length ? ('VPN остановлен: ' + names.join(', ')) : 'Процессы VPN остановлены');
+        await pollStatus();
+      } catch (e) {
+        showToast('Ошибка: ' + e.message);
+      } finally {
+        actBtn.disabled = false;
+      }
+    };
+    if (eng.running) {
+      actBtn2.hidden = false;
+      actBtn2.textContent = 'Приостановить Kordon';
+      actBtn2.onclick = () => togglePower(false);
+    }
+    return;
+  }
+
+  banner.classList.remove('visible');
+}
+
+function renderServices(st) {
+  const health = st.health || [];
+  const byClass = (cls) => health.filter((h) => h.class === cls);
+  const metricMs = (h) => (h && h.ping_ms > 0 ? h.ping_ms : (h ? h.latency_ms : 0));
+  const avgMs = (list) => {
+    const ok = list.filter((h) => h.ok && metricMs(h) > 0);
+    if (!ok.length) return '';
+    return Math.round(ok.reduce((a, b) => a + metricMs(b), 0) / ok.length) + ' мс';
+  };
+
+  if (health.length === 0) {
+    setSvcVal($('svcYT'), 'idle', 'ждём');
+    setSvcVal($('svcDC'), 'idle', 'ждём');
+    setSvcVal($('svcGM'), 'idle', 'ждём');
+  } else {
+    const yt = byClass('youtube');
+    const ytMain = yt.find((h) => h.host === 'www.youtube.com');
+    if (ytMain && ytMain.ok) {
+      const ytMs = metricMs(ytMain);
+      setSvcVal($('svcYT'), 'ok', ytMs ? ytMs + ' мс' : 'ОК');
+    } else if (yt.some((h) => h.ok)) {
+      setSvcVal($('svcYT'), 'warn', 'частично');
+    } else {
+      setSvcVal($('svcYT'), 'err', 'сбой');
+    }
+
+    const dc = byClass('discord');
+    const dcOk = dc.filter((h) => h.ok).length;
+    const gf = (st.engine && st.engine.game_filter) || {};
+    if (dcOk === dc.length && dc.length > 0) {
+      const dcLabel = (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0)
+        ? (gf.ecmp_best_rtt_ms + ' мс')
+        : (avgMs(dc) || 'ОК');
+      setSvcVal($('svcDC'), 'ok', dcLabel);
+    } else if (dcOk >= 2) {
+      setSvcVal($('svcDC'), 'warn', dcOk + '/' + dc.length);
+    } else {
+      setSvcVal($('svcDC'), 'err', 'сбой');
+    }
+
+    const gm = byClass('games');
+    const gmOk = gm.filter((h) => h.ok).length;
+    if (gmOk === gm.length && gm.length > 0) {
+      setSvcVal($('svcGM'), 'ok', avgMs(gm) || 'ОК');
+    } else if (gmOk > 0) {
+      setSvcVal($('svcGM'), 'warn', gmOk + '/' + gm.length);
+    } else {
+      setSvcVal($('svcGM'), 'err', 'сбой');
+    }
+  }
+
+  const tw = st.twitch_status || {};
+  if (!tw.enabled) {
+    setSvcVal($('svcTW'), 'idle', 'выкл');
+  } else if (tw.proxy_ip) {
+    setSvcVal($('svcTW'), 'ok', '2K');
+  } else if (tw.checked) {
+    setSvcVal($('svcTW'), 'warn', 'прямой');
+  } else {
+    setSvcVal($('svcTW'), 'idle', 'поиск');
+  }
+
+  const ai = st.ai_status || {};
+  if (!ai.enabled) {
+    setSvcVal($('svcAI'), 'idle', 'выкл');
+  } else if (ai.proxy_ip) {
+    setSvcVal($('svcAI'), 'ok', 'ОК');
+  } else if (ai.checked) {
+    setSvcVal($('svcAI'), 'warn', 'сбой');
+  } else {
+    setSvcVal($('svcAI'), 'idle', 'поиск');
+  }
+}
+
+function renderStatus(st) {
+  latestStatus = st;
+  populateCatalog(st.catalog);
+  const eng = st.engine || {};
+  const prof = eng.profile || {};
+  const gf = eng.game_filter || {};
+  const ac = st.anticheat || {};
+  const net = st.network || {};
+
+  if (st.version) {
+    $('appVersion').textContent = 'v' + st.version;
+  }
+  syncProfileControls(prof);
+  $('swAutostart').checked = !!st.autostart_on;
+
+  const dot = $('stDot');
+  const title = $('stTitle');
+  const meta = $('stMeta');
+  const btnPower = $('btnPower');
+  const pWrap = $('progressWrap');
+
+  $('ovProfileSub').textContent = net.interface_name
+    ? ('Сеть: ' + net.interface_name)
+    : 'Локальный профиль';
+
+  if (st.synthesizing) {
+    dot.dataset.tone = 'warn';
+    title.textContent = 'Подбираем лучший обход';
+    meta.textContent = 'Проверяем стратегии под вашего провайдера (30–60 сек)';
+    pWrap.classList.add('visible');
+    const step = st.synth_step || 0;
+    const total = st.synth_total || 10;
+    $('progressBar').max = total;
+    $('progressBar').value = Math.max(1, step);
+    $('progressLabel').textContent = st.synth_progress || 'Тестируем семейства стратегий…';
+    $('progressCount').textContent = step > 0 ? (step + ' / ' + total) : '';
+    btnPower.textContent = 'Настройка…';
+    btnPower.className = 'btn';
+    btnPower.disabled = true;
+  } else if (eng.paused_anticheat) {
+    const nd = st.nodriver || {};
+    pWrap.classList.remove('visible');
+    dot.dataset.tone = 'warn';
+    title.textContent = nd.running ? 'Бездрайверный режим (античит)' : 'Пауза для античита';
+    meta.textContent = nd.running
+      ? ('Драйвер выгружен (' + (eng.paused_by || 'античит') + ') · браузер через ' + (nd.listen_addr || '127.0.0.1:10808'))
+      : ('Драйвер выгружен, пока запущен ' + (eng.paused_by || 'античит'));
+    btnPower.textContent = 'Включить защиту';
+    btnPower.className = 'btn btn-accent';
+    btnPower.disabled = busyPower;
+  } else if (eng.running) {
+    pWrap.classList.remove('visible');
+    dot.dataset.tone = 'ok';
+    title.textContent = 'Защита активна';
+    const parts = [];
+    if (ac.active_game) parts.push('Игра: ' + ac.active_game + ' (0 мс)');
+    else if (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0) parts.push('ECMP Smart-Port: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь');
+    else if (gf.running) parts.push('Игры и Discord: 0 мс');
+    else parts.push('L3/L4 обход активен');
+    parts.push(st.local_dns_on ? (st.ipv6_guard_active ? 'DoH · IPv6-Guard' : 'DoH защищён') : 'DNS обычный');
+    if (!prof.disable_anti_drop_ech && prof.fallback_strategies && Object.keys(prof.fallback_strategies).length > 0) {
+      parts.push('Самолечение');
+    }
+    meta.textContent = parts.join(' · ');
+    btnPower.textContent = 'Приостановить';
+    btnPower.className = 'btn';
+    btnPower.disabled = busyPower;
+  } else if (eng.last_error) {
+    pWrap.classList.remove('visible');
+    dot.dataset.tone = 'err';
+    title.textContent = 'Защита не запущена';
+    meta.textContent = 'Смотрите причину выше и нажмите «Включить защиту»';
+    btnPower.textContent = 'Включить защиту';
+    btnPower.className = 'btn btn-accent';
+    btnPower.disabled = busyPower;
+  } else {
+    pWrap.classList.remove('visible');
+    dot.dataset.tone = 'idle';
+    title.textContent = 'Защита приостановлена';
+    meta.textContent = 'Весь трафик и DNS работают напрямую через провайдера';
+    btnPower.textContent = 'Включить защиту';
+    btnPower.className = 'btn btn-accent';
+    btnPower.disabled = busyPower;
+  }
+
+  // Dynamic concise subtitles
+  $('descGames').textContent = (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0)
+    ? ('Голос Discord: чистый маршрут ECMP · ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь')
+    : 'Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP';
+
+  const ai = st.ai_status || {};
+  $('descAI').textContent = (prof.ai_unlock_enabled && ai.proxy_ip)
+    ? ('Gemini, Claude, ChatGPT и артефакты · ' + (ai.provider || 'прокси активен'))
+    : 'Gemini, Claude, ChatGPT и артефакты';
+
+  const tw = st.twitch_status || {};
+  $('descTwitch').textContent = (prof.twitch_unlock_enabled && tw.proxy_ip)
+    ? ('Манифест через ' + (tw.provider || 'прокси') + ' · 2K разблокировано')
+    : 'Манифест через прокси · видеопоток напрямую';
+
+  // Left rail footer metadata
+  const iface = net.interface_name || 'Сеть';
+  const dnsLine = st.local_dns_on ? '127.0.0.1:53 (DoH)' : 'Системный DNS';
+  $('navMeta').innerHTML = escapeHTML(iface) + '<br>' + escapeHTML(dnsLine);
+
+  renderBanner(st);
+  renderServices(st);
+
+  if (currentTab === 'logs' && Array.isArray(st.logs)) {
+    const box = $('logBox');
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    box.textContent = st.logs.length ? st.logs.join('\n') : 'Журнал пока пуст';
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+}
+
+async function pollStatus() {
+  try {
+    const res = await fetch('/api/status');
+    if (!res.ok) return;
+    renderStatus(await res.json());
+  } catch (_) {}
+}
+
+async function togglePower(forceStart) {
+  if (busyPower) return;
+  const running = !!(latestStatus && latestStatus.engine && latestStatus.engine.running);
+  const wantStart = typeof forceStart === 'boolean' ? forceStart : !running;
+  busyPower = true;
+  $('btnPower').disabled = true;
+  try {
+    await postJSON(wantStart ? '/api/l3/start' : '/api/l3/stop');
+    showToast(wantStart ? 'Защита включена' : 'Защита приостановлена');
+  } catch (e) {
+    showToast('Ошибка: ' + (e.message || 'не удалось переключить'));
+  } finally {
+    busyPower = false;
+    await pollStatus();
+  }
+}
+
+async function saveQuickToggle(patch, toastMsg) {
+  if (!latestStatus || !latestStatus.engine || !latestStatus.engine.profile) return;
+  const p = Object.assign({}, latestStatus.engine.profile, patch);
+  try {
+    await postJSON('/api/l3/profile', p);
+    showToast(toastMsg);
+  } catch (e) {
+    showToast('Ошибка: ' + e.message);
+  } finally {
+    await pollStatus();
+  }
+}
+
+function parseLines(v) {
+  return v.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+}
+
+// Primary controls
+$('btnPower').addEventListener('click', () => togglePower());
+
+$('swGames').addEventListener('change', (e) => {
+  const on = e.target.checked;
+  saveQuickToggle(
+    { game_filter_mode: on ? 'handshake' : 'off' },
+    on ? 'Игровой фильтр 0 мс включён' : 'Игровой фильтр выключен'
+  );
+});
+
+$('swAI').addEventListener('change', (e) => {
+  const on = e.target.checked;
+  saveQuickToggle({ ai_unlock_enabled: on }, on ? 'Доступ к нейросетям включён' : 'Доступ к нейросетям выключен');
+});
+
+$('swTwitch').addEventListener('change', (e) => {
+  const on = e.target.checked;
+  saveQuickToggle(
+    { twitch_unlock_enabled: on },
+    on ? 'Twitch 1080p/2K включён — обновите вкладку' : 'Twitch 1080p/2K выключен'
+  );
+});
+
+$('swAutostart').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  e.target.disabled = true;
+  try {
+    await postJSON('/api/autostart', { enabled: want });
+    showToast(want ? 'Автозапуск включён' : 'Автозапуск отключён');
+  } catch (err) {
+    e.target.checked = !want;
+    showToast('Не удалось изменить автозапуск');
+  } finally {
+    e.target.disabled = false;
+    await pollStatus();
+  }
+});
+
+$('btnCheckAll').addEventListener('click', async () => {
+  const btn = $('btnCheckAll');
+  btn.disabled = true;
+  btn.textContent = 'Проверка…';
+  try {
+    await postJSON('/api/l3/health');
+    await pollStatus();
+    showToast('Проверка сервисов завершена');
+  } catch (e) {
+    showToast('Ошибка проверки: ' + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Проверить';
+  }
+});
+
+// Routes & Maintenance controls
+$('btnSynth').addEventListener('click', async () => {
+  try {
+    await postJSON('/api/l3/synthesize');
+    switchTab('overview');
+    showToast('Запущен автоподбор под вашего провайдера');
+    await pollStatus();
+  } catch (e) {
+    showToast(e.message);
+  }
+});
+
+$('btnAC').addEventListener('click', async () => {
+  try {
+    await postJSON('/api/l3/anticheat-safe');
+    switchTab('overview');
+    showToast('Драйвер выгружен — включён безопасный режим');
+    await pollStatus();
+  } catch (e) {
+    showToast(e.message);
+  }
+});
+
+$('btnECMPReprobe').addEventListener('click', async () => {
+  const btn = $('btnECMPReprobe');
+  btn.disabled = true;
+  try {
+    const res = await postJSON('/api/ecmp/reprobe');
+    if (res && res.probed_servers > 0 && res.best_rtt_ms > 0) {
+      showToast('Свежий маршрут голоса Discord: ' + res.best_rtt_ms + ' мс (0% потерь)');
+    } else {
+      showToast('Кеш маршрутов Discord сброшен для следующего звонка');
+    }
+    await pollStatus();
+  } catch (e) {
+    showToast('Ошибка: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function runAICheck(refresh) {
+  const box = $('aiCheckBox');
+  box.hidden = false;
+  box.innerHTML = '<div class="ai-row"><span>' + (refresh ? 'Ищем новый ИИ-прокси…' : 'Проверяем Gemini, Claude, ChatGPT…') + '</span></div>';
+  try {
+    const res = await postJSON(refresh ? '/api/ai/refresh' : '/api/ai/check');
+    const svcs = (res && res.services) || [];
+    if (!svcs.length) {
+      box.innerHTML = '<div class="ai-row"><span>Нет данных</span></div>';
+      return;
+    }
+    box.innerHTML = svcs.map((s) => {
+      const cls = s.ok ? 'ai-ok' : 'ai-err';
+      const ms = (typeof s.ping_ms === 'number' && s.ping_ms > 0) ? (s.ping_ms + ' мс') : 'ОК';
+      const st = s.ok ? ms : (s.error || 'недоступен');
+      return '<div class="ai-row"><span>' + escapeHTML(s.name) + '</span><span class="' + cls + '">' + escapeHTML(st) + '</span></div>';
+    }).join('');
+    await pollStatus();
+  } catch (e) {
+    box.innerHTML = '<div class="ai-row"><span class="ai-err">Ошибка: ' + escapeHTML(e.message) + '</span></div>';
+  }
+}
+
+$('btnAICheck').addEventListener('click', () => runAICheck(false));
+$('btnAIRefresh').addEventListener('click', () => runAICheck(true));
+
+for (const id of ['pYT', 'pDC', 'pCF', 'pGM', 'pGEN', 'pDCV', 'pGF', 'pWS', 'pCov', 'pAntiDropECH', 'pDCEcmp', 'pYTQuic', 'pWD', 'pAC', 'pNoDriver', 'pSS']) {
+  $(id).addEventListener('input', () => { advDirty = true; });
+  $(id).addEventListener('change', () => { advDirty = true; });
+}
+
+function bindDomainAdder(inputId, btnId, actionName, label) {
+  const submit = async () => {
+    const val = $(inputId).value.trim();
+    if (!val) return;
+    $(btnId).disabled = true;
+    try {
+      await postJSON('/api/site/action', { host: val, action: actionName });
+      $(inputId).value = '';
+      showToast(label + ': ' + val);
+      await pollStatus();
+    } catch (e) {
+      showToast('Ошибка: ' + e.message);
+    } finally {
+      $(btnId).disabled = false;
+    }
+  };
+  $(btnId).addEventListener('click', submit);
+  $(inputId).addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') { ev.preventDefault(); submit(); }
+  });
+}
+
+bindDomainAdder('addCustomIn', 'btnAddCustom', 'add_custom', 'Добавлено в обход');
+bindDomainAdder('addExcludeIn', 'btnAddExclude', 'add_exclude', 'Добавлено в исключения');
+bindDomainAdder('addQuicIn', 'btnAddQuic', 'add_quic_drop', 'QUIC отключён для');
+
+$('btnSaveAdv').addEventListener('click', async () => {
+  const cur = (latestStatus && latestStatus.engine && latestStatus.engine.profile) || {};
+  const body = Object.assign({}, cur, {
+    youtube_strategy: $('pYT').value,
+    discord_strategy: $('pDC').value,
+    cloudflare_strategy: $('pCF').value,
+    games_strategy: $('pGM').value,
+    general_strategy: $('pGEN').value,
+    discord_voice_mode: $('pDCV').value,
+    game_filter_mode: $('pGF').value,
+    youtube_ws_mode: $('pWS').value,
+    coverage_mode: $('pCov').value,
+    disable_anti_drop_ech: !$('pAntiDropECH').checked,
+    discord_ecmp_disabled: !$('pDCEcmp').checked,
+    youtube_quic_drop: $('pYTQuic').checked,
+    watchdog_enabled: $('pWD').checked,
+    anticheat_auto: $('pAC').checked,
+    disable_nodriver_fallback: !$('pNoDriver').checked,
+    synth_on_startup: $('pSS').checked
+  });
+  const btn = $('btnSaveAdv');
+  btn.disabled = true;
+  try {
+    await postJSON('/api/l3/profile', body);
+    advDirty = false;
+    showToast('Настройки сохранены и применены');
+    await pollStatus();
+  } catch (e) {
+    showToast('Ошибка: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// Tools: Telegram MTProto Proxy Finder (exact Go ProxyEntry JSON contract: host, port, ping_ms, country, fake_tls, tg_link)
+async function loadTelegramProxies() {
+  const list = $('tgList');
+  const st = $('tgStatus');
+  const btn = $('btnRefreshTG');
+  btn.disabled = true;
+  btn.textContent = 'Поиск…';
+  st.textContent = 'Проверяем сквозной доступ к серверам Telegram (DC2 + DC4)…';
+  list.innerHTML = '<div class="proxy-empty">Идёт сквозная проверка серверов до Telegram (обычно 4–8 секунд)…</div>';
+
+  try {
+    const proxies = await postJSON('/api/telegram/proxies');
+    if (!Array.isArray(proxies) || !proxies.length) {
+      st.textContent = 'Живые прокси сейчас не найдены. Попробуйте обновить чуть позже.';
+      list.innerHTML = '<div class="proxy-empty">Серверы не ответили на проверку.</div>';
+      return;
+    }
+    st.textContent = 'Найдено рабочих серверов: ' + proxies.length + '. Нажмите «Подключить» — Kordon исключит IP из DPI и откроет Telegram.';
+    list.innerHTML = '';
+
+    for (const p of proxies) {
+      const host = p.host || '';
+      const port = p.port || 443;
+      const pingMs = typeof p.ping_ms === 'number' ? p.ping_ms : 0;
+      const tgLink = p.tg_link || '';
+      if (!host || !tgLink) continue;
+
+      const row = document.createElement('div');
+      row.className = 'proxy-row';
+
+      const meta = document.createElement('div');
+      meta.className = 'proxy-meta';
+
+      const hostEl = document.createElement('span');
+      hostEl.className = 'proxy-host';
+      hostEl.textContent = host + ':' + port;
+
+      const subParts = [];
+      if (pingMs > 0) subParts.push(pingMs + ' мс');
+      if (p.country) subParts.push(p.country);
+      if (p.dc_verified) subParts.push('DC2+DC4');
+      if (p.fake_tls) subParts.push('Fake-TLS');
+      const subEl = document.createElement('span');
+      subEl.className = 'proxy-sub';
+      subEl.textContent = subParts.join(' · ');
+
+      meta.appendChild(hostEl);
+      meta.appendChild(subEl);
+
+      const acts = document.createElement('div');
+      acts.className = 'proxy-acts';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn btn-sm';
+      copyBtn.textContent = 'Ссылка';
+      copyBtn.title = 'Скопировать tg:// ссылку прокси';
+      copyBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(tgLink);
+          showToast('Ссылка прокси скопирована');
+        } catch (_) {
+          showToast('Не удалось скопировать ссылку');
+        }
+      });
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn btn-accent btn-sm';
+      openBtn.textContent = 'Подключить';
+      openBtn.addEventListener('click', async () => {
+        openBtn.disabled = true;
+        try {
+          await postJSON('/api/telegram/exclude', { host });
+          await postJSON('/api/open-url', { url: tgLink });
+          showToast('Открываем прокси ' + host + ' в Telegram');
+        } catch (err) {
+          showToast('Ошибка: ' + (err.message || 'не удалось открыть Telegram'));
+        } finally {
+          openBtn.disabled = false;
+        }
+      });
+
+      acts.appendChild(copyBtn);
+      acts.appendChild(openBtn);
+      row.appendChild(meta);
+      row.appendChild(acts);
+      list.appendChild(row);
+    }
+  } catch (e) {
+    st.textContent = 'Ошибка поиска: ' + e.message;
+    list.innerHTML = '<div class="proxy-empty">Не удалось получить список серверов.</div>';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Обновить';
+  }
+}
+
+$('btnRefreshTG').addEventListener('click', loadTelegramProxies);
+
+// Tools: Site Doctor
+$('docForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const host = $('docInput').value.trim();
+  if (!host) return;
+  const btn = $('btnDocRun');
+  const out = $('docResult');
+  btn.disabled = true;
+  btn.textContent = 'Проверка…';
+  out.hidden = false;
+  out.className = 'diag-box';
+  out.removeAttribute('data-tone');
+  out.textContent = 'Проверяем DNS, TCP и TLS для ' + host + '…';
+
+  try {
+    const d = await postJSON('/api/site/diagnose', { host });
+    const tone = d.verdict === 'OK' ? 'ok' : (d.verdict === 'IP_BLACKHOLE' || d.verdict === 'DNS_FAIL' || d.verdict === 'GEO_BLOCK') ? 'err' : 'warn';
+    out.className = 'diag-box';
+    out.dataset.tone = tone;
+    out.innerHTML = '';
+
+    const t = document.createElement('strong');
+    t.textContent = d.summary || d.verdict;
+    const rec = document.createElement('div');
+    rec.textContent = d.recommendation || '';
+
+    const pieces = [];
+    if (d.resolved_ip) pieces.push('DoH IP ' + d.resolved_ip);
+    if (d.dns_poisoned) pieces.push('Подмена DNS (системный: ' + (d.system_ip || '?') + ')');
+    if (d.tcp_ms) pieces.push('TCP ' + d.tcp_ms + ' мс');
+    if (d.tls_ms) pieces.push('TLS ' + d.tls_ms + ' мс');
+    if (d.bytes_read) pieces.push(Math.round(d.bytes_read / 1024) + ' КБ');
+
+    out.appendChild(t);
+    out.appendChild(rec);
+    if (pieces.length) {
+      const stats = document.createElement('div');
+      stats.className = 'diag-meta';
+      stats.textContent = pieces.join(' · ');
+      out.appendChild(stats);
+    }
+
+    const acts = document.createElement('div');
+    acts.className = 'diag-acts';
+    const addActBtn = (label, onClick) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-sm';
+      b.textContent = label;
+      b.addEventListener('click', onClick);
+      acts.appendChild(b);
+    };
+
+    const act = d.suggested_action;
+    if (act === 'add_exclude') {
+      addActBtn('Открывать напрямую', async () => {
+        await postJSON('/api/site/action', { host: d.host, action: 'add_exclude' });
+        showToast(d.host + ' добавлен в исключения');
+        await pollStatus();
+      });
+    } else if (act === 'add_custom') {
+      addActBtn('Добавить в обход', async () => {
+        await postJSON('/api/site/action', { host: d.host, action: 'add_custom' });
+        showToast(d.host + ' добавлен в обход');
+        await pollStatus();
+      });
+    } else if (act === 'resynthesize') {
+      addActBtn('Подобрать стратегии заново', async () => {
+        await postJSON('/api/l3/synthesize');
+        switchTab('overview');
+        showToast('Запущен автоподбор стратегий');
+        await pollStatus();
+      });
+    }
+    if (d.host && !d.in_quic_drop && d.verdict !== 'IP_BLACKHOLE' && d.verdict !== 'DNS_FAIL') {
+      addActBtn('Отключить QUIC', async () => {
+        await postJSON('/api/site/action', { host: d.host, action: 'add_quic_drop' });
+        showToast('QUIC отключён для ' + d.host);
+        await pollStatus();
+      });
+    }
+    if (d.host && d.verdict !== 'IP_BLACKHOLE' && d.verdict !== 'DNS_FAIL' && d.verdict !== 'GEO_BLOCK') {
+      const probeBox = document.createElement('div');
+      probeBox.className = 'ai-results';
+      probeBox.hidden = true;
+      addActBtn('Проверить все 13 стратегий', async (ev) => {
+        const pb = ev.currentTarget;
+        pb.disabled = true;
+        pb.textContent = 'Тест 13 стратегий…';
+        probeBox.hidden = false;
+        probeBox.innerHTML = '<div class="ai-row"><span>Параллельный тест ' + escapeHTML(d.host) + ' (3–5 сек, без обрыва сети)…</span></div>';
+        try {
+          const rep = await postJSON('/api/site/probe', { host: d.host });
+          probeBox.innerHTML = '';
+          const sumEl = document.createElement('div');
+          sumEl.className = 'diag-meta';
+          sumEl.textContent = rep.summary || '';
+          probeBox.appendChild(sumEl);
+          const winners = (rep.results || []).filter((r) => r.ok).slice(0, 4);
+          for (const w of winners) {
+            const row = document.createElement('div');
+            row.className = 'ai-row';
+            row.innerHTML = '<span>' + escapeHTML(w.strategy_name) + '</span><span class="ai-ok">' + escapeHTML((w.latency_ms || 0) + ' мс · ' + Math.round((w.bytes_read || 0) / 1024) + ' КБ') + '</span>';
+            probeBox.appendChild(row);
+          }
+          if (rep.best_strategy_id) {
+            const applyBtn = document.createElement('button');
+            applyBtn.type = 'button';
+            applyBtn.className = 'btn btn-accent btn-sm';
+            applyBtn.style.alignSelf = 'flex-start';
+            if (rep.best_strategy_id === 'direct_none') {
+              applyBtn.textContent = 'Добавить в исключения';
+              applyBtn.addEventListener('click', async () => {
+                await postJSON('/api/site/action', { host: rep.host, action: 'add_exclude' });
+                showToast(rep.host + ' добавлен в исключения');
+                await pollStatus();
+              });
+            } else {
+              applyBtn.textContent = 'Применить «' + rep.best_strategy_name + '»';
+              applyBtn.addEventListener('click', async () => {
+                applyBtn.disabled = true;
+                try {
+                  await postJSON('/api/site/action', { host: rep.host, action: 'apply_strategy', class: rep.target_class, strategy_id: rep.best_strategy_id });
+                  showToast('Стратегия ' + rep.best_strategy_name + ' применена');
+                  await pollStatus();
+                } catch (ae) {
+                  showToast('Ошибка: ' + ae.message);
+                  applyBtn.disabled = false;
+                }
+              });
+            }
+            probeBox.appendChild(applyBtn);
+          }
+        } catch (pe) {
+          probeBox.innerHTML = '<div class="ai-row"><span class="ai-err">Ошибка: ' + escapeHTML(pe.message) + '</span></div>';
+        } finally {
+          pb.disabled = false;
+          pb.textContent = 'Проверить все 13 стратегий';
+        }
+      });
+      if (acts.children.length > 0) {
+        out.appendChild(acts);
+      }
+      out.appendChild(probeBox);
+    } else if (acts.children.length > 0) {
+      out.appendChild(acts);
+    }
+  } catch (err) {
+    out.className = 'diag-box';
+    out.dataset.tone = 'err';
+    out.textContent = 'Ошибка диагностики: ' + err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Проверить';
+  }
+});
+
+// Maintenance actions
+$('btnCheckUpdate').addEventListener('click', async () => {
+  const btn = $('btnCheckUpdate');
+  const note = $('updateStatus');
+  btn.disabled = true;
+  note.hidden = false;
+  note.textContent = 'Проверяем наличие новой версии…';
+  try {
+    const res = await fetch('/api/update/check');
+    const info = await res.json();
+    if (!info.configured) {
+      note.textContent = 'Текущая версия: v' + (info.current_version || '1.0.0') + '. Репозиторий автообновлений не задан в этой сборке.';
+      return;
+    }
+    if (!info.update_available) {
+      note.textContent = 'У вас последняя версия (v' + info.current_version + ').';
+      return;
+    }
+    note.innerHTML = '';
+    const msg = document.createElement('span');
+    msg.textContent = 'Доступна версия v' + info.latest_version + (info.sha256 ? ' (SHA-256 проверен). ' : '. ');
+    note.appendChild(msg);
+    if (info.download_url) {
+      const inst = document.createElement('button');
+      inst.type = 'button';
+      inst.className = 'btn btn-accent btn-sm';
+      inst.textContent = 'Установить и закрыть';
+      inst.addEventListener('click', async () => {
+        inst.disabled = true;
+        note.textContent = 'Скачиваем и проверяем обновление…';
+        try {
+          await postJSON('/api/update/apply');
+          note.textContent = 'Обновление установлено — запустите Kordon.exe заново.';
+        } catch (err) {
+          note.textContent = 'Ошибка обновления: ' + err.message;
+          inst.disabled = false;
+        }
+      });
+      note.appendChild(inst);
+    } else if (info.release_url) {
+      const lnk = document.createElement('button');
+      lnk.type = 'button';
+      lnk.className = 'btn btn-sm';
+      lnk.textContent = 'Открыть релиз';
+      lnk.addEventListener('click', () => postJSON('/api/open-url', { url: info.release_url }));
+      note.appendChild(lnk);
+    }
+  } catch (e) {
+    note.textContent = 'Не удалось проверить обновления: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('btnRestoreDNS').addEventListener('click', async () => {
+  const btn = $('btnRestoreDNS');
+  btn.disabled = true;
+  try {
+    await postJSON('/api/dns/restore');
+    showToast('Системный DNS восстановлен');
+    await pollStatus();
+  } catch (e) {
+    showToast('Ошибка: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('btnUninstall').addEventListener('click', async () => {
+  const btn = $('btnUninstall');
+  const now = Date.now();
+  if (now > uninstallArmedUntil) {
+    uninstallArmedUntil = now + 4500;
+    btn.classList.add('btn-danger-armed');
+    btn.textContent = 'Подтвердить удаление?';
+    setTimeout(() => {
+      if (Date.now() >= uninstallArmedUntil) {
+        btn.classList.remove('btn-danger-armed');
+        btn.textContent = 'Полный сброс и удаление следов';
+      }
+    }, 4600);
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = 'Удаление…';
+  try {
+    await postJSON('/api/system/uninstall');
+    showToast('Все следы Kordon удалены, выход…');
+  } catch (e) {
+    btn.disabled = false;
+    showToast('Ошибка: ' + e.message);
+  }
+});
+
+async function copyDiagnosticsReport(btn) {
+  btn.disabled = true;
+  try {
+    const res = await postJSON('/api/diagnostics/report');
+    await navigator.clipboard.writeText((res && res.report) || '');
+    showToast('Отчёт скопирован (пути обезличены)');
+  } catch (e) {
+    showToast('Ошибка отчёта: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$('btnToolsDiag').addEventListener('click', () => copyDiagnosticsReport($('btnToolsDiag')));
+
+$('btnRouterExport').addEventListener('click', async () => {
+  const box = $('routerBox');
+  if (!box.hidden) {
+    box.hidden = true;
+    return;
+  }
+  const btn = $('btnRouterExport');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/export/router');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    $('routerSummary').textContent = data.summary || 'Конфиг nfqws2 для роутера';
+    $('routerConfig').textContent = data.config || '';
+    box.hidden = false;
+  } catch (e) {
+    showToast('Ошибка экспорта: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('btnCopyRouter').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('routerConfig').textContent || '');
+    showToast('Конфиг для роутера скопирован');
+  } catch (_) {
+    showToast('Не удалось скопировать конфиг');
+  }
+});
+
+// Logs tab actions
+$('btnDiagReport').addEventListener('click', () => copyDiagnosticsReport($('btnDiagReport')));
+
+$('btnCopyLog').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText($('logBox').textContent || '');
+    showToast('Журнал скопирован');
+  } catch (_) {
+    showToast('Не удалось скопировать журнал');
+  }
+});
+
+$('btnLogBottom').addEventListener('click', () => {
+  const box = $('logBox');
+  box.scrollTop = box.scrollHeight;
+});
+
+// Safe two-step Quit button
+$('btnQuit').addEventListener('click', async () => {
+  const btn = $('btnQuit');
+  const lbl = $('btnQuitText');
+  const now = Date.now();
+  if (now > quitArmedUntil) {
+    quitArmedUntil = now + 4000;
+    btn.dataset.armed = '1';
+    lbl.textContent = 'Точно выйти?';
+    setTimeout(() => {
+      if (Date.now() >= quitArmedUntil) {
+        delete btn.dataset.armed;
+        lbl.textContent = 'Выйти';
+      }
+    }, 4100);
+    return;
+  }
+  btn.disabled = true;
+  lbl.textContent = 'Выход…';
+  try { await postJSON('/api/shutdown'); } catch (_) {}
+});
+
+pollStatus();
+setInterval(pollStatus, 2200);
+</script>
+</body>
+</html>

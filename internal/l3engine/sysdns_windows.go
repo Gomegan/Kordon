@@ -1,0 +1,295 @@
+//go:build windows
+
+package l3engine
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+var (
+	modDnsapi                = syscall.NewLazyDLL("dnsapi.dll")
+	procDnsFlushResolverCache = modDnsapi.NewProc("DnsFlushResolverCache")
+)
+
+// DNSBackup tracks the Windows interface whose IPv4/IPv6 DNS was temporarily pointed to Kordon's local DoH proxy.
+// Persisted on disk so even after a BSOD, power loss, or Task Manager kill, original DNS can be cleanly restored.
+type DNSBackup struct {
+	InterfaceIndex  int      `json:"interface_index,omitempty"`
+	InterfaceAlias  string   `json:"interface_alias"`
+	PrevIPv4Servers []string `json:"prev_ipv4_servers"`
+	PrevIPv6Servers []string `json:"prev_ipv6_servers"`
+	IPv6Modified    bool     `json:"ipv6_modified"`
+	backupPath      string
+}
+
+func (b *DNSBackup) netshTarget() string {
+	if b != nil && b.InterfaceIndex > 0 {
+		return strconv.Itoa(b.InterfaceIndex)
+	}
+	if b != nil {
+		return b.InterfaceAlias
+	}
+	return ""
+}
+
+type primaryAdapterInfo struct {
+	Index int    `json:"index"`
+	Alias string `json:"alias"`
+	V4    string `json:"v4"`
+	V6    string `json:"v6"`
+}
+
+// EnableLocalDNS points the active primary Windows network adapter's IPv4 DNS to 127.0.0.1
+// (and IPv6 DNS to ::1 when IPv6 is bound on the adapter to prevent ISP IPv6 DNS leaks),
+// persisting the pre-change configuration to backupPath before modifying Windows settings.
+func EnableLocalDNS(backupPath string) (*DNSBackup, error) {
+	ps := `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric | Select-Object -First 1
+if (-not $rt) { exit 1 }
+$idx = [int]$rt.InterfaceIndex
+$alias = [string]$rt.InterfaceAlias
+$v4 = ((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses) -join ','
+$v6 = ((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses) -join ','
+[PSCustomObject]@{index=$idx; alias=$alias; v4=$v4; v6=$v6} | ConvertTo-Json -Compress
+`
+	cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("detect primary adapter for DoH DNS: %w", err)
+	}
+	cleanOut := strings.TrimSpace(strings.TrimPrefix(string(out), "\ufeff"))
+	var info primaryAdapterInfo
+	if err := json.Unmarshal([]byte(cleanOut), &info); err != nil {
+		return nil, fmt.Errorf("parse primary adapter json (%q): %w", cleanOut, err)
+	}
+	info.Alias = strings.TrimSpace(info.Alias)
+	if info.Index <= 0 && info.Alias == "" {
+		return nil, fmt.Errorf("empty primary adapter info")
+	}
+	alias := info.Alias
+	if alias == "" {
+		alias = fmt.Sprintf("ifIndex:%d", info.Index)
+	}
+
+	// If a crash-recovery backup already exists for this adapter, preserve its original pre-Kordon DNS servers!
+	var backup *DNSBackup
+	if backupPath != "" {
+		if existing, loadErr := loadDNSBackup(backupPath); loadErr == nil &&
+			((existing.InterfaceIndex > 0 && existing.InterfaceIndex == info.Index) || existing.InterfaceAlias == info.Alias) {
+			backup = existing
+			backup.InterfaceIndex = info.Index
+			backup.InterfaceAlias = alias
+			log.Printf("[dns] найден сохранённый бэкап DNS после предыдущего аварийного завершения (интерфейс %q, idx=%d)", alias, info.Index)
+		}
+	}
+
+	if backup == nil {
+		var prevV4, prevV6 []string
+		if strings.TrimSpace(info.V4) != "" {
+			for _, ip := range strings.Split(info.V4, ",") {
+				if ip = strings.TrimSpace(ip); ip != "" && ip != "127.0.0.1" {
+					prevV4 = append(prevV4, ip)
+				}
+			}
+		}
+		if strings.TrimSpace(info.V6) != "" {
+			for _, ip := range strings.Split(info.V6, ",") {
+				if ip = strings.TrimSpace(ip); ip != "" && ip != "::1" && !strings.HasPrefix(strings.ToLower(ip), "fec0:") {
+					prevV6 = append(prevV6, ip)
+				}
+			}
+		}
+		backup = &DNSBackup{
+			InterfaceIndex:  info.Index,
+			InterfaceAlias:  alias,
+			PrevIPv4Servers: prevV4,
+			PrevIPv6Servers: prevV6,
+			backupPath:      backupPath,
+		}
+	}
+
+	// Persist backup to disk BEFORE changing adapter DNS so even instant power loss can never lose it.
+	if backupPath != "" {
+		_ = saveDNSBackup(backupPath, backup)
+	}
+
+	target := backup.netshTarget()
+	setV4 := exec.Command("netsh", "interface", "ipv4", "set", "dns", "name="+target, "source=static", "addr=127.0.0.1", "validate=no")
+	hideWindow(setV4)
+	if outSet, err := setV4.CombinedOutput(); err != nil {
+		if backup.InterfaceIndex > 0 {
+			fb := exec.Command("powershell", "-NoProfile", "-Command",
+				fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses ('127.0.0.1')", backup.InterfaceIndex))
+			hideWindow(fb)
+			if fbOut, fbErr := fb.CombinedOutput(); fbErr != nil {
+				return nil, fmt.Errorf("set local IPv4 DNS on %q (idx=%d): %v (%s) | fallback: %v (%s)",
+					alias, backup.InterfaceIndex, err, strings.TrimSpace(string(outSet)), fbErr, strings.TrimSpace(string(fbOut)))
+			}
+		} else {
+			return nil, fmt.Errorf("set local IPv4 DNS on %q: %v (%s)", alias, err, strings.TrimSpace(string(outSet)))
+		}
+	}
+
+	// Also point IPv6 DNS on this adapter to ::1 so dual-stack ISPs never leak queries past Kordon's DoH + AI Unlock.
+	setV6 := exec.Command("netsh", "interface", "ipv6", "set", "dns", "name="+target, "source=static", "addr=::1", "validate=no")
+	hideWindow(setV6)
+	if err := setV6.Run(); err == nil {
+		backup.IPv6Modified = true
+		if backupPath != "" {
+			_ = saveDNSBackup(backupPath, backup)
+		}
+	}
+
+	flushWindowsDNS()
+
+	if backup.IPv6Modified {
+		log.Printf("[dns] системный DNS интерфейса %q переключён на 127.0.0.1 + ::1 (защита IPv4+IPv6 DoH; бэкап сохранён на диск)", alias)
+	} else {
+		log.Printf("[dns] системный DNS интерфейса %q переключён на 127.0.0.1 (защита DoH; бэкап сохранён на диск)", alias)
+	}
+	return backup, nil
+}
+
+// Restore reverts the adapter's IPv4 and IPv6 DNS settings back to DHCP or previously configured static servers,
+// and removes the crash-recovery backup file.
+func (b *DNSBackup) Restore() {
+	if b == nil || (b.InterfaceAlias == "" && b.InterfaceIndex <= 0) {
+		return
+	}
+	target := b.netshTarget()
+	if len(b.PrevIPv4Servers) == 0 {
+		cmd := exec.Command("netsh", "interface", "ipv4", "set", "dns", "name="+target, "source=dhcp")
+		hideWindow(cmd)
+		if err := cmd.Run(); err != nil && b.InterfaceIndex > 0 {
+			fb := exec.Command("powershell", "-NoProfile", "-Command",
+				fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ResetServerAddresses", b.InterfaceIndex))
+			hideWindow(fb)
+			_ = fb.Run()
+		}
+	} else {
+		cmd := exec.Command("netsh", "interface", "ipv4", "set", "dns", "name="+target, "source=static", "addr="+b.PrevIPv4Servers[0], "validate=no")
+		hideWindow(cmd)
+		_ = cmd.Run()
+		for i := 1; i < len(b.PrevIPv4Servers); i++ {
+			add := exec.Command("netsh", "interface", "ipv4", "add", "dns", "name="+target, "addr="+b.PrevIPv4Servers[i], fmt.Sprintf("index=%d", i+1), "validate=no")
+			hideWindow(add)
+			_ = add.Run()
+		}
+	}
+
+	if b.IPv6Modified {
+		if len(b.PrevIPv6Servers) == 0 {
+			cmd := exec.Command("netsh", "interface", "ipv6", "set", "dns", "name="+target, "source=dhcp")
+			hideWindow(cmd)
+			_ = cmd.Run()
+		} else {
+			cmd := exec.Command("netsh", "interface", "ipv6", "set", "dns", "name="+target, "source=static", "addr="+b.PrevIPv6Servers[0], "validate=no")
+			hideWindow(cmd)
+			_ = cmd.Run()
+			for i := 1; i < len(b.PrevIPv6Servers); i++ {
+				add := exec.Command("netsh", "interface", "ipv6", "add", "dns", "name="+target, "addr="+b.PrevIPv6Servers[i], fmt.Sprintf("index=%d", i+1), "validate=no")
+				hideWindow(add)
+				_ = add.Run()
+			}
+		}
+	}
+
+	flushWindowsDNS()
+	if b.backupPath != "" {
+		_ = os.Remove(b.backupPath)
+	}
+	log.Printf("[dns] системный DNS интерфейса %q полностью восстановлен.", b.InterfaceAlias)
+}
+
+// RestoreSavedDNS restores DNS from a persisted crash-recovery file (or resets the primary adapter to DHCP if missing).
+func RestoreSavedDNS(backupPath string) error {
+	if b, err := loadDNSBackup(backupPath); err == nil {
+		b.Restore()
+		return nil
+	}
+	// Fallback: detect primary adapter and reset to DHCP if stuck on 127.0.0.1
+	ps := `
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric | Select-Object -First 1
+if ($rt) { [PSCustomObject]@{index=[int]$rt.InterfaceIndex; alias=[string]$rt.InterfaceAlias} | ConvertTo-Json -Compress }
+`
+	cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
+	hideWindow(cmd)
+	out, err := cmd.Output()
+	if err != nil {
+		return err
+	}
+	cleanOut := strings.TrimSpace(strings.TrimPrefix(string(out), "\ufeff"))
+	var info primaryAdapterInfo
+	if err := json.Unmarshal([]byte(cleanOut), &info); err != nil {
+		return fmt.Errorf("parse primary adapter json: %w", err)
+	}
+	if info.Index <= 0 && strings.TrimSpace(info.Alias) == "" {
+		return fmt.Errorf("primary network adapter not found")
+	}
+	(&DNSBackup{
+		InterfaceIndex: info.Index,
+		InterfaceAlias: strings.TrimSpace(info.Alias),
+		IPv6Modified:   true,
+		backupPath:     backupPath,
+	}).Restore()
+	return nil
+}
+
+// FlushWindowsDNS clears the Windows DNS client resolver cache instantly via dnsapi.dll
+// (zero subprocess spawn), falling back to `ipconfig /flushdns` if unavailable.
+func FlushWindowsDNS() {
+	if procDnsFlushResolverCache.Find() == nil {
+		if r1, _, _ := procDnsFlushResolverCache.Call(); r1 != 0 {
+			return
+		}
+	}
+	flushCmd := exec.Command("ipconfig", "/flushdns")
+	hideWindow(flushCmd)
+	_ = flushCmd.Run()
+}
+
+func flushWindowsDNS() {
+	FlushWindowsDNS()
+}
+
+func saveDNSBackup(path string, b *DNSBackup) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	raw, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func loadDNSBackup(path string) (*DNSBackup, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var b DNSBackup
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return nil, err
+	}
+	if b.InterfaceAlias == "" {
+		return nil, fmt.Errorf("invalid dns backup")
+	}
+	b.backupPath = path
+	return &b, nil
+}
