@@ -10,13 +10,30 @@ import (
 
 // ISPProfileEntry stores a winning synthesized strategy subset for a specific network/ISP signature.
 type ISPProfileEntry struct {
-	NetworkKey      string    `json:"network_key"`
-	InterfaceName   string    `json:"interface_name"`
-	YouTubeStrategy string    `json:"youtube_strategy"`
-	DiscordStrategy string    `json:"discord_strategy"`
-	GamesStrategy   string    `json:"games_strategy"`
-	GeneralStrategy string    `json:"general_strategy"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	NetworkKey         string                    `json:"network_key"`
+	InterfaceName      string                    `json:"interface_name"`
+	YouTubeStrategy    string                    `json:"youtube_strategy"`
+	DiscordStrategy    string                    `json:"discord_strategy"`
+	CloudflareStrategy string                    `json:"cloudflare_strategy,omitempty"`
+	GamesStrategy      string                    `json:"games_strategy"`
+	GeneralStrategy    string                    `json:"general_strategy"`
+	FallbackStrategies map[ServiceClass][]string `json:"fallback_strategies,omitempty"`
+	UpdatedAt          time.Time                 `json:"updated_at"`
+}
+
+func cloneFallbackMap(src map[ServiceClass][]string) map[ServiceClass][]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[ServiceClass][]string, len(src))
+	for k, v := range src {
+		if v != nil {
+			cp := make([]string, len(v))
+			copy(cp, v)
+			dst[k] = cp
+		}
+	}
+	return dst
 }
 
 // ISPProfileStore persists per-network/ISP synthesized profiles in kordon-isp-profiles.json
@@ -51,6 +68,9 @@ func (s *ISPProfileStore) Lookup(networkKey string) (ISPProfileEntry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ent, ok := s.data[networkKey]
+	if ok {
+		ent.FallbackStrategies = cloneFallbackMap(ent.FallbackStrategies)
+	}
 	return ent, ok
 }
 
@@ -60,28 +80,51 @@ func (s *ISPProfileStore) Save(sig NetworkSignature, p Profile) error {
 		return nil
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.data[sig.Key] = ISPProfileEntry{
-		NetworkKey:      sig.Key,
-		InterfaceName:   sig.InterfaceName,
-		YouTubeStrategy: p.YouTubeStrategy,
-		DiscordStrategy: p.DiscordStrategy,
-		GamesStrategy:   p.GamesStrategy,
-		GeneralStrategy: p.GeneralStrategy,
-		UpdatedAt:       time.Now(),
+		NetworkKey:         sig.Key,
+		InterfaceName:      sig.InterfaceName,
+		YouTubeStrategy:    p.YouTubeStrategy,
+		DiscordStrategy:    p.DiscordStrategy,
+		CloudflareStrategy: p.CloudflareStrategy,
+		GamesStrategy:      p.GamesStrategy,
+		GeneralStrategy:    p.GeneralStrategy,
+		FallbackStrategies: cloneFallbackMap(p.FallbackStrategies),
+		UpdatedAt:          time.Now(),
 	}
 	raw, err := json.MarshalIndent(s.data, "", "  ")
-	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(s.path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
+	dir := filepath.Dir(s.path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "kordon-isp-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // Count returns how many distinct networks/ISPs are cached.

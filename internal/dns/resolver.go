@@ -24,6 +24,9 @@ const (
 
 	svcbKeyIPv4Hint uint16 = 4
 	svcbKeyECH      uint16 = 5
+
+	maxResolverCacheEntries = 4096
+	maxResolverBadIPs       = 2048
 )
 
 // ResolveResult holds resolved IPs and optional ECH config from HTTPS RR (Type 65).
@@ -92,8 +95,24 @@ func (r *Resolver) MarkIPFailed(host string, ip net.IP) {
 		return
 	}
 	key := strings.ToLower(host) + "|" + ip.String()
+	now := time.Now()
 	r.mu.Lock()
-	r.badIPs[key] = time.Now().Add(3 * time.Minute)
+	if len(r.badIPs) >= maxResolverBadIPs {
+		for k, exp := range r.badIPs {
+			if !now.Before(exp) {
+				delete(r.badIPs, k)
+			}
+		}
+		if len(r.badIPs) >= maxResolverBadIPs {
+			for k := range r.badIPs {
+				delete(r.badIPs, k)
+				if len(r.badIPs) <= maxResolverBadIPs/2 {
+					break
+				}
+			}
+		}
+	}
+	r.badIPs[key] = now.Add(3 * time.Minute)
 	r.mu.Unlock()
 }
 
@@ -125,7 +144,7 @@ func (r *Resolver) Resolve(ctx context.Context, host string, useSystemOnly bool)
 	}
 
 	res, err := r.resolveDoH(ctx, host)
-	if err != nil || len(res.IPs) == 0 {
+	if err != nil || res == nil || len(res.IPs) == 0 {
 		// Graceful fallback to system resolver if all DoH upstreams are blocked on ISP
 		sysRes, sysErr := r.resolveSystem(ctx, host)
 		if sysErr != nil {
@@ -137,7 +156,23 @@ func (r *Resolver) Resolve(ctx context.Context, host string, useSystemOnly bool)
 		res = sysRes
 	}
 
+	pruneNow := time.Now()
 	r.mu.Lock()
+	if len(r.cache) >= maxResolverCacheEntries {
+		for k, ent := range r.cache {
+			if ent == nil || !pruneNow.Before(ent.ExpiresAt) {
+				delete(r.cache, k)
+			}
+		}
+		if len(r.cache) >= maxResolverCacheEntries {
+			for k := range r.cache {
+				delete(r.cache, k)
+				if len(r.cache) <= maxResolverCacheEntries/2 {
+					break
+				}
+			}
+		}
+	}
 	r.cache[host] = res
 	r.mu.Unlock()
 

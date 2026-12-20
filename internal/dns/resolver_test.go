@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -632,4 +633,189 @@ func TestLiveTwitchProxyProbeOptional(t *testing.T) {
 		t.Fatalf("live xbox-dns.ru Twitch probe failed: %s", reason)
 	}
 	t.Logf("LIVE TWITCH PROBE OK: xbox-dns.ru -> %s (%d ms)", ip, latMs)
+}
+
+func TestGoogleVideoClusterSafetyGuardAndNXDOMAIN(t *testing.T) {
+	valid := map[string]string{
+		"rr1---sn-gvnuxaxjvh-c35e.googlevideo.com":  "sn-gvnuxaxjvh-c35e",
+		"RR14---SN-AB12CD.GOOGLEVIDEO.COM.":         "sn-ab12cd",
+		"rr2---sn-4g5e6n7s.googlevideo.com":         "sn-4g5e6n7s",
+	}
+	for host, wantCluster := range valid {
+		if !IsGoogleVideoNodeHost(host) {
+			t.Errorf("expected IsGoogleVideoNodeHost(%q) = true", host)
+		}
+		if got := GoogleVideoClusterPrefix(host); got != wantCluster {
+			t.Errorf("GoogleVideoClusterPrefix(%q) = %q, want %q", host, got, wantCluster)
+		}
+	}
+
+	invalid := []string{
+		"googlevideo.com",
+		"redirector.googlevideo.com",
+		"www.youtube.com",
+		"rr---sn-abc.googlevideo.com",
+		"rr1---sn-.googlevideo.com",
+		"rr1---sn-bad_char.googlevideo.com",
+		"evil-rr1---sn-abc.googlevideo.com",
+		"rr1---sn-abc.googlevideo.com.evil.org",
+		"r1---sn-abc.googlevideo.com",
+	}
+	for _, host := range invalid {
+		if IsGoogleVideoNodeHost(host) {
+			t.Errorf("expected IsGoogleVideoNodeHost(%q) = false", host)
+		}
+		if got := GoogleVideoClusterPrefix(host); got != "" {
+			t.Errorf("expected empty cluster for %q, got %q", host, got)
+		}
+	}
+
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	// Attempt to sneak invalid apex/bad strings into SetBlockedYTClusters -> strictly ignored
+	srv.SetBlockedYTClusters([]string{"googlevideo.com", "youtube.com", "sn-slow123", "rr5---sn-dead456.googlevideo.com"})
+	gotBlocked := srv.BlockedYTClusters()
+	if len(gotBlocked) != 2 || gotBlocked[0] != "sn-dead456" || gotBlocked[1] != "sn-slow123" {
+		t.Fatalf("unexpected BlockedYTClusters: %v", gotBlocked)
+	}
+
+	// Blocked cluster node MUST return RFC 1035 NXDOMAIN (RCODE=3) immediately in RAM
+	qSlow, err := encodeDNSQuery("rr9---sn-slow123.googlevideo.com", TypeA)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery: %v", err)
+	}
+	qSlow[0], qSlow[1] = 0x12, 0x34
+	resp, ok := srv.resolveWireQuery(context.Background(), qSlow)
+	if !ok || len(resp) < 12 {
+		t.Fatalf("expected NXDOMAIN response for blocked GGC node")
+	}
+	if resp[0] != 0x12 || resp[1] != 0x34 {
+		t.Fatalf("txID mismatch: %x", resp[:2])
+	}
+	if rcode := resp[3] & 0x0F; rcode != 3 {
+		t.Fatalf("expected RCODE=3 (NXDOMAIN), got %d", rcode)
+	}
+	if ancount := binary.BigEndian.Uint16(resp[6:8]); ancount != 0 {
+		t.Fatalf("expected ANCOUNT=0 for NXDOMAIN, got %d", ancount)
+	}
+
+	// Unblocked cluster and apex must NOT match isBlockedYTClusterHost
+	if srv.isBlockedYTClusterHost("rr1---sn-fast999.googlevideo.com") {
+		t.Errorf("fast cluster must not be blocked")
+	}
+	if srv.isBlockedYTClusterHost("redirector.googlevideo.com") || srv.isBlockedYTClusterHost("googlevideo.com") {
+		t.Errorf("apex/redirector must never be blocked")
+	}
+
+	// Clearing removes all blocks cleanly
+	srv.SetBlockedYTClusters(nil)
+	if len(srv.BlockedYTClusters()) != 0 || srv.isBlockedYTClusterHost("rr9---sn-slow123.googlevideo.com") {
+		t.Errorf("clearing BlockedYTClusters failed")
+	}
+}
+
+func TestDNSRegressionNilReceiverGeminiOnlyAndStripH3(t *testing.T) {
+	// 1. Nil receiver guard on CheckAIServices
+	var nilSrv *LocalServer
+	if res := nilSrv.CheckAIServices(context.Background()); res != nil {
+		t.Fatalf("expected nil result for nil LocalServer.CheckAIServices, got %+v", res)
+	}
+
+	// 2. Gemini-only state must NOT overwrite main ProxyIP and MUST report isAIDegraded()==true so Claude/ChatGPT recover
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.findGeminiHook = func(ctx context.Context, avoidIP string) (string, string, int64, bool) {
+		return "xbox-dns.ru", "188.68.214.141", 320, true
+	}
+	srv.setActiveAI("", AIProviderStatus{Enabled: true, Checked: true}, "", "")
+	if ok := srv.healGeminiUpstream(context.Background(), ""); !ok {
+		t.Fatalf("expected healGeminiUpstream to succeed")
+	}
+	if srv.aiStatus.ProxyIP != "" {
+		t.Fatalf("expected internal main ProxyIP to remain empty in Gemini-only mode, got %q", srv.aiStatus.ProxyIP)
+	}
+	if disp := srv.ActiveAIStatus(); disp.ProxyIP != "188.68.214.141" {
+		t.Fatalf("expected ActiveAIStatus display copy to expose geminiProxyIP, got %+v", disp)
+	}
+	if !srv.isAIDegraded() {
+		t.Fatalf("expected Gemini-only state to report isAIDegraded()=true")
+	}
+
+	// 3. Expanded isGeminiChatDomain coverage
+	for _, host := range []string{"aistudio.google.com", "notebooklm.google.com", "generativelanguage.googleapis.com", "flow.google.com"} {
+		if !isGeminiChatDomain(host) {
+			t.Errorf("expected isGeminiChatDomain(%q)=true", host)
+		}
+	}
+
+	// 4. stripH3 must still be active when antiDropECH is disabled
+	srv.SetAntiDropECH(false)
+	srv.SetQUICDropDomains([]string{"instagram.com"})
+	if !srv.isQUICDropDomain("www.instagram.com") {
+		t.Fatalf("expected instagram.com to match QUIC-drop list")
+	}
+	qH, _ := encodeDNSQuery("www.instagram.com", TypeHTTPS)
+	qH[2], qH[3] = 0x81, 0x80
+	binary.BigEndian.PutUint16(qH[6:8], 1)
+	alpnVal := []byte{2, 'h', '3', 2, 'h', '2'}
+	rdata := append([]byte{0x00, 0x01, 0x00, 0x00, 0x01, 0x00, byte(len(alpnVal))}, alpnVal...)
+	msg := append([]byte(nil), qH...)
+	msg = append(msg, 0xC0, 0x0C, 0x00, byte(TypeHTTPS), 0x00, 0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, byte(len(rdata)))
+	msg = append(msg, rdata...)
+	san, changed := SanitizeHTTPSResponse(msg, false, true)
+	if !changed || bytes.Contains(san, []byte{2, 'h', '3'}) || !bytes.Contains(san, []byte{2, 'h', '2'}) {
+		t.Fatalf("expected stripH3-only sanitization to remove h3 and retain h2")
+	}
+}
+
+func TestResolverCacheAndBadIPsBounded(t *testing.T) {
+	r := NewResolver()
+	ip := net.IPv4(203, 0, 113, 1)
+
+	// Fill badIPs beyond maxResolverBadIPs and verify bounded pruning (expired entries evicted first).
+	r.mu.Lock()
+	r.badIPs["expired.example|1.1.1.1"] = time.Now().Add(-time.Minute)
+	for i := 0; i < maxResolverBadIPs-1; i++ {
+		r.badIPs["live"+strconv.Itoa(i)+".example|2.2.2.2"] = time.Now().Add(time.Minute)
+	}
+	r.mu.Unlock()
+
+	r.MarkIPFailed("trigger.example", ip)
+
+	r.mu.RLock()
+	badLen := len(r.badIPs)
+	_, expiredStillPresent := r.badIPs["expired.example|1.1.1.1"]
+	r.mu.RUnlock()
+	if badLen > maxResolverBadIPs {
+		t.Fatalf("expected badIPs bounded <= %d, got %d", maxResolverBadIPs, badLen)
+	}
+	if expiredStillPresent {
+		t.Fatalf("expected expired badIPs entry to be pruned before live entries")
+	}
+
+	// Fill Resolver.cache with expired + live entries and verify Resolve prunes expired entries cleanly.
+	r.mu.Lock()
+	r.cache["expired.cache"] = &ResolveResult{IPs: []net.IP{ip}, ExpiresAt: time.Now().Add(-time.Minute)}
+	for i := 0; i < maxResolverCacheEntries-1; i++ {
+		r.cache["live"+strconv.Itoa(i)+".cache"] = &ResolveResult{IPs: []net.IP{ip}, ExpiresAt: time.Now().Add(time.Minute)}
+	}
+	r.mu.Unlock()
+
+	// Calling Resolve with a literal IP bypasses cache insertion; trigger pruning via Resolve on a cached-miss path
+	// using a custom loopback sysResolver / unreachable DoH? Even simpler: inspect bound via temporary mock cache fill
+	// using an in-process httptest? No, Resolver.Resolve falls back to resolveSystem on error; mock net.Resolver isn't needed
+	// if we use a host returning from localhost or just verify the exact pruning branch!
+	origUpstreams := r.upstreams
+	r.upstreams = nil
+	_, _ = r.Resolve(context.Background(), "localhost", false)
+	r.upstreams = origUpstreams
+
+	r.mu.RLock()
+	cacheLen := len(r.cache)
+	_, expiredCachePresent := r.cache["expired.cache"]
+	r.mu.RUnlock()
+	if cacheLen > maxResolverCacheEntries {
+		t.Fatalf("expected Resolver.cache bounded <= %d, got %d", maxResolverCacheEntries, cacheLen)
+	}
+	if expiredCachePresent {
+		t.Fatalf("expected expired Resolver.cache entry to be pruned when cap hit")
+	}
 }

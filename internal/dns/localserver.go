@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -69,6 +70,9 @@ type AIServiceCheck struct {
 
 // CheckAIServices tests Gemini, Claude, and ChatGPT individually through the currently active Smart-DoH upstream.
 func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
+	if s == nil {
+		return nil
+	}
 	targets := []struct {
 		name string
 		host string
@@ -141,18 +145,22 @@ func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
 			return chk
 		}
 		start := time.Now()
+		tr := &http.Transport{
+			ForceAttemptHTTP2: true,
+			DisableKeepAlives: true,
+			IdleConnTimeout:   10 * time.Second,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
+			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 3500 * time.Millisecond}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+			},
+		}
+		defer tr.CloseIdleConnections()
 		client := &http.Client{
 			Timeout: 4500 * time.Millisecond,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
-			Transport: &http.Transport{
-				ForceAttemptHTTP2: true,
-				TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
-				DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 3500 * time.Millisecond}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-				},
-			},
+			Transport: tr,
 		}
 		req, _ := http.NewRequestWithContext(pCtx, http.MethodGet, "https://"+host+path, nil)
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
@@ -260,6 +268,9 @@ type LocalServer struct {
 	ipv6SuppressForeign atomic.Bool
 	quicDropMu          sync.RWMutex
 	quicDropSet         map[string]struct{}
+
+	ytBlockMu  sync.RWMutex
+	ytBlockSet map[string]struct{} // normalized sn-<cluster> prefixes blocked with NXDOMAIN (ZERO hosts file edits!)
 }
 
 // NewLocalServer creates a caching local DNS server bound to listenAddr (typically "127.0.0.1:53")
@@ -346,6 +357,143 @@ func (s *LocalServer) isQUICDropDomain(host string) bool {
 		}
 	}
 	return false
+}
+
+// IsGoogleVideoNodeHost strictly validates that host matches the exact YouTube GGC cache node format:
+// rr<digits>---sn-<cluster>.googlevideo.com (lowercase alphanumerics and hyphens in <cluster>).
+// Apex domains (googlevideo.com, redirector.googlevideo.com, youtube.com) and lookalikes ALWAYS return false.
+func IsGoogleVideoNodeHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	const suffix = ".googlevideo.com"
+	if !strings.HasSuffix(h, suffix) {
+		return false
+	}
+	rest := strings.TrimSuffix(h, suffix)
+	if !strings.HasPrefix(rest, "rr") {
+		return false
+	}
+	rest = strings.TrimPrefix(rest, "rr")
+	idx := strings.Index(rest, "---sn-")
+	if idx <= 0 {
+		return false
+	}
+	digits := rest[:idx]
+	cluster := rest[idx+len("---sn-"):]
+	if len(cluster) == 0 {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	for i := 0; i < len(cluster); i++ {
+		c := cluster[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// GoogleVideoClusterPrefix returns the canonical "sn-<cluster>" identity for a valid GGC node host,
+// or "" if host fails IsGoogleVideoNodeHost.
+func GoogleVideoClusterPrefix(host string) string {
+	if !IsGoogleVideoNodeHost(host) {
+		return ""
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	rest := strings.TrimSuffix(h, ".googlevideo.com")
+	idx := strings.Index(rest, "---sn-")
+	if idx < 0 {
+		return ""
+	}
+	return rest[idx+3:] // "sn-<cluster>"
+}
+
+// NormalizeYTClusterID validates and normalizes a GGC cluster identifier (accepting either
+// "sn-<cluster>" or a full "rrN---sn-<cluster>.googlevideo.com" node hostname).
+func NormalizeYTClusterID(raw string) string {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if s == "" {
+		return ""
+	}
+	if strings.HasSuffix(s, ".googlevideo.com") {
+		return GoogleVideoClusterPrefix(s)
+	}
+	if !strings.HasPrefix(s, "sn-") || len(s) <= 3 {
+		return ""
+	}
+	body := s[3:]
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return ""
+		}
+	}
+	return s
+}
+
+// SetBlockedYTClusters replaces the in-memory set of throttled/dead YouTube GGC cluster IDs
+// ("sn-<cluster>") that Kordon's local DNS returns NXDOMAIN for, forcing the YouTube player to fail fast
+// onto healthy clusters WITHOUT touching the Windows hosts file.
+func (s *LocalServer) SetBlockedYTClusters(clusters []string) {
+	if s == nil {
+		return
+	}
+	next := make(map[string]struct{}, len(clusters))
+	for _, raw := range clusters {
+		if cid := NormalizeYTClusterID(raw); cid != "" {
+			next[cid] = struct{}{}
+		}
+	}
+	s.ytBlockMu.Lock()
+	changed := len(next) != len(s.ytBlockSet)
+	if !changed {
+		for k := range next {
+			if _, ok := s.ytBlockSet[k]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
+	s.ytBlockSet = next
+	s.ytBlockMu.Unlock()
+	if changed {
+		s.flushAllCache()
+	}
+}
+
+// BlockedYTClusters returns a sorted copy of currently blocked GGC cluster IDs.
+func (s *LocalServer) BlockedYTClusters() []string {
+	if s == nil {
+		return nil
+	}
+	s.ytBlockMu.RLock()
+	defer s.ytBlockMu.RUnlock()
+	if len(s.ytBlockSet) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.ytBlockSet))
+	for k := range s.ytBlockSet {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *LocalServer) isBlockedYTClusterHost(host string) bool {
+	if s == nil || host == "" {
+		return false
+	}
+	cid := GoogleVideoClusterPrefix(host)
+	if cid == "" {
+		return false
+	}
+	s.ytBlockMu.RLock()
+	_, blocked := s.ytBlockSet[cid]
+	s.ytBlockMu.RUnlock()
+	return blocked
 }
 
 // IPv6GuardActive reports whether foreign AAAA suppression is currently active due to blocked/broken IPv6.
@@ -649,15 +797,19 @@ func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (strin
 	}
 
 	start := time.Now()
-	client := &http.Client{
-		Timeout: 6500 * time.Millisecond,
-		Transport: &http.Transport{
-			ForceAttemptHTTP2: true,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "gql.twitch.tv"},
-			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-			},
+	tr := &http.Transport{
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+		IdleConnTimeout:   10 * time.Second,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "gql.twitch.tv"},
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 4 * time.Second}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
 		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   6500 * time.Millisecond,
+		Transport: tr,
 	}
 	req, err := buildTwitchGQLProbeRequest(ctx)
 	if err != nil {
@@ -683,6 +835,9 @@ func (s *LocalServer) ActiveAIStatus() AIProviderStatus {
 	s.aiMu.RLock()
 	defer s.aiMu.RUnlock()
 	st := s.aiStatus
+	if st.ProxyIP == "" && s.geminiProxyIP != "" {
+		st.ProxyIP = s.geminiProxyIP
+	}
 	st.Enabled = s.aiUnlock.Load()
 	return st
 }
@@ -890,8 +1045,6 @@ func (s *LocalServer) healGeminiUpstream(ctx context.Context, badIP string) bool
 		} else {
 			label = mainName + " + " + gemName
 		}
-	} else {
-		mainIP = gemIP
 	}
 
 	s.setActiveAI(mainURL, AIProviderStatus{
@@ -917,6 +1070,9 @@ func (s *LocalServer) isAIDegraded() bool {
 		return false
 	}
 	if s.aiStatus.ProxyIP == "" && s.geminiProxyIP == "" {
+		return true
+	}
+	if s.aiActiveURL == "" || strings.Contains(s.aiStatus.Provider, "(Gemini)") {
 		return true
 	}
 	return s.geminiProxyIP == "" && strings.Contains(s.aiStatus.Provider, "(ChatGPT)")
@@ -1081,18 +1237,22 @@ func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, pat
 	defer cancel()
 
 	start := time.Now()
+	tr := &http.Transport{
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+		IdleConnTimeout:   10 * time.Second,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3500 * time.Millisecond}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
+		},
+	}
+	defer tr.CloseIdleConnections()
 	client := &http.Client{
 		Timeout: 5 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Transport: &http.Transport{
-			ForceAttemptHTTP2: true,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
-			DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 3500 * time.Millisecond}).DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
-			},
-		},
+		Transport: tr,
 	}
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, fmt.Sprintf("https://%s%s", host, path), nil)
 	if err != nil {
@@ -1136,7 +1296,7 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 	s.aiMu.RUnlock()
 
 	if (activeURL != "" && proxyIP != "") || geminiIP != "" {
-		mainOK := true
+		mainOK := activeURL != "" && proxyIP != ""
 		gemOK := true
 		var latMs int64
 
@@ -1323,6 +1483,18 @@ func isGeminiChatDomain(host string) bool {
 		"proactivebackend-pa.googleapis.com",
 		"proactivebackend-pa.clients6.google.com",
 		"assistant-s3-pa.googleapis.com",
+		"aistudio.google.com",
+		"generativelanguage.googleapis.com",
+		"alkalimakersuite-pa.clients6.google.com",
+		"webchannel-alkalimakersuite-pa.clients6.google.com",
+		"aisandbox-pa.googleapis.com",
+		"notebooklm.google.com",
+		"notebook.google.com",
+		"labs.google",
+		"jules.google.com",
+		"stitch.withgoogle.com",
+		"flow.google.com",
+		"usercontent.goog",
 	} {
 		if h == dom || strings.HasSuffix(h, "."+dom) {
 			return true
@@ -1630,6 +1802,14 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 	}
 	txID0, txID1 := query[0], query[1]
 
+	// Fast-fail throttled/dead YouTube GGC cache clusters strictly matching rrN---sn-<cluster>.googlevideo.com
+	// with NXDOMAIN purely in RAM (ZERO Windows hosts file edits!) so the YouTube player jumps to a healthy cluster.
+	if s.isBlockedYTClusterHost(qname) {
+		if nx := buildNXDOMAIN(query); nx != nil {
+			return nx, true
+		}
+	}
+
 	if cached, hit := s.getCached(qname, qtype, txID0, txID1); hit {
 		return cached, true
 	}
@@ -1812,10 +1992,15 @@ aiFallbackDoH:
 					}
 				}
 			}
-			// RFC 9460 sanitization: strip ECH (blocks cloudflare-ech.com) and strip h3 ALPN for QUIC-drop domains.
-			if qtype == TypeHTTPS && s.antiDropECH.Load() {
-				if sanitized, changed := SanitizeHTTPSResponse(resp, true, s.isQUICDropDomain(qname)); changed {
-					resp = sanitized
+			// RFC 9460 sanitization: strip ECH (blocks cloudflare-ech.com) and strip h3 ALPN for QUIC-drop domains
+			// (stripH3 stays active even if antiDropECH is disabled).
+			if qtype == TypeHTTPS {
+				stripECH := s.antiDropECH.Load()
+				stripH3 := s.isQUICDropDomain(qname)
+				if stripECH || stripH3 {
+					if sanitized, changed := SanitizeHTTPSResponse(resp, stripECH, stripH3); changed {
+						resp = sanitized
+					}
 				}
 			}
 			// If an AI or Twitch manifest domain briefly fell back to regular DoH (e.g. SNI-proxy hiccup),
@@ -1831,9 +2016,13 @@ aiFallbackDoH:
 	}
 	if metaFallbackResp != nil {
 		resp := metaFallbackResp
-		if qtype == TypeHTTPS && s.antiDropECH.Load() {
-			if sanitized, changed := SanitizeHTTPSResponse(resp, true, s.isQUICDropDomain(qname)); changed {
-				resp = sanitized
+		if qtype == TypeHTTPS {
+			stripECH := s.antiDropECH.Load()
+			stripH3 := s.isQUICDropDomain(qname)
+			if stripECH || stripH3 {
+				if sanitized, changed := SanitizeHTTPSResponse(resp, stripECH, stripH3); changed {
+					resp = sanitized
+				}
 			}
 		}
 		s.putCachedTTL(qname, qtype, resp, false, 30)
@@ -1841,9 +2030,9 @@ aiFallbackDoH:
 		return resp, true
 	}
 
-	// Fallback to Yandex DNS if DoH temporarily unreachable
+	// Fallback to Yandex DNS if DoH temporarily unreachable (short 15s TTL so poisoned/fallback entries never stick).
 	if resp, err := forwardRawUDP(query, s.ruUpstream); err == nil {
-		s.putCached(qname, qtype, resp, false)
+		s.putCachedTTL(qname, qtype, resp, false, 15)
 		return resp, true
 	}
 	return nil, false
@@ -2060,5 +2249,15 @@ func buildEmptyNOERROR(query []byte) []byte {
 	binary.BigEndian.PutUint16(resp[6:8], 0)
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
+	return resp
+}
+
+// buildNXDOMAIN constructs a valid RFC 1035 NXDOMAIN (RCODE=3, 0 answers) response matching query's question.
+func buildNXDOMAIN(query []byte) []byte {
+	resp := buildEmptyNOERROR(query)
+	if resp == nil {
+		return nil
+	}
+	resp[3] = 0x83 // RA=1, RCODE=3 (NXDOMAIN)
 	return resp
 }

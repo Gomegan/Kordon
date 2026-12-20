@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -138,6 +139,18 @@ func TestPortOwnerResolverAndNonGameExclusion(t *testing.T) {
 	exe := res.OwnerExe(port)
 	if exe == "" {
 		t.Fatalf("expected GetExtendedUdpTable to resolve owner exe for local UDP port %d, got empty string", port)
+	}
+
+	// Open a second socket 20ms later (well inside the old 250ms blind window) and verify immediate resolution.
+	time.Sleep(20 * time.Millisecond)
+	pc2, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen second udp4: %v", err)
+	}
+	defer pc2.Close()
+	port2 := uint16(pc2.LocalAddr().(*net.UDPAddr).Port)
+	if exe2 := res.OwnerExe(port2); exe2 == "" {
+		t.Fatalf("expected immediate miss refresh for newly opened UDP port %d (no 250ms blind window)", port2)
 	}
 }
 

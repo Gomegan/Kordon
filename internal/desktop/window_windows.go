@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/jchv/go-webview2/pkg/edge"
@@ -165,9 +166,11 @@ func minMaxInfoFromLParam(lp uintptr) *minMaxInfo {
 }
 
 type windowState struct {
-	chromium  *edge.Chromium
-	minTrackX int32
-	minTrackY int32
+	chromium      *edge.Chromium
+	minTrackX     int32
+	minTrackY     int32
+	embedding     atomic.Bool
+	closeDeferred atomic.Bool
 }
 
 var (
@@ -243,6 +246,12 @@ func mainWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case wmClose:
+		// If WebView2 is inside chromium.Embed(hwnd)'s nested message loop, defer DestroyWindow until Embed returns
+		// so go-webview2 never panics on a nil webview pointer when unwinding.
+		if st != nil && st.embedding.Load() {
+			st.closeDeferred.Store(true)
+			return 0
+		}
 		// Closing the window destroys WebView2 so it uses 0 MB RAM while Kordon stays in the tray.
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
@@ -293,6 +302,7 @@ type Manager struct {
 	mu         sync.Mutex
 	activeHwnd atomic.Uintptr
 	opening    bool
+	windowDone chan struct{}
 	closing    atomic.Bool
 }
 
@@ -320,9 +330,11 @@ func (m *Manager) Show() {
 		return
 	}
 	m.opening = true
+	done := make(chan struct{})
+	m.windowDone = done
 	m.mu.Unlock()
 
-	go m.runWindow()
+	go m.runWindow(done)
 }
 
 // Close closes any active desktop window immediately (used during full application exit).
@@ -336,7 +348,34 @@ func (m *Manager) Close() {
 	}
 }
 
-func (m *Manager) runWindow() {
+// CloseAndWait posts WM_CLOSE and waits up to timeout for WebView2 teardown to release dataDir locks.
+func (m *Manager) CloseAndWait(timeout time.Duration) {
+	if m == nil {
+		return
+	}
+	m.Close()
+	m.mu.Lock()
+	done := m.windowDone
+	m.mu.Unlock()
+	if done == nil || timeout <= 0 {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
+	}
+}
+
+func (m *Manager) runWindow(done chan struct{}) {
+	defer func() {
+		m.mu.Lock()
+		if m.windowDone == done {
+			m.windowDone = nil
+		}
+		m.opening = false
+		m.mu.Unlock()
+		close(done)
+	}()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -446,20 +485,36 @@ func (m *Manager) runWindow() {
 		setWindowState(hwnd, nil)
 		clearOpening()
 	}()
+	if m.closing.Load() {
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		return
+	}
 
 	_, _, _ = procShowWindow.Call(hwnd, swShow)
 	_, _, _ = procUpdateWindow.Call(hwnd)
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	_, _, _ = procSetFocus.Call(hwnd)
 
-	if !chromium.Embed(hwnd) {
+	st.embedding.Store(true)
+	embedOK := chromium.Embed(hwnd)
+	st.embedding.Store(false)
+	if !embedOK {
 		log.Printf("[desktop] WebView2 Runtime недоступен — открываем Kordon в браузере")
 		st.chromium = nil
 		_, _, _ = procDestroyWindow.Call(hwnd)
-		m.fallback()
+		if !m.closing.Load() && !st.closeDeferred.Load() {
+			m.fallback()
+		}
 		return
 	}
-	// User might have closed the window while WebView2 was still initializing.
+	// User or shutdown might have requested close while WebView2 was still initializing.
+	if st.closeDeferred.Load() || m.closing.Load() {
+		closeWebViewController(chromium)
+		if r, _, _ := procIsWindow.Call(hwnd); r != 0 {
+			_, _, _ = procDestroyWindow.Call(hwnd)
+		}
+		return
+	}
 	if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
 		closeWebViewController(chromium)
 		return

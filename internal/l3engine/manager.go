@@ -48,9 +48,11 @@ type Manager struct {
 	EngineDir   string
 	ProfilePath string
 
-	mu         sync.Mutex
+	mu           sync.Mutex
 	cmd          *exec.Cmd
 	cmdDone      chan struct{}
+	probeStop    func()
+	probeSeq     uint64
 	gameFilter   *gamefilter.Engine
 	activeGFOpts gamefilter.Options
 	running      bool
@@ -83,11 +85,11 @@ func NewManager(engineDir, profilePath string) *Manager {
 	}
 }
 
-// Profile returns a copy of the active profile.
+// Profile returns a deep copy of the active profile.
 func (m *Manager) Profile() Profile {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.profile
+	return m.profile.Clone()
 }
 
 func gameFilterOptionsForProfile(p Profile) gamefilter.Options {
@@ -111,6 +113,18 @@ func fallbackMapsEqual(a, b map[ServiceClass][]string) bool {
 	return true
 }
 
+func stringMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
 func winwsProfileChanged(prev, next Profile) bool {
 	return prev.YouTubeStrategy != next.YouTubeStrategy ||
 		prev.DiscordStrategy != next.DiscordStrategy ||
@@ -126,8 +140,10 @@ func winwsProfileChanged(prev, next Profile) bool {
 		prev.TwitchUnlockEnabled != next.TwitchUnlockEnabled ||
 		prev.DisableAntiDropECH != next.DisableAntiDropECH ||
 		!fallbackMapsEqual(prev.FallbackStrategies, next.FallbackStrategies) ||
+		!stringMapsEqual(prev.PinnedStrategies, next.PinnedStrategies) ||
 		!slices.Equal(prev.CustomDomains, next.CustomDomains) ||
 		!slices.Equal(prev.ExcludeDomains, next.ExcludeDomains) ||
+		!slices.Equal(prev.ExcludeApps, next.ExcludeApps) ||
 		!slices.Equal(prev.QUICDropDomains, next.QUICDropDomains)
 }
 
@@ -157,6 +173,7 @@ func (m *Manager) syncGameFilterLocked(p Profile) {
 // UpdateProfile persists a new profile and restarts only the subsystems whose settings changed
 // (so adding Telegram proxies/excluded domains or changing TCP strategies never drops Discord voice/games!).
 func (m *Manager) UpdateProfile(p Profile) error {
+	p = p.Clone()
 	if err := SaveProfile(m.ProfilePath, p); err != nil {
 		return err
 	}
@@ -164,7 +181,7 @@ func (m *Manager) UpdateProfile(p Profile) error {
 	defer m.mu.Unlock()
 
 	prev := m.profile
-	m.profile = p
+	m.profile = p.Clone()
 	if !m.running {
 		return nil
 	}
@@ -186,13 +203,14 @@ func (m *Manager) UpdateProfile(p Profile) error {
 // ApplyProfileAndEnsureRunning persists p, ensures winws2 is running with p, and only restarts
 // Kordon's dynamic GameFilter/ECMP engine when UDP/ECMP options changed or GameFilter is stopped.
 func (m *Manager) ApplyProfileAndEnsureRunning(p Profile) error {
+	p = p.Clone()
 	if err := SaveProfile(m.ProfilePath, p); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.profile = p
+	m.profile = p.Clone()
 	gfRunning := m.gameFilter != nil && m.gameFilter.Stats().Running
 	needGF := gameFilterSyncNeeded(m.activeGFOpts, gfRunning, p)
 	return m.startLocked(p, needGF)
@@ -211,8 +229,12 @@ func (m *Manager) Start() error {
 // The returned stopFn cleanly kills and reaps only the probe process.
 func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 	m.mu.Lock()
+	if m.pausedAC {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("параллельный зонд заблокирован паузой античита")
+	}
 	engDir := m.EngineDir
-	prof := m.profile
+	prof := m.profile.Clone()
 	m.mu.Unlock()
 
 	if err := EnsureUserLists(engDir, prof); err != nil {
@@ -241,8 +263,42 @@ func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 		close(done)
 	}()
 
+	var killOnce sync.Once
+	killOnly := func() {
+		killOnce.Do(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case <-done:
+			case <-time.After(1500 * time.Millisecond):
+			}
+			time.Sleep(80 * time.Millisecond)
+		})
+	}
+
+	m.mu.Lock()
+	if m.pausedAC {
+		m.mu.Unlock()
+		killOnly()
+		return nil, fmt.Errorf("параллельный зонд остановлен паузой античита")
+	}
+	m.probeSeq++
+	mySeq := m.probeSeq
+	m.probeStop = killOnly
+	m.mu.Unlock()
+
+	clearProbe := func() {
+		m.mu.Lock()
+		if m.probeSeq == mySeq {
+			m.probeStop = nil
+		}
+		m.mu.Unlock()
+	}
+
 	select {
 	case <-done:
+		clearProbe()
 		detail := strings.TrimSpace(outBuf.String())
 		if len(detail) > 200 {
 			detail = detail[len(detail)-200:]
@@ -254,18 +310,9 @@ func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 	case <-time.After(400 * time.Millisecond):
 		log.Printf("[synth] запущен параллельный probe winws2.exe (PID=%d | порты %d..%d — основной обход не прерывается!)",
 			cmd.Process.Pid, ProbePortBase, ProbePortMax)
-		var once sync.Once
 		stopFn := func() {
-			once.Do(func() {
-				if cmd.Process != nil {
-					_ = cmd.Process.Kill()
-				}
-				select {
-				case <-done:
-				case <-time.After(1500 * time.Millisecond):
-				}
-				time.Sleep(80 * time.Millisecond)
-			})
+			clearProbe()
+			killOnly()
 		}
 		return stopFn, nil
 	}
@@ -399,6 +446,8 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.pausedAC = false
+	m.pausedBy = ""
 	m.stopLocked(true)
 }
 
@@ -414,10 +463,10 @@ func (m *Manager) StopWinwsOnly() {
 func (m *Manager) PauseForAntiCheat(acName string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.stopLocked(true)
-	UnloadWinDivertDriver()
 	m.pausedAC = true
 	m.pausedBy = acName
+	m.stopLocked(true)
+	UnloadWinDivertDriver()
 	log.Printf("[anticheat] Kordon поставлен на паузу и драйвер WinDivert выгружен (обнаружен %s)", acName)
 }
 
@@ -438,6 +487,13 @@ func (m *Manager) stopLocked(stopGameFilter bool) {
 	if stopGameFilter && m.gameFilter != nil {
 		m.gameFilter.Stop()
 		m.activeGFOpts = gamefilter.Options{}
+	}
+
+	probeKill := m.probeStop
+	m.probeStop = nil
+	if probeKill != nil {
+		// Safe to invoke under m.mu: killOnly never acquires m.mu.
+		probeKill()
 	}
 
 	c := m.cmd
@@ -477,7 +533,7 @@ func (m *Manager) Status() StatusSnapshot {
 		Running:         m.running,
 		PID:             pid,
 		StartedAt:       m.startedAt,
-		Profile:         m.profile,
+		Profile:         m.profile.Clone(),
 		LastError:       m.lastError,
 		PausedAntiCheat: m.pausedAC,
 		PausedBy:        m.pausedBy,

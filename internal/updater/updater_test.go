@@ -245,7 +245,7 @@ func TestParallelRangeDownloadWithECMPRetryAndSHA256(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read downloaded file: %v", err)
 	}
-	if !bytes.Equal(gotBytes, payload) {
+	if len(gotBytes) != len(payload) || !bytes.Equal(gotBytes, payload) {
 		t.Fatalf("parallel downloaded payload does not match source (%d vs %d bytes)", len(gotBytes), len(payload))
 	}
 
@@ -260,6 +260,55 @@ func TestParallelRangeDownloadWithECMPRetryAndSHA256(t *testing.T) {
 	}
 	if _, err := os.Stat(badDest); err == nil {
 		t.Fatalf("tampered parallel file must not exist on disk")
+	}
+}
+
+func TestParallelRangeDownloadCancelNeverRenamesTruncatedFile(t *testing.T) {
+	origChunk, origMin, origWorkers := parallelChunkSize, parallelMinFileSize, parallelWorkers
+	parallelChunkSize = 64 * 1024
+	parallelMinFileSize = 128 * 1024
+	parallelWorkers = 2
+	defer func() {
+		parallelChunkSize, parallelMinFileSize, parallelWorkers = origChunk, origMin, origWorkers
+	}()
+
+	payload := bytes.Repeat([]byte{0x42}, 256*1024)
+	ctx, cancel := context.WithCancel(context.Background())
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+		start, _ := strconv.Atoi(parts[0])
+		end, _ := strconv.Atoi(parts[1])
+		if end >= len(payload) {
+			end = len(payload) - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		if start == 0 && end == 0 {
+			_, _ = w.Write(payload[:1])
+			return
+		}
+		// Send half the first chunk then cancel the context mid-download.
+		_, _ = w.Write(payload[start : start+1024])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	dest := filepath.Join(t.TempDir(), "Kordon-cancel.exe")
+	err := DownloadAndVerify(ctx, &UpdateInfo{DownloadURL: srv.URL + "/asset.exe"}, dest)
+	if err == nil {
+		t.Fatalf("expected error on canceled parallel download")
+	}
+	if _, serr := os.Stat(dest); serr == nil {
+		t.Fatalf("canceled parallel download must never leave destination file %s", dest)
+	}
+	if _, serr := os.Stat(dest + ".part"); serr == nil {
+		t.Fatalf("canceled parallel download must clean up .part file")
 	}
 }
 

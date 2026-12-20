@@ -22,44 +22,68 @@ var (
 )
 
 type portOwnerResolver struct {
-	mu          sync.Mutex
-	portToExe   map[uint16]string
-	lastRefresh time.Time
+	mu              sync.Mutex
+	portToExe       map[uint16]string
+	pidToExe        map[uint32]string
+	lastRefresh     time.Time
+	lastMissRefresh time.Time
+	pidRefreshAt    time.Time
 }
 
 func newPortOwnerResolver() *portOwnerResolver {
 	return &portOwnerResolver{
 		portToExe: make(map[uint16]string, 128),
+		pidToExe:  make(map[uint32]string, 128),
 	}
 }
 
 // OwnerExe returns the lowercase executable name owning the given local IPv4 UDP port
 // (or empty string if unknown / ephemeral socket already closed). Refreshes via zero-spawn
-// Win32 GetExtendedUdpTable + CreateToolhelp32Snapshot (<0.3ms).
+// Win32 GetExtendedUdpTable + cached CreateToolhelp32Snapshot (<0.1ms on cache hit, 15ms miss cooldown).
 func (r *portOwnerResolver) OwnerExe(srcPort uint16) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	now := time.Now()
-	if exe, ok := r.portToExe[srcPort]; ok && now.Sub(r.lastRefresh) < 2*time.Second {
+	exe, ok := r.portToExe[srcPort]
+	if ok && now.Sub(r.lastRefresh) < 2*time.Second {
 		return exe
 	}
-	if now.Sub(r.lastRefresh) >= 250*time.Millisecond {
-		r.refreshLocked()
-		r.lastRefresh = now
+	if !ok {
+		// On cache miss (brand-new socket), refresh immediately with a tight 15ms burst guard.
+		if now.Sub(r.lastMissRefresh) >= 15*time.Millisecond {
+			r.refreshLocked(now)
+			r.lastRefresh = now
+			r.lastMissRefresh = now
+		}
+		return r.portToExe[srcPort]
 	}
+	r.refreshLocked(now)
+	r.lastRefresh = now
 	return r.portToExe[srcPort]
 }
 
-func (r *portOwnerResolver) refreshLocked() {
-	pidToExe := snapshotPIDToExe()
+func (r *portOwnerResolver) refreshLocked(now time.Time) {
 	portToPID := queryUDPv4PortOwners()
 	if len(portToPID) == 0 {
 		return
 	}
+	needPIDSnapshot := len(r.pidToExe) == 0 || now.Sub(r.pidRefreshAt) >= time.Second
+	if !needPIDSnapshot {
+		for _, pid := range portToPID {
+			if _, ok := r.pidToExe[pid]; !ok {
+				needPIDSnapshot = true
+				break
+			}
+		}
+	}
+	if needPIDSnapshot {
+		r.pidToExe = snapshotPIDToExe()
+		r.pidRefreshAt = now
+	}
 	next := make(map[uint16]string, len(portToPID))
 	for port, pid := range portToPID {
-		if exe, ok := pidToExe[pid]; ok {
+		if exe, ok := r.pidToExe[pid]; ok {
 			next[port] = exe
 		}
 	}

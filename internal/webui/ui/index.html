@@ -1756,6 +1756,26 @@
                 <button type="button" class="btn btn-sm" id="btnAddQuic">Добавить</button>
               </div>
             </div>
+
+            <div class="domain-group">
+              <div class="domain-group-head">
+                <span>Исключения приложений (.exe, напрямую без обхода)</span>
+                <span class="chip-empty" id="cntApps">0</span>
+              </div>
+              <div class="chip-list" id="listApps"></div>
+              <div class="chip-add">
+                <input type="text" id="addAppIn" placeholder="steam.exe или qbittorrent.exe" autocomplete="off">
+                <button type="button" class="btn btn-sm" id="btnAddApp">Добавить</button>
+              </div>
+            </div>
+
+            <div class="domain-group" id="pinnedGroup" hidden>
+              <div class="domain-group-head">
+                <span>Закреплённые стратегии по доменам</span>
+                <span class="chip-empty" id="cntPinned">0</span>
+              </div>
+              <div class="chip-list" id="listPinned"></div>
+            </div>
           </div>
         </div>
       </details>
@@ -1775,28 +1795,78 @@
 
       <div class="card card-pad">
         <div class="card-title-row">
-          <h2 class="card-title">Прокси для Telegram (MTProto)</h2>
-          <button type="button" class="btn btn-sm" id="btnRefreshTG">Найти серверы</button>
+          <div>
+            <h2 class="card-title">Telegram (встроенный мост без рекламы)</h2>
+            <p class="card-desc" id="tgBridgeDesc" style="margin:4px 0 0">Локальный MTProto → Cloudflare WebSocket мост. Без спонсорских каналов и чужих серверов.</p>
+          </div>
+          <input class="w-switch" type="checkbox" role="switch" id="swTGBridge" title="Включить локальный Telegram-мост" checked>
         </div>
-        <p class="card-desc" id="tgStatus">Telegram блокируется по IP — нажмите «Найти серверы», выберите быстрый прокси и нажмите «Подключить», чтобы открыть его в Telegram Desktop.</p>
-        <div class="proxy-list" id="tgList">
-          <div class="proxy-empty">Нажмите «Найти серверы» для криптографической проверки живых MTProto-прокси.</div>
+        <div class="diag-acts" style="margin-top:12px">
+          <button type="button" class="btn btn-accent btn-sm" id="btnTGBridgeOpen">Открыть в Telegram</button>
+          <button type="button" class="btn btn-sm" id="btnTGBridgeCopy">Скопировать ссылку</button>
         </div>
+        <div class="diag-meta" id="tgBridgeMeta" style="margin-top:8px">Загрузка статуса моста…</div>
+
+        <details style="margin-top:12px;border-top:1px solid var(--stroke);padding-top:10px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--text-secondary);user-select:none">Телефон по Wi-Fi, свой Cloudflare Worker и запасные MTProxy</summary>
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+            <label class="list-row" for="swTGLAN" style="padding:8px 0;border:none">
+              <span class="lr-copy">
+                <span class="lr-title" style="font-size:13px">Доступ по локальному Wi-Fi (для телефона)</span>
+                <span class="lr-desc" id="tgLANDesc">Открывает порт моста в локальной сети (0.0.0.0), чтобы подключить Telegram на телефоне</span>
+              </span>
+              <input class="w-switch" type="checkbox" role="switch" id="swTGLAN">
+            </label>
+            <div id="tgLANBox" hidden style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <code id="tgLANLinkText" style="font-size:11px;color:var(--text-secondary);word-break:break-all;flex:1"></code>
+              <button type="button" class="btn btn-sm" id="btnTGLANCopy">Скопировать для телефона</button>
+            </div>
+
+            <div class="domain-group" style="margin:0">
+              <div class="domain-group-head">
+                <span>Свой Cloudflare Worker (опционально)</span>
+              </div>
+              <div class="chip-add">
+                <input type="text" id="tgWorkerIn" placeholder="my-tg.workers.dev (пусто — авто-пул Cloudflare)" autocomplete="off">
+                <button type="button" class="btn btn-sm" id="btnSaveTGWorker">Применить</button>
+              </div>
+            </div>
+
+            <div style="border-top:1px solid var(--stroke);padding-top:10px">
+              <div class="card-title-row">
+                <span class="lr-title" style="font-size:13px">Публичные MTProxy (запасной вариант)</span>
+                <button type="button" class="btn btn-sm" id="btnRefreshTG">Найти серверы</button>
+              </div>
+              <p class="card-desc" id="tgStatus" style="margin:4px 0 8px">Используйте только если встроенный Cloudflare-мост недоступен на вашем провайдере.</p>
+              <div class="proxy-list" id="tgList">
+                <div class="proxy-empty">Нажмите «Найти серверы» для проверки резервных MTProto-прокси.</div>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="card card-pad">
-        <h2 class="card-title">Проверка сайта</h2>
-        <p class="card-desc">Введите адрес сайта, который не открывается или тормозит. Kordon проверит DNS, TCP, TLS и геоблок и предложит исправление в один клик.</p>
+        <div class="card-title-row">
+          <h2 class="card-title">Проверка сайта и скорости YouTube</h2>
+          <button type="button" class="btn btn-sm" id="btnYTProbe">Скорость YouTube (GGC)</button>
+        </div>
+        <p class="card-desc">Введите адрес проблемного сайта — Kordon проверит DNS, TCP, TLS и позволит закрепить рабочую стратегию только для него. Кнопка справа проверяет, не режет ли провайдер отдельные видео-кластеры YouTube.</p>
         <form class="inline-form" id="docForm">
           <input type="text" id="docInput" placeholder="например: instagram.com" autocomplete="off">
           <button type="submit" class="btn btn-accent" id="btnDocRun">Проверить</button>
         </form>
         <div id="docResult" hidden></div>
+        <div id="ytProbeResult" hidden style="margin-top:10px"></div>
+        <div id="ytBlockedBar" hidden style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--text-secondary)">
+          <span id="ytBlockedText"></span>
+          <button type="button" class="btn btn-sm" id="btnClearYTClusters">Сбросить</button>
+        </div>
       </div>
 
       <div class="sec-head">
         <span class="sec-label">Система</span>
-        <span class="page-sub" id="appVersion">v1.0.6</span>
+        <span class="page-sub" id="appVersion">v1.1.0</span>
       </div>
 
       <div class="card">
@@ -2003,10 +2073,6 @@ function switchTab(tab) {
     box.textContent = latestStatus.logs.length ? latestStatus.logs.join('\n') : 'Журнал пока пуст';
     box.scrollTop = box.scrollHeight;
   }
-  if (tab === 'tools' && !tgLoadedOnce) {
-    tgLoadedOnce = true;
-    loadTelegramProxies();
-  }
   $('mainScroll').scrollTop = 0;
 }
 
@@ -2036,10 +2102,44 @@ function populateCatalog(catalog) {
   }
 }
 
+const inFlightToggles = new Set();
+
+async function copyText(text, okMsg) {
+  const val = String(text || '');
+  if (!val) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(val);
+      if (okMsg) showToast(okMsg);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = val;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      if (okMsg) showToast(okMsg);
+      return true;
+    }
+  } catch (_) {}
+  showToast('Не удалось скопировать в буфер обмена');
+  return false;
+}
+
 function renderDomainChips(listId, countId, domains, removeAction) {
   const box = $(listId);
   const items = Array.isArray(domains) ? domains.filter(Boolean) : [];
   $(countId).textContent = items.length ? String(items.length) : '';
+  const sig = JSON.stringify(items);
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
   box.innerHTML = '';
   if (!items.length) {
     const empty = document.createElement('span');
@@ -2076,13 +2176,54 @@ function renderDomainChips(listId, countId, domains, removeAction) {
 
 function syncProfileControls(p) {
   if (!p) return;
-  $('swGames').checked = p.game_filter_mode !== 'off';
-  $('swAI').checked = !!p.ai_unlock_enabled;
-  $('swTwitch').checked = !!p.twitch_unlock_enabled;
+  if (!inFlightToggles.has('swGames')) $('swGames').checked = p.game_filter_mode !== 'off';
+  if (!inFlightToggles.has('swAI')) $('swAI').checked = !!p.ai_unlock_enabled;
+  if (!inFlightToggles.has('swTwitch')) $('swTwitch').checked = !!p.twitch_unlock_enabled;
 
   renderDomainChips('listCustom', 'cntCustom', p.custom_domains, 'remove_custom');
   renderDomainChips('listExclude', 'cntExclude', p.exclude_domains, 'remove_exclude');
   renderDomainChips('listQuic', 'cntQuic', p.quic_drop_domains, 'remove_quic_drop');
+  renderDomainChips('listApps', 'cntApps', p.exclude_apps, 'remove_exclude_app');
+
+  // Render per-domain pinned strategies (only visible when at least 1 domain is pinned)
+  const pins = p.pinned_strategies || {};
+  const pinKeys = Object.keys(pins).sort();
+  $('pinnedGroup').hidden = pinKeys.length === 0;
+  $('cntPinned').textContent = pinKeys.length ? String(pinKeys.length) : '';
+  const pinBox = $('listPinned');
+  pinBox.innerHTML = '';
+  for (const host of pinKeys) {
+    const sid = pins[host];
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    const lbl = document.createElement('span');
+    lbl.textContent = host + ' → ' + sid;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'chip-del';
+    del.textContent = '×';
+    del.title = 'Открепить ' + host;
+    del.addEventListener('click', async () => {
+      del.disabled = true;
+      try {
+        await postJSON('/api/site/action', { host, action: 'unpin_strategy' });
+        showToast('Откреплено: ' + host);
+        await pollStatus();
+      } catch (e) {
+        showToast('Ошибка: ' + e.message);
+      }
+    });
+    chip.appendChild(lbl);
+    chip.appendChild(del);
+    pinBox.appendChild(chip);
+  }
+
+  // Render active blocked YouTube GGC clusters bar in Site Doctor
+  const ytBlocked = Array.isArray(p.blocked_yt_clusters) ? p.blocked_yt_clusters : [];
+  $('ytBlockedBar').hidden = ytBlocked.length === 0;
+  if (ytBlocked.length > 0) {
+    $('ytBlockedText').textContent = 'Исключены медленные кластеры YouTube в DNS: ' + ytBlocked.join(', ');
+  }
 
   if (!advDirty || !profileSynced) {
     $('pYT').value = p.youtube_strategy || 'fake_sochi_disorder';
@@ -2296,6 +2437,7 @@ function renderStatus(st) {
     $('appVersion').textContent = 'v' + st.version;
   }
   syncProfileControls(prof);
+  renderTGBridge(st.tg_bridge || {});
   $('swAutostart').checked = !!st.autostart_on;
 
   const dot = $('stDot');
@@ -2425,8 +2567,13 @@ async function togglePower(forceStart) {
   }
 }
 
-async function saveQuickToggle(patch, toastMsg) {
+async function saveQuickToggle(patch, toastMsg, toggleId) {
   if (!latestStatus || !latestStatus.engine || !latestStatus.engine.profile) return;
+  const el = toggleId ? $(toggleId) : null;
+  if (toggleId) {
+    inFlightToggles.add(toggleId);
+    if (el) el.disabled = true;
+  }
   const p = Object.assign({}, latestStatus.engine.profile, patch);
   try {
     await postJSON('/api/l3/profile', p);
@@ -2434,6 +2581,10 @@ async function saveQuickToggle(patch, toastMsg) {
   } catch (e) {
     showToast('Ошибка: ' + e.message);
   } finally {
+    if (toggleId) {
+      inFlightToggles.delete(toggleId);
+      if (el) el.disabled = false;
+    }
     await pollStatus();
   }
 }
@@ -2449,20 +2600,22 @@ $('swGames').addEventListener('change', (e) => {
   const on = e.target.checked;
   saveQuickToggle(
     { game_filter_mode: on ? 'handshake' : 'off' },
-    on ? 'Игровой фильтр 0 мс включён' : 'Игровой фильтр выключен'
+    on ? 'Игровой фильтр 0 мс включён' : 'Игровой фильтр выключен',
+    'swGames'
   );
 });
 
 $('swAI').addEventListener('change', (e) => {
   const on = e.target.checked;
-  saveQuickToggle({ ai_unlock_enabled: on }, on ? 'Доступ к нейросетям включён' : 'Доступ к нейросетям выключен');
+  saveQuickToggle({ ai_unlock_enabled: on }, on ? 'Доступ к нейросетям включён' : 'Доступ к нейросетям выключен', 'swAI');
 });
 
 $('swTwitch').addEventListener('change', (e) => {
   const on = e.target.checked;
   saveQuickToggle(
     { twitch_unlock_enabled: on },
-    on ? 'Twitch 1080p/2K включён — обновите вкладку' : 'Twitch 1080p/2K выключен'
+    on ? 'Twitch 1080p/2K включён — обновите вкладку' : 'Twitch 1080p/2K выключен',
+    'swTwitch'
   );
 });
 
@@ -2595,9 +2748,192 @@ function bindDomainAdder(inputId, btnId, actionName, label) {
 bindDomainAdder('addCustomIn', 'btnAddCustom', 'add_custom', 'Добавлено в обход');
 bindDomainAdder('addExcludeIn', 'btnAddExclude', 'add_exclude', 'Добавлено в исключения');
 bindDomainAdder('addQuicIn', 'btnAddQuic', 'add_quic_drop', 'QUIC отключён для');
+bindDomainAdder('addAppIn', 'btnAddApp', 'add_exclude_app', 'Приложение исключено');
+
+function formatBytesShort(n) {
+  if (!n || n <= 0) return '0 Б';
+  if (n < 1024) return n + ' Б';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
+  return (n / (1024 * 1024)).toFixed(1) + ' МБ';
+}
+
+let tgWorkerSynced = false;
+function renderTGBridge(tb) {
+  const running = !!tb.running;
+  if (!inFlightToggles.has('swTGBridge')) $('swTGBridge').checked = running;
+  if (!inFlightToggles.has('swTGLAN')) $('swTGLAN').checked = !!tb.lan_enabled;
+  $('btnTGBridgeOpen').disabled = !running || !tb.tg_link;
+  $('btnTGBridgeCopy').disabled = !tb.tg_link;
+
+  if (!tgWorkerSynced && document.activeElement !== $('tgWorkerIn')) {
+    $('tgWorkerIn').value = tb.custom_worker || '';
+    tgWorkerSynced = true;
+  }
+
+  const parts = [];
+  if (running) {
+    parts.push('Активен · 127.0.0.1:' + (tb.port || 1443));
+    if (tb.active_route) parts.push(tb.active_route);
+    if (tb.total_conns > 0) {
+      parts.push('соединений: ' + tb.active_conns + ' (всего ' + tb.total_conns + ')');
+      parts.push('↑ ' + formatBytesShort(tb.bytes_up) + ' · ↓ ' + formatBytesShort(tb.bytes_down));
+    }
+  } else {
+    parts.push('Выключен — переключите тумблер справа, чтобы запустить встроенный мост');
+  }
+  if (tb.last_error) parts.push('ошибка: ' + tb.last_error);
+  $('tgBridgeMeta').textContent = parts.join(' · ');
+
+  const lanBox = $('tgLANBox');
+  if (running && tb.lan_enabled && tb.lan_tg_link) {
+    lanBox.hidden = false;
+    $('tgLANLinkText').textContent = tb.lan_tg_link;
+  } else {
+    lanBox.hidden = true;
+  }
+}
+
+async function updateTGBridge(patch, okMsg, toggleId) {
+  const el = toggleId ? $(toggleId) : null;
+  if (toggleId) {
+    inFlightToggles.add(toggleId);
+    if (el) el.disabled = true;
+  }
+  try {
+    const st = await postJSON('/api/tgbridge/config', patch);
+    if (toggleId) {
+      inFlightToggles.delete(toggleId);
+      if (el) el.disabled = false;
+    }
+    renderTGBridge(st);
+    if (okMsg) showToast(okMsg);
+    await pollStatus();
+  } catch (e) {
+    if (toggleId) {
+      inFlightToggles.delete(toggleId);
+      if (el) el.disabled = false;
+    }
+    showToast('Ошибка Telegram-моста: ' + e.message);
+    await pollStatus();
+  }
+}
+
+$('swTGBridge').addEventListener('change', (ev) => {
+  const on = ev.target.checked;
+  updateTGBridge({ enabled: on }, on ? 'Telegram-мост запущен' : 'Telegram-мост остановлен', 'swTGBridge');
+});
+$('swTGLAN').addEventListener('change', (ev) => {
+  const on = ev.target.checked;
+  updateTGBridge({ lan_enabled: on }, on ? 'Доступ по Wi-Fi для телефона включён' : 'Доступ по Wi-Fi отключён', 'swTGLAN');
+});
+$('btnSaveTGWorker').addEventListener('click', () => {
+  const w = $('tgWorkerIn').value.trim();
+  tgWorkerSynced = false;
+  updateTGBridge({ custom_worker: w }, w ? ('Cloudflare Worker применён: ' + w) : 'Возвращён авто-пул Cloudflare');
+});
+$('btnTGBridgeOpen').addEventListener('click', async () => {
+  const link = latestStatus && latestStatus.tg_bridge && latestStatus.tg_bridge.tg_link;
+  if (!link) return;
+  try {
+    await postJSON('/api/open-url', { url: link });
+    showToast('Открываем встроенный мост в Telegram');
+  } catch (e) {
+    showToast('Не удалось открыть Telegram: ' + e.message);
+  }
+});
+$('btnTGBridgeCopy').addEventListener('click', () => {
+  const link = latestStatus && latestStatus.tg_bridge && latestStatus.tg_bridge.tg_link;
+  if (!link) return;
+  copyText(link, 'Ссылка Telegram-моста скопирована');
+});
+$('btnTGLANCopy').addEventListener('click', () => {
+  const link = latestStatus && latestStatus.tg_bridge && latestStatus.tg_bridge.lan_tg_link;
+  if (!link) return;
+  copyText(link, 'LAN-ссылка для телефона скопирована');
+});
+
+$('btnYTProbe').addEventListener('click', async () => {
+  const btn = $('btnYTProbe');
+  const box = $('ytProbeResult');
+  btn.disabled = true;
+  btn.textContent = 'Замер скорости…';
+  box.hidden = false;
+  box.className = 'diag-box';
+  box.removeAttribute('data-tone');
+  box.textContent = 'Проверяем реальную скорость видео-кластеров YouTube (rrN---sn-*.googlevideo.com, ~5–10 сек)…';
+  try {
+    const rep = await postJSON('/api/yt/probe', {});
+    box.innerHTML = '';
+    box.dataset.tone = rep.verdict === 'fast' ? 'ok' : (rep.verdict === 'mixed' ? 'warn' : (rep.verdict === 'all_slow' ? 'err' : ''));
+    const t = document.createElement('strong');
+    t.textContent = rep.summary || rep.verdict;
+    const rec = document.createElement('div');
+    rec.textContent = rep.recommendation || '';
+    box.appendChild(t);
+    box.appendChild(rec);
+
+    if (Array.isArray(rep.nodes) && rep.nodes.length) {
+      const list = document.createElement('div');
+      list.className = 'ai-results';
+      for (const n of rep.nodes) {
+        const row = document.createElement('div');
+        row.className = 'ai-row';
+        const cls = n.status === 'fast' ? 'ai-ok' : (n.status === 'slow' ? '' : 'ai-err');
+        const speedStr = n.speed_kbps > 0 ? (n.speed_kbps + ' КБ/с') : (n.error || 'недоступен');
+        row.innerHTML = '<span>' + escapeHTML(n.cluster || n.host) + '</span><span class="' + cls + '">' + escapeHTML(speedStr) + '</span>';
+        list.appendChild(row);
+      }
+      box.appendChild(list);
+    }
+
+    if (rep.verdict === 'mixed' && Array.isArray(rep.recommended_block_clusters) && rep.recommended_block_clusters.length > 0) {
+      const acts = document.createElement('div');
+      acts.className = 'diag-acts';
+      const blkBtn = document.createElement('button');
+      blkBtn.type = 'button';
+      blkBtn.className = 'btn btn-accent btn-sm';
+      blkBtn.textContent = 'Исключить медленные кластеры в DNS (' + rep.recommended_block_clusters.length + ')';
+      blkBtn.addEventListener('click', async () => {
+        blkBtn.disabled = true;
+        try {
+          const cur = (latestStatus && latestStatus.engine && latestStatus.engine.profile && latestStatus.engine.profile.blocked_yt_clusters) || [];
+          const merged = Array.from(new Set(cur.concat(rep.recommended_block_clusters)));
+          await postJSON('/api/yt/clusters', { clusters: merged });
+          showToast('Медленные кластеры YouTube исключены в локальном DNS');
+          await pollStatus();
+        } catch (ce) {
+          showToast('Ошибка: ' + ce.message);
+          blkBtn.disabled = false;
+        }
+      });
+      acts.appendChild(blkBtn);
+      box.appendChild(acts);
+    }
+  } catch (e) {
+    box.dataset.tone = 'err';
+    box.textContent = 'Ошибка замера YouTube: ' + e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Скорость YouTube (GGC)';
+  }
+});
+
+$('btnClearYTClusters').addEventListener('click', async () => {
+  try {
+    await postJSON('/api/yt/clusters', { clusters: [] });
+    showToast('Исключения кластеров YouTube сброшены');
+    await pollStatus();
+  } catch (e) {
+    showToast('Ошибка: ' + e.message);
+  }
+});
 
 $('btnSaveAdv').addEventListener('click', async () => {
-  const cur = (latestStatus && latestStatus.engine && latestStatus.engine.profile) || {};
+  if (!latestStatus || !latestStatus.engine || !latestStatus.engine.profile) {
+    showToast('Дождитесь загрузки настроек');
+    return;
+  }
+  const cur = latestStatus.engine.profile;
   const body = Object.assign({}, cur, {
     youtube_strategy: $('pYT').value,
     discord_strategy: $('pDC').value,
@@ -2687,13 +3023,8 @@ async function loadTelegramProxies() {
       copyBtn.className = 'btn btn-sm';
       copyBtn.textContent = 'Ссылка';
       copyBtn.title = 'Скопировать tg:// ссылку прокси';
-      copyBtn.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(tgLink);
-          showToast('Ссылка прокси скопирована');
-        } catch (_) {
-          showToast('Не удалось скопировать ссылку');
-        }
+      copyBtn.addEventListener('click', () => {
+        copyText(tgLink, 'Ссылка прокси скопирована');
       });
 
       const openBtn = document.createElement('button');
@@ -2815,10 +3146,10 @@ $('docForm').addEventListener('submit', async (e) => {
       const probeBox = document.createElement('div');
       probeBox.className = 'ai-results';
       probeBox.hidden = true;
-      addActBtn('Проверить все 13 стратегий', async (ev) => {
+      addActBtn('Проверить все 15 стратегий', async (ev) => {
         const pb = ev.currentTarget;
         pb.disabled = true;
-        pb.textContent = 'Тест 13 стратегий…';
+        pb.textContent = 'Тест 15 стратегий…';
         probeBox.hidden = false;
         probeBox.innerHTML = '<div class="ai-row"><span>Параллельный тест ' + escapeHTML(d.host) + ' (3–5 сек, без обрыва сети)…</span></div>';
         try {
@@ -2832,15 +3163,63 @@ $('docForm').addEventListener('submit', async (e) => {
           for (const w of winners) {
             const row = document.createElement('div');
             row.className = 'ai-row';
-            row.innerHTML = '<span>' + escapeHTML(w.strategy_name) + '</span><span class="ai-ok">' + escapeHTML((w.latency_ms || 0) + ' мс · ' + Math.round((w.bytes_read || 0) / 1024) + ' КБ') + '</span>';
+            const left = document.createElement('span');
+            left.textContent = w.strategy_name;
+            const right = document.createElement('span');
+            right.style.display = 'inline-flex';
+            right.style.alignItems = 'center';
+            right.style.gap = '8px';
+            const stat = document.createElement('span');
+            stat.className = 'ai-ok';
+            stat.textContent = (w.latency_ms || 0) + ' мс · ' + Math.round((w.bytes_read || 0) / 1024) + ' КБ';
+            const pinBtn = document.createElement('button');
+            pinBtn.type = 'button';
+            pinBtn.className = 'btn btn-sm';
+            pinBtn.textContent = 'Закрепить';
+            pinBtn.title = 'Использовать эту стратегию только для ' + rep.host + ', не меняя другие сайты';
+            pinBtn.addEventListener('click', async () => {
+              pinBtn.disabled = true;
+              try {
+                await postJSON('/api/site/action', { host: rep.host, action: 'pin_strategy', strategy_id: w.strategy_id });
+                showToast('Закреплено только для ' + rep.host + ': ' + w.strategy_name);
+                await pollStatus();
+              } catch (pe2) {
+                showToast('Ошибка: ' + pe2.message);
+                pinBtn.disabled = false;
+              }
+            });
+            right.appendChild(stat);
+            right.appendChild(pinBtn);
+            row.appendChild(left);
+            row.appendChild(right);
             probeBox.appendChild(row);
           }
           if (rep.best_strategy_id) {
+            const applyRow = document.createElement('div');
+            applyRow.className = 'diag-acts';
+            if (rep.best_strategy_id !== 'direct_none') {
+              const pinBest = document.createElement('button');
+              pinBest.type = 'button';
+              pinBest.className = 'btn btn-accent btn-sm';
+              pinBest.textContent = 'Закрепить «' + rep.best_strategy_name + '» только для ' + rep.host;
+              pinBest.addEventListener('click', async () => {
+                pinBest.disabled = true;
+                try {
+                  await postJSON('/api/site/action', { host: rep.host, action: 'pin_strategy', strategy_id: rep.best_strategy_id });
+                  showToast('Закреплено только для ' + rep.host);
+                  await pollStatus();
+                } catch (ae) {
+                  showToast('Ошибка: ' + ae.message);
+                  pinBest.disabled = false;
+                }
+              });
+              applyRow.appendChild(pinBest);
+            }
             const applyBtn = document.createElement('button');
             applyBtn.type = 'button';
-            applyBtn.className = 'btn btn-accent btn-sm';
-            applyBtn.style.alignSelf = 'flex-start';
+            applyBtn.className = 'btn btn-sm';
             if (rep.best_strategy_id === 'direct_none') {
+              applyBtn.className = 'btn btn-accent btn-sm';
               applyBtn.textContent = 'Добавить в исключения';
               applyBtn.addEventListener('click', async () => {
                 await postJSON('/api/site/action', { host: rep.host, action: 'add_exclude' });
@@ -2848,7 +3227,7 @@ $('docForm').addEventListener('submit', async (e) => {
                 await pollStatus();
               });
             } else {
-              applyBtn.textContent = 'Применить «' + rep.best_strategy_name + '»';
+              applyBtn.textContent = 'Применить ко всему классу';
               applyBtn.addEventListener('click', async () => {
                 applyBtn.disabled = true;
                 try {
@@ -2861,13 +3240,14 @@ $('docForm').addEventListener('submit', async (e) => {
                 }
               });
             }
-            probeBox.appendChild(applyBtn);
+            applyRow.appendChild(applyBtn);
+            probeBox.appendChild(applyRow);
           }
         } catch (pe) {
           probeBox.innerHTML = '<div class="ai-row"><span class="ai-err">Ошибка: ' + escapeHTML(pe.message) + '</span></div>';
         } finally {
           pb.disabled = false;
-          pb.textContent = 'Проверить все 13 стратегий';
+          pb.textContent = 'Проверить все 15 стратегий';
         }
       });
       if (acts.children.length > 0) {
@@ -2891,7 +3271,7 @@ $('docForm').addEventListener('submit', async (e) => {
 function openUpdateDialog(info) {
   if (!info || !info.update_available) return;
   const dlg = $('updateDialog');
-  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.0.6';
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.1.0';
   const nextV = info.latest_version || '';
   $('updDlgTitle').textContent = 'Доступно обновление Kordon';
   $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
@@ -2936,7 +3316,7 @@ function renderUpdateState(st) {
 
   const rowDesc = $('updateRowDesc');
   const checkBtn = $('btnCheckUpdate');
-  const curV = upd.current_version || st.version || '1.0.6';
+  const curV = upd.current_version || st.version || '1.1.0';
 
   if (!upd.configured) {
     rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
@@ -3067,7 +3447,7 @@ $('btnCheckUpdate').addEventListener('click', async () => {
     }
     latestUpdate = info;
     if (!info.configured) {
-      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.0.6') + ' · Репозиторий обновлений не задан';
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.1.0') + ' · Репозиторий обновлений не задан';
       showToast('Автообновление не настроено в этой сборке');
     } else if (info.update_available) {
       promptedUpdateVersion = info.latest_version;
@@ -3147,8 +3527,7 @@ async function copyDiagnosticsReport(btn) {
   btn.disabled = true;
   try {
     const res = await postJSON('/api/diagnostics/report');
-    await navigator.clipboard.writeText((res && res.report) || '');
-    showToast('Отчёт скопирован (пути обезличены)');
+    await copyText((res && res.report) || '', 'Отчёт скопирован (пути обезличены)');
   } catch (e) {
     showToast('Ошибка отчёта: ' + e.message);
   } finally {
@@ -3182,25 +3561,15 @@ $('btnRouterExport').addEventListener('click', async () => {
   }
 });
 
-$('btnCopyRouter').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText($('routerConfig').textContent || '');
-    showToast('Конфиг для роутера скопирован');
-  } catch (_) {
-    showToast('Не удалось скопировать конфиг');
-  }
+$('btnCopyRouter').addEventListener('click', () => {
+  copyText($('routerConfig').textContent || '', 'Конфиг для роутера скопирован');
 });
 
 // Logs tab actions
 $('btnDiagReport').addEventListener('click', () => copyDiagnosticsReport($('btnDiagReport')));
 
-$('btnCopyLog').addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText($('logBox').textContent || '');
-    showToast('Журнал скопирован');
-  } catch (_) {
-    showToast('Не удалось скопировать журнал');
-  }
+$('btnCopyLog').addEventListener('click', () => {
+  copyText($('logBox').textContent || '', 'Журнал скопирован');
 });
 
 $('btnLogBottom').addEventListener('click', () => {

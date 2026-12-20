@@ -6,13 +6,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
 // meaningfully changes so saved profiles created by older versions automatically re-synthesize once.
-const CurrentSynthVersion = 6
+const CurrentSynthVersion = 7
 
 // Ephemeral source-port band reserved for Kordon's parallel zero-restart synthesis probe process.
 // Strictly below Windows' default dynamic ephemeral range (49152..65535).
@@ -94,9 +96,12 @@ type Profile struct {
 	DiscordECMPDisabled bool     `json:"discord_ecmp_disabled,omitempty"`
 	GameFilterMode      string   `json:"game_filter_mode"`           // "handshake" (default: Kordon 0ms dynamic cutoff), "off", "smart", "all"
 	CoverageMode        string   `json:"coverage_mode"`              // "all_foreign" (default, no manual lists!), "autohostlist", "lists_only"
-	CustomDomains       []string `json:"custom_domains"`             // extra user-added blocked domains
-	ExcludeDomains      []string `json:"exclude_domains"`            // extra user-excluded domains
-	QUICDropDomains     []string `json:"quic_drop_domains,omitempty"` // extra domains forced from QUIC UDP 443 to TCP 443
+	CustomDomains       []string          `json:"custom_domains"`                  // extra user-added blocked domains
+	ExcludeDomains      []string          `json:"exclude_domains"`                 // extra user-excluded domains
+	ExcludeApps         []string          `json:"exclude_apps,omitempty"`          // .exe process names bypassed via winws2 v1.0.9 --applist
+	PinnedStrategies    map[string]string `json:"pinned_strategies,omitempty"`     // per-domain strategy pinning (domain -> strategy ID)
+	BlockedYTClusters   []string          `json:"blocked_yt_clusters,omitempty"`   // slow/throttled googlevideo sn-<cluster> IDs blocked via local DNS NXDOMAIN
+	QUICDropDomains     []string          `json:"quic_drop_domains,omitempty"`     // extra domains forced from QUIC UDP 443 to TCP 443
 
 	WatchdogEnabled     bool      `json:"watchdog_enabled"`
 	AntiCheatAuto       bool      `json:"anticheat_auto"`
@@ -104,9 +109,14 @@ type Profile struct {
 	AIUnlockEnabled         bool      `json:"ai_unlock_enabled"`
 	TwitchUnlockEnabled     bool      `json:"twitch_unlock_enabled"`
 	DisableAntiDropECH      bool      `json:"disable_anti_drop_ech,omitempty"`      // opt-out: spoofed RST drop + circular + DNS ECH/H3 strip enabled by default
-	DisableNoDriverFallback bool      `json:"disable_nodriver_fallback,omitempty"` // opt-out: zero-driver TCP-split browser proxy during FACEIT/Vanguard anti-cheat pause
+	DisableNoDriverFallback bool      `json:"disable_nodriver_fallback,omitempty"` // opt-out: zero-driver ByeDPI-grade proxy during FACEIT/Vanguard anti-cheat pause
+	TGBridgeDisabled        bool      `json:"tg_bridge_disabled,omitempty"`        // opt-out: built-in MTProto -> CF WebSocket bridge enabled by default (0 CPU when idle)
+	TGBridgePort            int       `json:"tg_bridge_port,omitempty"`
+	TGBridgeSecret          string    `json:"tg_bridge_secret,omitempty"`
+	TGBridgeWorker          string    `json:"tg_bridge_worker,omitempty"`
+	TGBridgeLAN             bool      `json:"tg_bridge_lan,omitempty"`
 	SynthVersion            int       `json:"synth_version,omitempty"`
-	LastSynthesized     time.Time `json:"last_synthesized,omitempty"`
+	LastSynthesized         time.Time `json:"last_synthesized,omitempty"`
 }
 
 // DefaultProfile returns a strong out-of-the-box profile ready for Russian ISPs.
@@ -180,20 +190,117 @@ func LoadProfile(path string) Profile {
 	return p
 }
 
-// SaveProfile atomically writes the profile to disk.
+var saveProfileMu sync.Mutex
+
+// Clone returns a deep copy of Profile so callers never alias mutable slice or map backing arrays.
+func (p Profile) Clone() Profile {
+	cp := p
+	if p.FallbackStrategies != nil {
+		cp.FallbackStrategies = make(map[ServiceClass][]string, len(p.FallbackStrategies))
+		for k, v := range p.FallbackStrategies {
+			if v != nil {
+				s := make([]string, len(v))
+				copy(s, v)
+				cp.FallbackStrategies[k] = s
+			}
+		}
+	}
+	if p.CustomDomains != nil {
+		cp.CustomDomains = append([]string(nil), p.CustomDomains...)
+	}
+	if p.ExcludeDomains != nil {
+		cp.ExcludeDomains = append([]string(nil), p.ExcludeDomains...)
+	}
+	if p.ExcludeApps != nil {
+		cp.ExcludeApps = append([]string(nil), p.ExcludeApps...)
+	}
+	if p.PinnedStrategies != nil {
+		cp.PinnedStrategies = make(map[string]string, len(p.PinnedStrategies))
+		for k, v := range p.PinnedStrategies {
+			cp.PinnedStrategies[k] = v
+		}
+	}
+	if p.BlockedYTClusters != nil {
+		cp.BlockedYTClusters = append([]string(nil), p.BlockedYTClusters...)
+	}
+	if p.QUICDropDomains != nil {
+		cp.QUICDropDomains = append([]string(nil), p.QUICDropDomains...)
+	}
+	return cp
+}
+
+// SaveProfile atomically writes the profile to disk using a serialized unique temp file.
 func SaveProfile(path string, p Profile) error {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
+	saveProfileMu.Lock()
+	defer saveProfileMu.Unlock()
+
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "kordon-profile-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// NormalizeExcludeApps sanitizes user-provided executable names for winws2 v1.0.9 --applist.
+// Accepts full paths or bare names (e.g. "C:\Steam\steam.exe" or "steam"), strips directories,
+// lowercases, ensures a ".exe" suffix, deduplicates, and rejects unsafe characters.
+func NormalizeExcludeApps(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		s := strings.TrimSpace(strings.Trim(entry, `"'`))
+		if s == "" {
+			continue
+		}
+		// Extract basename from either Windows or POSIX paths
+		if idx := strings.LastIndexAny(s, `/\`); idx >= 0 {
+			s = s[idx+1:]
+		}
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" || strings.ContainsAny(s, ",;: \t\r\n<>|?*@") {
+			continue
+		}
+		if !strings.HasSuffix(s, ".exe") && !strings.Contains(s, ".") {
+			s += ".exe"
+		}
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // EffectiveQUICDropDomains returns the complete deduplicated list of domains whose QUIC UDP 443
@@ -308,6 +415,9 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		"download4.epicgames.com",
 		"epicgames-download1.akamaized.net",
 		"fastly-download.epicgames.com",
+		"ak.epicgames.com",
+		"distro.on.epicgames.com",
+		"selective-download-egs.distro.on.epicgames.com",
 		// GitHub & Fastly release download CDNs (unblocked in RF; TLS desync/multidisorder degrades Fastly speed by 25-40% and causes 2s stalls)
 		"github.com",
 		"githubusercontent.com",
@@ -354,8 +464,12 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		if entry == "" {
 			continue
 		}
-		if net.ParseIP(entry) != nil {
-			exclIPs = append(exclIPs, entry+"/32")
+		if ip := net.ParseIP(entry); ip != nil {
+			if ip.To4() != nil {
+				exclIPs = append(exclIPs, entry+"/32")
+			} else {
+				exclIPs = append(exclIPs, entry+"/128")
+			}
 		} else if _, _, err := net.ParseCIDR(entry); err == nil {
 			exclIPs = append(exclIPs, entry)
 		} else {
@@ -409,9 +523,38 @@ func buildStrategyChain(primaryID string, fallbacks []string) []string {
 	return out
 }
 
+func profileUsesPreArgs(p Profile) bool {
+	check := func(id string) bool {
+		if id == "" || id == "direct_none" {
+			return false
+		}
+		return len(FindStrategy(id).PreArgs) > 0
+	}
+	if check(p.YouTubeStrategy) || check(p.DiscordStrategy) || check(p.CloudflareStrategy) || check(p.GamesStrategy) || check(p.GeneralStrategy) {
+		return true
+	}
+	for _, fbs := range p.FallbackStrategies {
+		for _, id := range fbs {
+			if check(id) {
+				return true
+			}
+		}
+	}
+	for _, id := range p.PinnedStrategies {
+		if check(id) {
+			return true
+		}
+	}
+	return false
+}
+
 func appendClassChain(args []string, classKey, primaryID string, fallbacks []string, useYT, includeHTTP, enableBrain bool) []string {
 	if !enableBrain {
 		spec := FindStrategy(primaryID)
+		if len(spec.PreArgs) > 0 {
+			args = append(args, "--payload=empty")
+			args = append(args, spec.PreArgs...)
+		}
 		args = append(args, "--payload=tls_client_hello")
 		if useYT {
 			args = append(args, spec.YTArgs...)
@@ -426,14 +569,29 @@ func appendClassChain(args []string, classKey, primaryID string, fallbacks []str
 	}
 
 	chain := buildStrategyChain(primaryID, fallbacks)
+	hasPre := false
+	for _, stratID := range chain {
+		if len(FindStrategy(stratID).PreArgs) > 0 {
+			hasPre = true
+			break
+		}
+	}
+	circArg := "--lua-desync=kordon_circular:fails=2:retrans=2:window=45:key=" + classKey
+	if hasPre {
+		circArg += ":haspre=1"
+	}
 	args = append(args,
 		"--payload=all",
 		"--lua-desync=kordon_rstdrop",
-		"--lua-desync=kordon_circular:fails=2:retrans=2:window=45:key="+classKey,
+		circArg,
 	)
 	for i, stratID := range chain {
 		spec := FindStrategy(stratID)
 		tag := fmt.Sprintf(":kstrat=%d", i+1)
+		if len(spec.PreArgs) > 0 {
+			args = append(args, "--payload=empty")
+			args = appendTaggedDesync(args, spec.PreArgs, tag+":kpre=1")
+		}
 		args = append(args, "--payload=tls_client_hello")
 		if useYT {
 			args = appendTaggedDesync(args, spec.YTArgs, tag)
@@ -484,17 +642,19 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		"--wf-raw-filter=" + MainWinwsRawFilter,
 	}
 
-	// YouTube WS (wssize) global flags
+	// YouTube WS (official zapret2 v1.0.9 wssize_fixer + cold-start wssize_first_retry)
 	if p.YouTubeWSMode != "disabled" {
 		args = append(args,
 			"--wf-tcp-empty=1",
 			"--ipcache-hostname=1",
-			"--lua-init=@"+filepath.Join(luaDir, "wssize-compensate.lua"),
 			"--lua-init=@"+filepath.Join(luaDir, "wssize-retry.lua"),
 		)
 		if p.YouTubeWSMode == "ws-fake" {
 			args = append(args, "--blob=gz:0x00000000")
 		}
+	} else if profileUsesPreArgs(p) {
+		// Phase-0 syndata requires --ipcache-hostname=1 to apply to hostlist profiles
+		args = append(args, "--ipcache-hostname=1")
 	}
 
 	args = append(args,
@@ -506,6 +666,13 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		"--lua-init=@"+filepath.Join(luaDir, "kordon-brain.lua"),
 		"--lua-init=zero256=string.rep(string.char(0),256)",
 	)
+
+	// Optional native winws2 v1.0.9 per-app exclusions (--applist).
+	// Emitted ONLY when ExcludeApps is non-empty so winws2 skips netstat scanning (0% CPU) by default.
+	cleanApps := NormalizeExcludeApps(p.ExcludeApps)
+	if len(cleanApps) > 0 {
+		args = append(args, "--applist=kordon_excl:"+strings.Join(cleanApps, ","))
+	}
 
 	// Templates: exclude RU/LAN IP sets & hostlists
 	args = append(args,
@@ -521,7 +688,21 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		"--new",
 	)
 
-	// 1. GooglevideoWS (intentionally excludes kordon_rstdrop/kordon_circular so wssize_first_retry is untouched!)
+	// 0. Per-app empty pass-through profiles (highest priority: excluded .exe processes skip all desync!)
+	if len(cleanApps) > 0 {
+		args = append(args,
+			"--name=AppExcludeTCP",
+			"--filter-tcp="+wfTCP,
+			"--filter-applist=kordon_excl",
+			"--new",
+			"--name=AppExcludeUDP",
+			"--filter-udp="+wfUDP,
+			"--filter-applist=kordon_excl",
+			"--new",
+		)
+	}
+
+	// 1. GooglevideoWS (official zapret2 v1.0.9 wssize_fixer + wssize_first_retry; intentionally skips kordon_circular)
 	if p.YouTubeWSMode != "disabled" {
 		args = append(args,
 			"--name=GooglevideoWS",
@@ -530,9 +711,8 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 			"--payload=all",
 			"--in-range=-s1",
 			"--lua-desync=wssize_first_retry",
-			"--lua-desync=wssize_compensate",
 			"--in-range=x",
-			"--lua-desync=wssize:wsize=1:scale=1",
+			"--lua-desync=wssize_fixer:wsize=1:scale=1",
 			"--payload=tls_client_hello",
 		)
 		switch p.YouTubeWSMode {
@@ -547,6 +727,52 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 			args = append(args, "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero")
 		}
 		args = append(args, "--new")
+	}
+
+	// 1b. Per-domain pinned strategies (from Site Doctor "Закрепить только для этого сайта")
+	// Placed BEFORE Discord/YouTube/Cloudflare/General so pinned domains ALWAYS get their exact chosen strategy
+	// without disturbing any other class.
+	if len(p.PinnedStrategies) > 0 {
+		byStrat := make(map[string][]string)
+		for rawHost, stratID := range p.PinnedStrategies {
+			h := NormalizeHostInput(rawHost)
+			sid := strings.TrimSpace(stratID)
+			if h == "" || sid == "" {
+				continue
+			}
+			byStrat[sid] = append(byStrat[sid], h)
+		}
+		stratIDs := make([]string, 0, len(byStrat))
+		for sid := range byStrat {
+			stratIDs = append(stratIDs, sid)
+		}
+		sort.Strings(stratIDs)
+		for _, sid := range stratIDs {
+			hosts := byStrat[sid]
+			sort.Strings(hosts)
+			args = append(args,
+				"--name=Pinned_"+sid,
+				"--filter-tcp=80,443,2053,2083,2087,2096,8443",
+				"--hostlist-domains="+strings.Join(hosts, ","),
+			)
+			if sid != "direct_none" {
+				spec := FindStrategy(sid)
+				if len(spec.PreArgs) > 0 {
+					args = append(args, "--payload=empty")
+					args = append(args, spec.PreArgs...)
+				}
+				if enableBrain {
+					args = append(args, "--payload=all", "--lua-desync=kordon_rstdrop")
+				}
+				args = append(args, "--payload=tls_client_hello")
+				args = append(args, spec.TLSArgs...)
+				if len(spec.HTTPArgs) > 0 {
+					args = append(args, "--payload=http_req")
+					args = append(args, spec.HTTPArgs...)
+				}
+			}
+			args = append(args, "--new")
+		}
 	}
 
 	// 2. Discord Voice UDP
@@ -603,11 +829,11 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		args = append(args,
 			"--name=GamesSignalingTCP",
 			"--filter-tcp=80,443,5222,5223,8443",
-			"--hostlist-domains=epicgames.com,ol.epicgames.com,epicgames.dev,unrealengine.com,fortnite.com,easyanticheat.net,steampowered.com,steamcommunity.com,steamstatic.com,roblox.com,rbxcdn.com",
-			"--hostlist-exclude-domains=cdn1.epicgames.com,cdn2.epicgames.com,static-assets-prod.epicgames.com,download.epicgames.com",
-			"--payload=tls_client_hello",
+			"--hostlist-domains=epicgames.com,ol.epicgames.com,epicgames.dev,unrealengine.com,fortnite.com,easyanticheat.net,steamcommunity.com,roblox.com,rbxcdn.com",
+			"--import=h",
+			"--hostlist-exclude-domains=cdn1.epicgames.com,cdn2.epicgames.com,static-assets-prod.epicgames.com,download.epicgames.com,ak.epicgames.com,distro.on.epicgames.com,store.epicgames.com,www.epicgames.com",
 		)
-		args = append(args, gmSpec.TLSArgs...)
+		args = appendClassChain(args, "games", p.GamesStrategy, p.FallbackStrategies[ClassGames], false, false, enableBrain)
 		args = append(args, "--new")
 	}
 
@@ -761,6 +987,11 @@ func BuildProbeWinwsArgs(engineDir string, catalog []StrategySpec) ([]string, ma
 		slot := nextSlot
 		nextSlot++
 		slotMap[spec.ID] = slot
+		if len(spec.PreArgs) > 0 {
+			args = append(args, "--payload=empty")
+			args = appendTaggedDesync(args, spec.PreArgs, fmt.Sprintf(":slot=%d:kpre=1", slot))
+			args = append(args, "--payload=tls_client_hello")
+		}
 		args = appendTaggedDesync(args, spec.TLSArgs, fmt.Sprintf(":slot=%d:yt=0", slot))
 		args = appendTaggedDesync(args, spec.YTArgs, fmt.Sprintf(":slot=%d:yt=1", slot))
 	}

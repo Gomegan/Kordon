@@ -496,8 +496,8 @@ func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
 			t.Fatalf("slot %d for %s exceeds ProbePortMax (%d > %d)", slot, spec.ID, maxPort, ProbePortMax)
 		}
 	}
-	if nonDirect != 13 {
-		t.Errorf("expected 13 non-direct strategies, got %d", nonDirect)
+	if nonDirect != 15 {
+		t.Errorf("expected 15 non-direct strategies, got %d", nonDirect)
 	}
 
 	// Verify pickTopForClass returns Top-3 distinct ranked winners, prefers multi-fake over hostfakesplit/seqovl on CF/Discord ties, and skips 0-passed fallbacks
@@ -654,6 +654,196 @@ func TestGitHubFastlyExclusionAndTwitchQUICFallback(t *testing.T) {
 	for _, dom := range []string{"twitch.tv", "twitchcdn.net", "jtvnw.net"} {
 		if !strings.Contains(quicJoined, dom) {
 			t.Errorf("EffectiveQUICDropDomains missing Twitch QUIC-drop domain %q", dom)
+		}
+	}
+}
+
+func TestZapret2v109WssizeFixerAndApplist(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+
+	// Default profile: official wssize_fixer present, legacy wssize-compensate gone, ZERO applist overhead when ExcludeApps empty.
+	args := BuildWinwsArgs(dir, p)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--lua-desync=wssize_fixer:wsize=1:scale=1") {
+		t.Errorf("expected official wssize_fixer in GooglevideoWS args, got: %s", joined)
+	}
+	if strings.Contains(joined, "wssize-compensate") || strings.Contains(joined, "wssize_compensate") {
+		t.Errorf("legacy wssize-compensate must not be emitted once wssize_fixer is active")
+	}
+	if strings.Contains(joined, "--applist=") || strings.Contains(joined, "--filter-applist=") {
+		t.Errorf("empty ExcludeApps must not emit --applist (avoids winws2 netstat scan CPU)")
+	}
+
+	// Verify NormalizeExcludeApps sanitization
+	apps := NormalizeExcludeApps([]string{
+		`C:\Program Files (x86)\Steam\Steam.exe`,
+		"qbittorrent",
+		"STEAM.EXE",
+		"bad app name.exe",
+		"inject,comma.exe",
+		"  sber.exe  ",
+	})
+	wantApps := []string{"steam.exe", "qbittorrent.exe", "sber.exe"}
+	if strings.Join(apps, ",") != strings.Join(wantApps, ",") {
+		t.Fatalf("NormalizeExcludeApps = %v, want %v", apps, wantApps)
+	}
+
+	// Non-empty ExcludeApps emits --applist and puts AppExcludeTCP/UDP BEFORE GooglevideoWS / DiscordTCPAndPhotos
+	pApps := p
+	pApps.ExcludeApps = []string{`C:\Steam\Steam.exe`, "qbittorrent"}
+	argsApps := BuildWinwsArgs(dir, pApps)
+	joinedApps := strings.Join(argsApps, " ")
+	if !strings.Contains(joinedApps, "--applist=kordon_excl:steam.exe,qbittorrent.exe") {
+		t.Errorf("missing normalized --applist flag: %s", joinedApps)
+	}
+	idxApp := strings.Index(joinedApps, "--name=AppExcludeTCP")
+	idxYT := strings.Index(joinedApps, "--name=GooglevideoWS")
+	idxDC := strings.Index(joinedApps, "--name=DiscordTCPAndPhotos")
+	if idxApp < 0 || idxYT < 0 || idxDC < 0 || idxApp >= idxYT || idxApp >= idxDC {
+		t.Errorf("AppExcludeTCP must precede GooglevideoWS and DiscordTCPAndPhotos (app=%d yt=%d dc=%d)", idxApp, idxYT, idxDC)
+	}
+
+	// Updating ExcludeApps triggers winws2 reload ONLY (never drops GameFilter/ECMP Discord voice!)
+	if !winwsProfileChanged(p, pApps) {
+		t.Errorf("expected winwsProfileChanged=true when ExcludeApps changes")
+	}
+	if gameFilterSyncNeeded(gameFilterOptionsForProfile(p), true, pApps) {
+		t.Errorf("expected gameFilterSyncNeeded=false when only ExcludeApps changes")
+	}
+}
+
+func TestEpicGamesAndP0P1ProfileRouterISPExcludes(t *testing.T) {
+	// 1. Profile.Clone() deep-copy isolation
+	orig := DefaultProfile()
+	orig.CustomDomains = []string{"a.example"}
+	orig.ExcludeDomains = []string{"b.example", "2001:db8::1"}
+	orig.ExcludeApps = []string{"steam.exe"}
+	orig.PinnedStrategies = map[string]string{"x.com": "fake_ts_up"}
+	orig.BlockedYTClusters = []string{"sn-abc"}
+	orig.QUICDropDomains = []string{"q.example"}
+	cp := orig.Clone()
+	cp.CustomDomains[0] = "mutated"
+	cp.ExcludeDomains[0] = "mutated"
+	cp.ExcludeApps[0] = "mutated"
+	cp.PinnedStrategies["x.com"] = "mutated"
+	cp.BlockedYTClusters[0] = "mutated"
+	cp.QUICDropDomains[0] = "mutated"
+	cp.FallbackStrategies[ClassDiscord][0] = "mutated"
+	if orig.CustomDomains[0] != "a.example" ||
+		orig.ExcludeDomains[0] != "b.example" ||
+		orig.ExcludeApps[0] != "steam.exe" ||
+		orig.PinnedStrategies["x.com"] != "fake_ts_up" ||
+		orig.BlockedYTClusters[0] != "sn-abc" ||
+		orig.QUICDropDomains[0] != "q.example" ||
+		orig.FallbackStrategies[ClassDiscord][0] == "mutated" {
+		t.Fatalf("Profile.Clone() leaked mutable reference to original: %+v", orig)
+	}
+
+	// 2. GamesSignalingTCP uses --import=h, kordon_rstdrop/kordon_circular, excludes Epic store/Akamai/CloudFront/Steam
+	// and EnsureUserLists writes /128 for IPv6 exclusions.
+	dir := t.TempDir()
+	gp := DefaultProfile()
+	gp.GamesStrategy = "fake_ts_sferum"
+	gp.ExcludeDomains = []string{"1.2.3.4", "2001:db8::1", "198.51.100.0/24"}
+	if err := EnsureUserLists(dir, gp); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	ipExclBytes, err := os.ReadFile(filepath.Join(dir, "lists", "ipset-exclude-user.txt"))
+	if err != nil {
+		t.Fatalf("read ipset-exclude-user.txt: %v", err)
+	}
+	ipExcl := string(ipExclBytes)
+	for _, want := range []string{"1.2.3.4/32", "2001:db8::1/128", "198.51.100.0/24"} {
+		if !strings.Contains(ipExcl, want) {
+			t.Errorf("ipset-exclude-user.txt missing %q (got: %s)", want, ipExcl)
+		}
+	}
+	args := BuildWinwsArgs(dir, gp)
+	joined := strings.Join(args, " ")
+	gmIdx := strings.Index(joined, "--name=GamesSignalingTCP")
+	if gmIdx < 0 {
+		t.Fatalf("missing GamesSignalingTCP block when GamesStrategy!=direct_none")
+	}
+	gmEnd := strings.Index(joined[gmIdx:], "--new")
+	gmBlock := joined[gmIdx : gmIdx+gmEnd]
+	for _, must := range []string{"--import=h", "kordon_rstdrop", "kordon_circular", "store.epicgames.com", "www.epicgames.com", "ak.epicgames.com", "distro.on.epicgames.com"} {
+		if !strings.Contains(gmBlock, must) {
+			t.Errorf("GamesSignalingTCP missing %q (block: %s)", must, gmBlock)
+		}
+	}
+	for _, forbid := range []string{"steampowered.com", "steamstatic.com"} {
+		if strings.Contains(gmBlock, forbid) {
+			t.Errorf("GamesSignalingTCP must not hijack %q (block: %s)", forbid, gmBlock)
+		}
+	}
+
+	// Verify store.epicgames.com (>24KB) is in DefaultHealthTargets for ClassGames
+	foundStore := false
+	for _, tgt := range DefaultHealthTargets {
+		if tgt.Class == ClassGames && tgt.Host == "store.epicgames.com" && tgt.Check32K {
+			foundStore = true
+			break
+		}
+	}
+	if !foundStore {
+		t.Fatalf("expected DefaultHealthTargets to contain store.epicgames.com with Check32K=true")
+	}
+
+	// 3. BuildRouterExport contains ZERO Kordon-only custom blobs
+	for _, spec := range Catalog {
+		if spec.ID == "direct_none" {
+			continue
+		}
+		rp := DefaultProfile()
+		rp.YouTubeStrategy = spec.ID
+		rp.DiscordStrategy = spec.ID
+		rp.CloudflareStrategy = spec.ID
+		rp.GeneralStrategy = spec.ID
+		exp := BuildRouterExport(rp)
+		for _, bad := range []string{"tls_sochi_park", "tls_sferum", "tls_google", "tls_4pda", "zero4", "kclone", "blob=stun", "tls_client_hello_clone"} {
+			if strings.Contains(exp.Config, bad) {
+				t.Errorf("BuildRouterExport(%s) leaked Kordon-only token %q", spec.ID, bad)
+			}
+		}
+	}
+
+	// 4. ISPProfileStore preserves CloudflareStrategy and deep-clones FallbackStrategies
+	st := NewISPProfileStore(filepath.Join(t.TempDir(), "isp.json"))
+	sig := NetworkSignature{InterfaceName: "Ethernet", Key: "Ethernet|192.168.1.0/24"}
+	sp := DefaultProfile()
+	sp.CloudflareStrategy = "fakeddisorder_ts"
+	sp.FallbackStrategies = map[ServiceClass][]string{ClassCloudflare: {"fakeddisorder_ts", "fake_ts_sferum"}}
+	if err := st.Save(sig, sp); err != nil {
+		t.Fatalf("ISPProfileStore.Save: %v", err)
+	}
+	ent, ok := st.Lookup(sig.Key)
+	if !ok || ent.CloudflareStrategy != "fakeddisorder_ts" || len(ent.FallbackStrategies[ClassCloudflare]) != 2 {
+		t.Fatalf("ISPProfileStore missing CloudflareStrategy/FallbackStrategies: ok=%v ent=%+v", ok, ent)
+	}
+	ent.FallbackStrategies[ClassCloudflare][0] = "mutated"
+	ent2, _ := st.Lookup(sig.Key)
+	if ent2.FallbackStrategies[ClassCloudflare][0] != "fakeddisorder_ts" {
+		t.Fatalf("ISPProfileStore.Lookup leaked mutable FallbackStrategies slice")
+	}
+
+	// 5. NormalizeExcludeEntry accepts IPv4, IPv6, CIDR, and domains
+	cases := map[string]string{
+		"example.com":         "example.com",
+		"https://Foo.Bar/x":   "foo.bar",
+		"1.2.3.4":             "1.2.3.4",
+		"2001:db8::1":         "2001:db8::1",
+		"198.51.100.42/24":    "198.51.100.0/24",
+		"2001:db8::5/32":      "2001:db8::/32",
+		"not valid host":      "",
+		"":                    "",
+	}
+	for in, want := range cases {
+		if got := NormalizeExcludeEntry(in); got != want {
+			t.Errorf("NormalizeExcludeEntry(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

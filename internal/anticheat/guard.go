@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -143,7 +142,7 @@ func (g *Guard) ScanOnce() Status {
 	conf := g.conflicts
 	g.mu.RUnlock()
 
-	if needSvcScan {
+	if needSvcScan && game == "" {
 		conf = detectConflictingServices()
 	}
 
@@ -151,7 +150,7 @@ func (g *Guard) ScanOnce() Status {
 	g.detectedAntiCheat = ac
 	g.activeVPN = vpn
 	g.activeGame = game
-	if needSvcScan {
+	if needSvcScan && game == "" {
 		g.conflicts = conf
 		g.lastServiceScan = time.Now()
 	}
@@ -169,13 +168,19 @@ func (g *Guard) ScanOnce() Status {
 
 // Watch periodically checks for strict anti-cheats and running games with zero child-process overhead.
 func (g *Guard) Watch(ctx context.Context, isEnabled func() bool, onPause func(acName string), onResume func()) {
+	g.WatchWithState(ctx, isEnabled, false, nil, onPause, onResume)
+}
+
+// WatchWithState is like Watch, but accepts initial paused state and an optional isPaused sync callback
+// so startup anti-cheat pauses and manual stops never desynchronize the watcher.
+func (g *Guard) WatchWithState(ctx context.Context, isEnabled func() bool, initialPaused bool, isPaused func() bool, onPause func(acName string), onResume func()) {
 	if runtime.GOOS != "windows" {
 		return
 	}
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
-	paused := false
+	paused := initialPaused
 	for {
 		select {
 		case <-ctx.Done():
@@ -183,7 +188,13 @@ func (g *Guard) Watch(ctx context.Context, isEnabled func() bool, onPause func(a
 		case <-ticker.C:
 			st := g.ScanOnce()
 			if !isEnabled() {
+				if paused {
+					paused = false
+				}
 				continue
+			}
+			if paused && isPaused != nil && !isPaused() {
+				paused = false
 			}
 			if st.DetectedAntiCheat != "" && !paused {
 				paused = true
@@ -248,7 +259,7 @@ func findMatchingVPNServices(prefix string) []string {
 		return []string{prefix}
 	}
 	cmd := exec.Command("sc", "query", "type=", "service", "state=", "active")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	hideWindowCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -295,14 +306,14 @@ func (g *Guard) StopConflictingVPNs() ([]string, error) {
 				}
 				seenSvc[svc] = true
 				stopCmd := exec.Command("sc", "stop", svc)
-				stopCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+				hideWindowCmd(stopCmd)
 				_ = stopCmd.Run()
 			}
 		}
 		if !seenExe[spec.exe] {
 			seenExe[spec.exe] = true
 			killCmd := exec.Command("taskkill", "/F", "/IM", spec.exe)
-			killCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+			hideWindowCmd(killCmd)
 			_ = killCmd.Run()
 		}
 	}
@@ -316,16 +327,7 @@ func (g *Guard) StopConflictingVPNs() ([]string, error) {
 
 func detectConflictingServices() []string {
 	candidates := []string{"zapret", "GoodbyeDPI", "discordfix_zapret", "winws1", "winws2"}
-	var found []string
-	for _, svc := range candidates {
-		cmd := exec.Command("sc", "query", svc)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-		out, err := cmd.Output()
-		if err == nil && strings.Contains(strings.ToUpper(string(out)), "RUNNING") {
-			found = append(found, svc)
-		}
-	}
-	return found
+	return detectConflictingServicesPlatform(candidates)
 }
 
 // StopConflictingServices stops running competing DPI bypass services (zapret, GoodbyeDPI, etc.)
@@ -338,11 +340,11 @@ func (g *Guard) StopConflictingServices() ([]string, error) {
 	var stopped []string
 	for _, svc := range svcs {
 		stopCmd := exec.Command("sc", "stop", svc)
-		stopCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		hideWindowCmd(stopCmd)
 		_ = stopCmd.Run()
 
 		cfgCmd := exec.Command("sc", "config", svc, "start=", "demand")
-		cfgCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+		hideWindowCmd(cfgCmd)
 		_ = cfgCmd.Run()
 		stopped = append(stopped, svc)
 	}

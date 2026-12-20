@@ -24,6 +24,7 @@ import (
 	"kordon/internal/l3engine"
 	"kordon/internal/logbuf"
 	"kordon/internal/nodriver"
+	"kordon/internal/tgbridge"
 	"kordon/internal/tray"
 	"kordon/internal/updater"
 	"kordon/internal/webui"
@@ -177,6 +178,27 @@ func main() {
 	var proxyMu sync.Mutex
 	var proxyBackup *nodriver.ProxyBackup
 
+	tgBridge := tgbridge.New(resolver)
+	// Ensure a persistent MTProto secret exists so the user's tg://proxy link stays stable across restarts
+	if initP := mgr.Profile(); strings.TrimSpace(initP.TGBridgeSecret) == "" {
+		initP.TGBridgeSecret = tgbridge.GenerateSecret()
+		if initP.TGBridgePort <= 0 {
+			initP.TGBridgePort = tgbridge.DefaultPort
+		}
+		_ = mgr.UpdateProfile(initP)
+	}
+	if initP := mgr.Profile(); !initP.TGBridgeDisabled {
+		if _, berr := tgBridge.Start(tgbridge.Config{
+			Enabled:      true,
+			Port:         initP.TGBridgePort,
+			Secret:       initP.TGBridgeSecret,
+			CustomWorker: initP.TGBridgeWorker,
+			LANEnabled:   initP.TGBridgeLAN,
+		}); berr != nil {
+			log.Printf("[tgbridge] предупреждение при старте Telegram-моста: %v", berr)
+		}
+	}
+
 	enableNoDriverFallback := func() {
 		if mgr.Profile().DisableNoDriverFallback {
 			return
@@ -209,12 +231,16 @@ func main() {
 		noDriverProxy.Stop()
 	}
 
+	var userStopped atomic.Bool
 	pauseForAntiCheat := func(acName string) {
 		mgr.PauseForAntiCheat(acName)
 		enableNoDriverFallback()
 	}
 	resumeFromAntiCheat := func() {
 		disableNoDriverFallback()
+		if userStopped.Load() {
+			return
+		}
 		_ = mgr.ResumeFromAntiCheat()
 	}
 
@@ -256,8 +282,13 @@ func main() {
 			}
 			// Always restore system DNS & WinINET proxy FIRST so an aggressive OS shutdown timeout can never leave 127.0.0.1 stuck!
 			disableNoDriverFallback()
+			tgBridge.Stop()
 			restoreSystemDNS()
-			winMgr.Close()
+			if fastShutdown {
+				winMgr.Close()
+			} else {
+				winMgr.CloseAndWait(2 * time.Second)
+			}
 			mgr.Stop()
 			if !fastShutdown {
 				l3engine.UnloadWinDivertDriver()
@@ -305,6 +336,7 @@ func main() {
 		dnsSrv.SetTwitchUnlock(initProf.TwitchUnlockEnabled)
 		dnsSrv.SetAntiDropECH(!initProf.DisableAntiDropECH)
 		dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(initProf))
+		dnsSrv.SetBlockedYTClusters(initProf.BlockedYTClusters)
 		dnsSrv.IsBusy = func() bool { return startupBusy.Load() || synth.IsSynthesizing() }
 		dnsSrv.IsGameRunning = guard.ActiveGame
 		dnsSrv.OnCacheFlushed = l3engine.FlushWindowsDNS
@@ -324,7 +356,6 @@ func main() {
 		}
 	}
 
-	var userStopped atomic.Bool
 	startProtection := func() error {
 		userStopped.Store(false)
 		disableNoDriverFallback()
@@ -441,6 +472,7 @@ func main() {
 		Manager:            mgr,
 		Synthesizer:        synth,
 		Guard:              guard,
+		TGBridge:           tgBridge,
 		UpdateMonitor:      updateMonitor,
 		Logs:               logs,
 		OnStart:            startProtection,
@@ -458,6 +490,7 @@ func main() {
 				dnsSrv.SetTwitchUnlock(p.TwitchUnlockEnabled)
 				dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
 				dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
+				dnsSrv.SetBlockedYTClusters(p.BlockedYTClusters)
 				if p.AIUnlockEnabled {
 					go dnsSrv.RefreshAIUpstream(ctx)
 				}
@@ -499,9 +532,13 @@ func main() {
 	}
 
 	// Start Anti-Cheat Guard background watcher (native Win32 Toolhelp32, zero process spawns)
-	go guard.Watch(
+	prof := mgr.Profile()
+	initPausedAC := prof.AntiCheatAuto && acStatus.DetectedAntiCheat != ""
+	go guard.WatchWithState(
 		ctx,
 		func() bool { return mgr.Profile().AntiCheatAuto },
+		initPausedAC,
+		func() bool { return mgr.Status().PausedAntiCheat },
 		pauseForAntiCheat,
 		resumeFromAntiCheat,
 	)
@@ -513,12 +550,18 @@ func main() {
 	go updateMonitor.RunAutoCheck(ctx, 2500*time.Millisecond, 12*time.Second, 6*time.Hour, log.Printf)
 
 	// Startup flow: start saved profile immediately (~0.5s), then apply Smart Startup:
+	// - If a strict anti-cheat is already running at startup -> pause immediately without loading WinDivert.
 	// - Explicit -synthesize or first-ever launch -> run full synthesis.
 	// - Otherwise run a fast 2s health check; trigger full 60s re-synthesis ONLY if something actually failed!
-	prof := mgr.Profile()
-	startErr := mgr.Start()
-	if startErr != nil {
-		log.Printf("[l3engine] предупреждение при старте: %v", startErr)
+	var startErr error
+	if initPausedAC {
+		pauseForAntiCheat(acStatus.DetectedAntiCheat)
+		startErr = fmt.Errorf("пауза античита: %s", acStatus.DetectedAntiCheat)
+	} else {
+		startErr = mgr.Start()
+		if startErr != nil {
+			log.Printf("[l3engine] предупреждение при старте: %v", startErr)
+		}
 	}
 	// Launch initial AI & Twitch Smart-DoH discovery IMMEDIATELY in parallel (~1-2s)
 	// so Gemini never sits on an unverified /sorry/-flagged default while Smart Startup or parallel synthesis runs!
@@ -626,6 +669,9 @@ func main() {
 
 	// Start zero-spawn Network/ISP Change Detector (Ethernet <-> Wi-Fi <-> Mobile Hotspot)
 	go l3engine.WatchNetworkChanges(ctx, guard.ActiveGame, func(prev, cur l3engine.NetworkSignature) {
+		if userStopped.Load() || mgr.Status().PausedAntiCheat {
+			return
+		}
 		// Rebind local DoH DNS to the newly active network adapter
 		if isLocalDNSOn() {
 			restoreSystemDNS()
@@ -636,10 +682,16 @@ func main() {
 			p := mgr.Profile()
 			p.YouTubeStrategy = ent.YouTubeStrategy
 			p.DiscordStrategy = ent.DiscordStrategy
+			if ent.CloudflareStrategy != "" {
+				p.CloudflareStrategy = ent.CloudflareStrategy
+			}
 			p.GamesStrategy = ent.GamesStrategy
 			p.GeneralStrategy = ent.GeneralStrategy
-			log.Printf("[netwatch] найден сохранённый профиль для сети %s — мгновенное переключение (YT=%s | DC=%s | GM=%s | GEN=%s)",
-				cur.Key, p.YouTubeStrategy, p.DiscordStrategy, p.GamesStrategy, p.GeneralStrategy)
+			if len(ent.FallbackStrategies) > 0 {
+				p.FallbackStrategies = ent.FallbackStrategies
+			}
+			log.Printf("[netwatch] найден сохранённый профиль для сети %s — мгновенное переключение (YT=%s | DC=%s | CF=%s | GM=%s | GEN=%s)",
+				cur.Key, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy)
 			_ = mgr.UpdateProfile(p)
 		} else {
 			log.Printf("[netwatch] новая сеть/провайдер (%s) — запуск авто-синтеза стратегий...", cur.Key)

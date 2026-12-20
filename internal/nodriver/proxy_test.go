@@ -4,10 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"io"
+	"math/big"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -146,5 +153,248 @@ func TestZeroDriverProxyConnectRelaysSplitClientHello(t *testing.T) {
 	_ = c2.Close()
 	if off := FindTLSSNISplitOffset(realCH); off <= 0 {
 		t.Fatalf("FindTLSSNISplitOffset failed on real Go 1.24 ML-KEM ClientHello (len=%d)", len(realCH))
+	}
+}
+
+func makeSelfSignedTLSConfig(t *testing.T, dnsName string) *tls.Config {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  priv,
+		}},
+	}
+}
+
+func TestSplitTLSRecordBreaksSNIAndHandshakesRealTLS13(t *testing.T) {
+	ch := buildTestClientHello("www.youtube.com")
+	recs, ok := SplitTLSRecord(ch)
+	if !ok || len(recs) != 2 {
+		t.Fatalf("expected 2 fragmented TLS records, got ok=%v len=%d", ok, len(recs))
+	}
+	// Neither fragmented record may contain the full unbroken SNI hostname!
+	if bytes.Contains(recs[0], []byte("www.youtube.com")) || bytes.Contains(recs[1], []byte("www.youtube.com")) {
+		t.Fatalf("SNI hostname was not split across the two TLS records")
+	}
+	// Reassembling the record payloads must equal the exact original handshake payload
+	rePayload := append(append([]byte(nil), recs[0][5:]...), recs[1][5:]...)
+	if !bytes.Equal(rePayload, ch[5:]) {
+		t.Fatalf("reassembled TLS record payloads differ from original")
+	}
+
+	// Real TLS 1.3 server verifying both Mode 0 (TLS Record Split) and transparent Mode 0 -> Mode 1 (Winsock MSG_OOB) escalation!
+	const fakeHost = "blocked-test.example.org"
+	tlsCfg := makeSelfSignedTLSConfig(t, fakeHost)
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tls target: %v", err)
+	}
+	defer rawLn.Close()
+
+	var attempts atomic.Int32
+	go func() {
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			n := attempts.Add(1)
+			go func(conn net.Conn, attempt int32) {
+				defer conn.Close()
+				// Simulate stateful TSPU dropping Attempt #1 (Mode 0: TLS Record Split) immediately on ClientHello!
+				if attempt == 1 {
+					buf := make([]byte, 512)
+					_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+					_, _ = conn.Read(buf)
+					return // immediate TCP close/FIN -> triggers auto-escalation to Mode 1 (Winsock MSG_OOB)!
+				}
+				// Attempt #2+ (Mode 1: Winsock MSG_OOB!) completes a REAL TLS 1.3 handshake!
+				tc := tls.Server(conn, tlsCfg)
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				_, _ = tc.Write([]byte("TLS13_OOB_OK"))
+			}(c, n)
+		}
+	}()
+
+	prx := NewProxy()
+	prx.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", rawLn.Addr().String())
+	}
+	pAddr, err := prx.Start("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	defer prx.Stop()
+
+	dialViaProxy := func() string {
+		conn, err := net.DialTimeout("tcp4", pAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "CONNECT "+fakeHost+":443 HTTP/1.1\r\nHost: "+fakeHost+":443\r\n\r\n")
+		br := bufio.NewReader(conn)
+		line, err := br.ReadString('\n')
+		if err != nil || !bytes.Contains([]byte(line), []byte("200")) {
+			t.Fatalf("CONNECT failed: %q err=%v", line, err)
+		}
+		_, _ = br.ReadString('\n')
+
+		tc := tls.Client(conn, &tls.Config{
+			ServerName:         fakeHost,
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS13,
+		})
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := tc.Handshake(); err != nil {
+			t.Fatalf("TLS 1.3 handshake via nodriver proxy failed: %v", err)
+		}
+		reply := make([]byte, 12)
+		if _, err := io.ReadFull(tc, reply); err != nil {
+			t.Fatalf("read TLS reply: %v", err)
+		}
+		return string(reply)
+	}
+
+	// First request: Attempt #1 drops -> transparently escalates to Mode 1 (Winsock MSG_OOB) -> succeeds!
+	if got := dialViaProxy(); got != "TLS13_OOB_OK" {
+		t.Fatalf("unexpected first TLS reply: %q", got)
+	}
+	if gotMode := prx.getHostMode(fakeHost); gotMode != modeOOBSplit {
+		t.Fatalf("expected cached host mode %v, got %v", modeOOBSplit, gotMode)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 upstream attempts (drop + auto-escalated OOB), got %d", attempts.Load())
+	}
+
+	// Second request: uses cached Mode 1 immediately (only +1 upstream attempt!)
+	if got := dialViaProxy(); got != "TLS13_OOB_OK" {
+		t.Fatalf("unexpected second TLS reply: %q", got)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected cached OOB mode to succeed on 1 attempt (total 3), got %d", attempts.Load())
+	}
+
+	// Verify Mode 0 (TLS Record Split) ALSO completes a real TLS 1.3 handshake cleanly on first try!
+	prx.setHostMode(fakeHost, modeTLSRecSplit)
+	if got := dialViaProxy(); got != "TLS13_OOB_OK" {
+		t.Fatalf("unexpected Mode 0 (TLS record split) TLS reply: %q", got)
+	}
+	if prx.getHostMode(fakeHost) != modeTLSRecSplit || attempts.Load() != 4 {
+		t.Fatalf("expected Mode 0 to succeed on 1 attempt (mode=%v attempts=%d)", prx.getHostMode(fakeHost), attempts.Load())
+	}
+}
+
+func TestNoDriverTLSAlertEscalatesIPCIDRExcludeAndFastStop(t *testing.T) {
+	// 1. Public IP and CIDR exclusions must be honored by isExcludedHost
+	prx := NewProxy()
+	addr, err := prx.Start("127.0.0.1:0", []string{"1.2.3.4", "198.51.100.0/24", "2001:db8::/32"})
+	if err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+	if !prx.isExcludedHost("1.2.3.4") || !prx.isExcludedHost("198.51.100.42") || !prx.isExcludedHost("2001:db8::1") {
+		t.Fatalf("expected explicit IP and IPv4/IPv6 CIDR exclusions to match")
+	}
+	if prx.isExcludedHost("8.8.8.8") {
+		t.Fatalf("non-excluded public IP must not match")
+	}
+
+	// 2. Stop() must unblock immediately even with an idle connected client
+	idleClient, err := net.DialTimeout("tcp4", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial idle client: %v", err)
+	}
+	defer idleClient.Close()
+	stopStart := time.Now()
+	prx.Stop()
+	if elapsed := time.Since(stopStart); elapsed > 1*time.Second {
+		t.Fatalf("expected Stop() to abort idle client immediately, took %v", elapsed)
+	}
+
+	// 3. TLS Alert (0x15) on Attempt #1 MUST escalate to next mode instead of caching the broken mode
+	const fakeHost = "alert-test.example.org"
+	tlsCfg := makeSelfSignedTLSConfig(t, fakeHost)
+	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen target: %v", err)
+	}
+	defer rawLn.Close()
+
+	var attempts atomic.Int32
+	go func() {
+		for {
+			c, err := rawLn.Accept()
+			if err != nil {
+				return
+			}
+			n := attempts.Add(1)
+			go func(conn net.Conn, attempt int32) {
+				defer conn.Close()
+				if attempt == 1 {
+					buf := make([]byte, 512)
+					_, _ = conn.Read(buf)
+					// Send a TLS fatal alert record (ContentType=0x15, TLS 1.2, len=2, fatal, handshake_failure)
+					_, _ = conn.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28})
+					return
+				}
+				tc := tls.Server(conn, tlsCfg)
+				if err := tc.Handshake(); err != nil {
+					return
+				}
+				_, _ = tc.Write([]byte("ALERT_ESC_OK"))
+			}(c, n)
+		}
+	}()
+
+	prx2 := NewProxy()
+	prx2.dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp4", rawLn.Addr().String())
+	}
+	pAddr, err := prx2.Start("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("start prx2: %v", err)
+	}
+	defer prx2.Stop()
+
+	conn, err := net.DialTimeout("tcp4", pAddr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial prx2: %v", err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "CONNECT "+fakeHost+":443 HTTP/1.1\r\nHost: "+fakeHost+":443\r\n\r\n")
+	br := bufio.NewReader(conn)
+	_, _ = br.ReadString('\n')
+	_, _ = br.ReadString('\n')
+	tc := tls.Client(conn, &tls.Config{ServerName: fakeHost, InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("expected TLS alert escalation to succeed: %v", err)
+	}
+	out := make([]byte, 12)
+	if _, err := io.ReadFull(tc, out); err != nil || string(out) != "ALERT_ESC_OK" {
+		t.Fatalf("unexpected reply after alert escalation: %q err=%v", string(out), err)
+	}
+	if prx2.getHostMode(fakeHost) != modeOOBSplit {
+		t.Fatalf("expected escalated host mode %v, got %v", modeOOBSplit, prx2.getHostMode(fakeHost))
 	}
 }

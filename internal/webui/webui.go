@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"kordon/internal/anticheat"
@@ -21,6 +22,7 @@ import (
 	"kordon/internal/l3engine"
 	"kordon/internal/logbuf"
 	"kordon/internal/nodriver"
+	"kordon/internal/tgbridge"
 	"kordon/internal/tgproxy"
 	"kordon/internal/updater"
 )
@@ -45,6 +47,7 @@ type Server struct {
 	Manager            *l3engine.Manager
 	Synthesizer        *l3engine.Synthesizer
 	Guard              *anticheat.Guard
+	TGBridge           *tgbridge.Bridge
 	UpdateMonitor      *updater.Monitor
 	Logs               *logbuf.Ring
 	OnProfileSaved     func(l3engine.Profile)
@@ -58,6 +61,8 @@ type Server struct {
 	OnStopVPNs         func() ([]string, error)
 	OnUpdateRestart    func(exePath string)
 	OnShutdown         func()
+
+	updateApplying atomic.Bool
 }
 
 // ListenWithFallback binds preferredAddr (e.g. 127.0.0.1:10809), and if that port is already
@@ -117,6 +122,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	mux.HandleFunc("/api/l3/synthesize", s.handleSynthesize)
 	mux.HandleFunc("/api/telegram/proxies", s.handleTelegramProxies)
 	mux.HandleFunc("/api/telegram/exclude", s.handleTelegramExclude)
+	mux.HandleFunc("/api/tgbridge/config", s.handleTGBridgeConfig)
+	mux.HandleFunc("/api/yt/probe", s.handleYTProbe)
+	mux.HandleFunc("/api/yt/clusters", s.handleYTClusters)
 	mux.HandleFunc("/api/site/diagnose", s.handleSiteDiagnose)
 	mux.HandleFunc("/api/site/probe", s.handleSiteProbe)
 	mux.HandleFunc("/api/site/action", s.handleSiteAction)
@@ -186,6 +194,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.UpdateMonitor != nil {
 		updateSnap = s.UpdateMonitor.Status()
 	}
+	var tgBridgeSt tgbridge.Status
+	if s.TGBridge != nil {
+		tgBridgeSt = s.TGBridge.Status()
+	}
 	synthStep, synthTotal := s.Synthesizer.ProgressStep()
 	payload := map[string]any{
 		"version":            updater.CurrentVersion,
@@ -194,6 +206,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"engine":             s.Manager.Status(),
 		"anticheat":          s.Guard.Status(),
 		"nodriver":           noDrv,
+		"tg_bridge":          tgBridgeSt,
 		"local_dns_on":       localDNSOn,
 		"ipv6_guard_active":  ipv6Guard,
 		"ai_status":          aiSt,
@@ -294,6 +307,16 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.Manager.Status().PausedAntiCheat {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "подбор недоступен во время паузы античита"})
+		return
+	}
+	if s.Synthesizer.IsSynthesizing() {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "подбор стратегий уже выполняется"})
+		return
+	}
 	go func() {
 		_, _ = s.Synthesizer.Synthesize(context.Background())
 	}()
@@ -326,7 +349,7 @@ func (s *Server) handleTelegramExclude(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid host", http.StatusBadRequest)
 		return
 	}
-	host := strings.TrimSpace(req.Host)
+	host := l3engine.NormalizeExcludeEntry(req.Host)
 	if host == "" {
 		http.Error(w, "invalid host", http.StatusBadRequest)
 		return
@@ -346,8 +369,145 @@ func (s *Server) handleTelegramExclude(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
+		if s.OnProfileSaved != nil {
+			s.OnProfileSaved(p)
+		}
 	}
 	writeJSON(w, map[string]string{"status": "excluded", "host": host})
+}
+
+func (s *Server) handleTGBridgeConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.TGBridge == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		writeJSON(w, map[string]string{"error": "Telegram-мост не инициализирован"})
+		return
+	}
+	var req struct {
+		Enabled          *bool   `json:"enabled,omitempty"`
+		LANEnabled       *bool   `json:"lan_enabled,omitempty"`
+		CustomWorker     *string `json:"custom_worker,omitempty"`
+		RegenerateSecret bool    `json:"regenerate_secret,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	p := s.Manager.Profile()
+	if req.Enabled != nil {
+		p.TGBridgeDisabled = !*req.Enabled
+	}
+	if req.LANEnabled != nil {
+		p.TGBridgeLAN = *req.LANEnabled
+	}
+	if req.CustomWorker != nil {
+		raw := strings.TrimSpace(*req.CustomWorker)
+		if raw == "" {
+			p.TGBridgeWorker = ""
+		} else {
+			norm := tgbridge.NormalizeWorkerHost(raw)
+			if norm == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				writeJSON(w, map[string]string{"error": "некорректный адрес Cloudflare Worker"})
+				return
+			}
+			p.TGBridgeWorker = norm
+		}
+	}
+	if req.RegenerateSecret || strings.TrimSpace(p.TGBridgeSecret) == "" {
+		p.TGBridgeSecret = tgbridge.GenerateSecret()
+	}
+	if p.TGBridgePort <= 0 {
+		p.TGBridgePort = tgbridge.DefaultPort
+	}
+
+	var st tgbridge.Status
+	if p.TGBridgeDisabled {
+		s.TGBridge.SetConfig(tgbridge.Config{
+			Enabled:      false,
+			Port:         p.TGBridgePort,
+			Secret:       p.TGBridgeSecret,
+			CustomWorker: p.TGBridgeWorker,
+			LANEnabled:   p.TGBridgeLAN,
+		})
+		s.TGBridge.Stop()
+		st = s.TGBridge.Status()
+	} else {
+		var err error
+		st, err = s.TGBridge.Start(tgbridge.Config{
+			Enabled:      true,
+			Port:         p.TGBridgePort,
+			Secret:       p.TGBridgeSecret,
+			CustomWorker: p.TGBridgeWorker,
+			LANEnabled:   p.TGBridgeLAN,
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+
+	if err := s.Manager.UpdateProfile(p); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, st)
+}
+
+func (s *Server) handleYTProbe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		VideoURL string `json:"video_url,omitempty"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	res := s.Resolver
+	if res == nil {
+		res = dns.NewResolver()
+	}
+	rep := l3engine.ProbeYouTubeClusters(r.Context(), res, req.VideoURL, s.Manager.Profile().BlockedYTClusters)
+	writeJSON(w, rep)
+}
+
+func (s *Server) handleYTClusters(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Clusters []string `json:"clusters"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	seen := make(map[string]bool, len(req.Clusters))
+	clean := make([]string, 0, len(req.Clusters))
+	for _, raw := range req.Clusters {
+		if cid := dns.NormalizeYTClusterID(raw); cid != "" && !seen[cid] {
+			seen[cid] = true
+			clean = append(clean, cid)
+		}
+	}
+	p := s.Manager.Profile()
+	p.BlockedYTClusters = clean
+	if err := s.Manager.UpdateProfile(p); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.OnProfileSaved != nil {
+		s.OnProfileSaved(p)
+	}
+	l3engine.FlushWindowsDNS()
+	writeJSON(w, map[string]any{"status": "applied", "blocked_yt_clusters": clean})
 }
 
 func (s *Server) handleSiteDiagnose(w http.ResponseWriter, r *http.Request) {
@@ -455,9 +615,74 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"status": "applied", "action": req.Action, "strategy_id": sid})
 		return
 	}
-	host := l3engine.NormalizeHostInput(req.Host)
+	if req.Action == "add_exclude_app" || req.Action == "remove_exclude_app" {
+		apps := l3engine.NormalizeExcludeApps([]string{req.Host})
+		if len(apps) == 0 {
+			http.Error(w, "invalid app name", http.StatusBadRequest)
+			return
+		}
+		targetApp := apps[0]
+		filtered := make([]string, 0, len(p.ExcludeApps))
+		for _, a := range l3engine.NormalizeExcludeApps(p.ExcludeApps) {
+			if a != targetApp {
+				filtered = append(filtered, a)
+			}
+		}
+		if req.Action == "add_exclude_app" {
+			filtered = append(filtered, targetApp)
+		}
+		p.ExcludeApps = filtered
+		if err := s.Manager.UpdateProfile(p); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		if s.OnProfileSaved != nil {
+			s.OnProfileSaved(p)
+		}
+		writeJSON(w, map[string]string{"status": "applied", "app": targetApp, "action": req.Action})
+		return
+	}
+	var host string
+	if req.Action == "add_exclude" || req.Action == "remove_exclude" {
+		host = l3engine.NormalizeExcludeEntry(req.Host)
+	} else {
+		host = l3engine.NormalizeHostInput(req.Host)
+	}
 	if host == "" {
 		http.Error(w, "invalid host", http.StatusBadRequest)
+		return
+	}
+
+	if req.Action == "pin_strategy" || req.Action == "unpin_strategy" {
+		nextPins := make(map[string]string, len(p.PinnedStrategies)+1)
+		for k, v := range p.PinnedStrategies {
+			nextPins[k] = v
+		}
+		if req.Action == "unpin_strategy" {
+			delete(nextPins, host)
+		} else {
+			sid := strings.TrimSpace(req.StrategyID)
+			if sid == "" {
+				http.Error(w, "invalid strategy", http.StatusBadRequest)
+				return
+			}
+			nextPins[host] = sid
+		}
+		if len(nextPins) == 0 {
+			p.PinnedStrategies = nil
+		} else {
+			p.PinnedStrategies = nextPins
+		}
+		if err := s.Manager.UpdateProfile(p); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			writeJSON(w, map[string]string{"error": err.Error()})
+			return
+		}
+		if s.OnProfileSaved != nil {
+			s.OnProfileSaved(p)
+		}
+		writeJSON(w, map[string]string{"status": "applied", "host": host, "action": req.Action, "strategy_id": req.StrategyID})
 		return
 	}
 
@@ -796,14 +1021,24 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": "репозиторий обновлений не настроен в этой сборке"})
 		return
 	}
+	if !s.updateApplying.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "обновление уже выполняется"})
+		return
+	}
+	defer s.updateApplying.Store(false)
+
+	dlCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
 	var (
 		info *updater.UpdateInfo
 		err  error
 	)
 	if s.UpdateMonitor != nil {
-		info, err = s.UpdateMonitor.CheckNow(r.Context())
+		info, err = s.UpdateMonitor.CheckNow(dlCtx)
 	} else {
-		info, err = updater.CheckLatest(r.Context())
+		info, err = updater.CheckLatest(dlCtx)
 	}
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
@@ -821,7 +1056,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tmpNew := filepath.Join(filepath.Dir(exe), "Kordon-update.exe")
-	if err := updater.DownloadAndVerify(r.Context(), info, tmpNew); err != nil {
+	if err := updater.DownloadAndVerify(dlCtx, info, tmpNew); err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return

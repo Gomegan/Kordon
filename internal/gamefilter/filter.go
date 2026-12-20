@@ -205,8 +205,8 @@ func BuildFilterWithOptions(excludedFlows []FlowTuple, opts Options) string {
 		// Full 1024-65535 UDP including Discord Voice (19294-19344, 50000-50100), skipping only SSDP(1900) & mDNS(5353)
 		b.WriteString("((udp.DstPort >= 1024 and udp.DstPort <= 1899) or (udp.DstPort >= 1901 and udp.DstPort <= 5352) or (udp.DstPort >= 5354 and udp.DstPort <= 65535))")
 	} else if opts.IncludeDiscordVoice {
-		// Only Discord Voice & Stream UDP ports
-		b.WriteString("((udp.DstPort >= 19294 and udp.DstPort <= 19344) or (udp.DstPort >= 50000 and udp.DstPort <= 50100))")
+		// Only Discord Voice & Stream UDP ports (aligned with IsDiscordVoicePort & BuildDiscordNATStaticInboundFilter)
+		b.WriteString("((udp.DstPort >= 19200 and udp.DstPort <= 19400) or (udp.DstPort >= 50000 and udp.DstPort <= 50500))")
 	} else {
 		// Full game UDP port range (1024-65535), cleanly split around SSDP (1900), mDNS (5353),
 		// and Discord Voice UDP (19294-19344, 50000-50100 handled by winws2 DiscordVoiceUDP).

@@ -19,7 +19,7 @@ const (
 	internetOptionSettingsChanged = 39
 	internetOptionRefresh         = 37
 
-	defaultProxyOverride = "localhost;127.*;10.*;172.16.*;192.168.*;*.ru;*.su;*.xn--p1ai;*.vk.com;*.userapi.com;*.yandex.net;*.yastatic.net;*.gosuslugi.ru;*.steampowered.com;*.steamcontent.com;*.epicgames.com;<local>"
+	defaultProxyOverride = "localhost;127.*;10.*;172.16.*;192.168.*;*.ru;*.su;*.xn--p1ai;vk.com;*.vk.com;*.userapi.com;*.yandex.net;*.yastatic.net;gosuslugi.ru;*.gosuslugi.ru;steampowered.com;*.steampowered.com;steamcontent.com;*.steamcontent.com;epicgames.com;*.epicgames.com;riotgames.com;*.riotgames.com;riotgames.net;*.riotgames.net;playvalorant.com;*.playvalorant.com;faceit.com;*.faceit.com;github.com;*.github.com;githubusercontent.com;*.githubusercontent.com;<local>"
 )
 
 var (

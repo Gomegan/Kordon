@@ -298,9 +298,6 @@ func (e *Engine) Stop() {
 	}
 	e.stopping.Store(true)
 	api := e.api
-	e.handleRW.RLock()
-	h := e.handle
-	e.handleRW.RUnlock()
 	ecmpMgr := e.ecmp
 	done := e.loopDone
 	e.mu.Unlock()
@@ -310,8 +307,13 @@ func (e *Engine) Stop() {
 		ecmpMgr.Stop()
 	}
 
-	if api != nil && h != 0 && h != syscall.InvalidHandle {
-		api.shutdownHandle(h, wdShutdownBoth)
+	// Hold handleRW.RLock across WinDivertShutdown so runLoop cannot WinDivertClose the handle mid-call.
+	if api != nil {
+		e.handleRW.RLock()
+		if e.handle != 0 && e.handle != syscall.InvalidHandle {
+			api.shutdownHandle(e.handle, wdShutdownBoth)
+		}
+		e.handleRW.RUnlock()
 	}
 	if done != nil {
 		select {
@@ -479,7 +481,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		}
 
 		ownerExe := ownerRes.OwnerExe(srcPort)
-		isDiscord := IsDiscordProcess(ownerExe) || (opts.IncludeDiscordVoice && ((dstPort >= 19294 && dstPort <= 19344) || (dstPort >= 50000 && dstPort <= 50100)))
+		isDiscord := IsDiscordProcess(ownerExe) || (opts.IncludeDiscordVoice && IsDiscordVoicePort(dstPort))
+		if isDiscord && !opts.IncludeDiscordVoice {
+			api.sendPacket(curH, pkt, &addr)
+			continue
+		}
 
 		// 3. Brand-new Discord Voice/Stream socket starting with 74-byte IP Discovery ("echo"):
 		// pin to a pre-warmed (0 ms) or freshly probed (~110 ms) clean ECMP local port!
@@ -545,8 +551,8 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// perform Zero-Drop Handle Swap excluding ONLY this exact 5-tuple in the Windows kernel!
 		// If Windows WFP is temporarily locked (e.g. FWP_E_IN_USE during active kernel anti-cheat),
 		// back off cleanly for 60s without log spam while keeping established flows fake-free.
-		if st.count == CutoffAfterPackets && !now.Before(swapBackoffUntil) {
-			newExcluded := e.recordEstablished(key)
+		if st.count >= CutoffAfterPackets && !now.Before(swapBackoffUntil) {
+			newExcluded := e.previewEstablished(key)
 			nextPrio := int16(-101)
 			if curPrio == -101 {
 				nextPrio = -100
@@ -560,6 +566,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 					log.Printf("[gamefilter] WFP временно занят (%v) — потоки работают в мягком режиме без фейков (повтор через 60с)", err)
 				}
 			} else {
+				newExcluded = e.recordEstablished(key)
 				api.shutdownHandle(curH, wdShutdownRecv)
 				for {
 					var dAddr wdAddress
@@ -579,6 +586,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 					api.sendPacket(newH, dpkt, &dAddr)
 				}
 				e.handleRW.Lock()
+				if e.stopping.Load() {
+					api.closeHandle(newH)
+					e.handleRW.Unlock()
+					return
+				}
 				api.closeHandle(curH)
 				curH = newH
 				curPrio = nextPrio
@@ -623,6 +635,32 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			}
 		}
 	}
+}
+
+func (e *Engine) previewEstablished(flow FlowTuple) []FlowTuple {
+	now := time.Now()
+	livePorts := queryUDPv4PortOwners()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	kept := make([]FlowTuple, 0, len(e.established)+1)
+	for _, item := range e.established {
+		if item.flow == flow || !now.Before(item.expiresAt) {
+			continue
+		}
+		if len(livePorts) > 0 {
+			if _, stillOpen := livePorts[item.flow.SrcPort]; !stillOpen {
+				continue
+			}
+		}
+		kept = append(kept, item.flow)
+	}
+	kept = append(kept, flow)
+	if len(kept) > MaxDynamicExcludedFlows {
+		kept = kept[len(kept)-MaxDynamicExcludedFlows:]
+	}
+	return kept
 }
 
 func (e *Engine) recordEstablished(flow FlowTuple) []FlowTuple {

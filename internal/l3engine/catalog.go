@@ -17,13 +17,15 @@ type StrategySpec struct {
 	Name        string   `json:"name"`
 	Description string   `json:"description"`
 	NeedsTS     bool     `json:"needs_ts"` // requires Windows TCP timestamps enabled
+	PreArgs     []string `json:"pre_args,omitempty"` // optional phase-0 TCP SYN desync args (e.g. syndata)
 	TLSArgs     []string `json:"tls_args"`
 	HTTPArgs    []string `json:"http_args"`
 	YTArgs      []string `json:"yt_args"`
 }
 
-// Catalog contains 13 orthogonal zapret2 desync families (plus direct_none) covering
+// Catalog contains 15 orthogonal zapret2 desync families (plus direct_none) covering
 // the full spectrum of RF TSPU behaviors including live ML-KEM browser cloning,
+// phase-0 SYN payload injection (syndata), overlapping TCP segmentation (tcpseg),
 // TCP MD5 RFC 2385 fooling, AutoTTL with IPv4/IPv6 fallbacks, fakeddisorder, and fake RST eviction.
 var Catalog = []StrategySpec{
 	{
@@ -263,6 +265,46 @@ var Catalog = []StrategySpec{
 		YTArgs: []string{
 			"--lua-desync=rst:tcp_md5:ip6_hopbyhop:ip_id=zero",
 			"--lua-desync=fake:blob=tls_google2:tls_mod=rnd,dupsid,sni=www.google.com:tcp_md5:ip6_hopbyhop:ip_id=zero:repeats=6",
+			"--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+		},
+	},
+	{
+		ID:          "fake_syndata_disorder",
+		Name:        "SYNData Phase-0 + MultiDisorder",
+		Description: "Подмешивание фейкового TLS прямо в TCP SYN (фаза 0) + multidisorder — пробивает stateful-ТСПУ, игнорирующие фейки после рукопожатия",
+		NeedsTS:     false,
+		PreArgs: []string{
+			"--lua-desync=syndata:blob=tls_sferum:ip_id=zero",
+		},
+		TLSArgs: []string{
+			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+		},
+		HTTPArgs: []string{
+			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+		},
+		YTArgs: []string{
+			"--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
+		},
+	},
+	{
+		ID:          "fake_tcpseg_md5",
+		Name:        "TCPSeg Overlap + Live Clone (MD5)",
+		Description: "Перекрывающийся TCP-сегмент через SNI (tcpseg + seqovl + TCP MD5) с клоном ClientHello и multidisorder",
+		NeedsTS:     false,
+		TLSArgs: []string{
+			"--lua-desync=tls_client_hello_clone:blob=kclone:fallback=tls_sferum:sni_del:sni_first=gosuslugi.ru",
+			"--lua-desync=tcpseg:pos=0,midsld:seqovl=568:seqovl_pattern=tls_4pda:tcp_md5:ip6_hopbyhop:ip_id=zero",
+			"--lua-desync=fake:blob=kclone:tls_mod=rnd,dupsid:tcp_md5:ip6_hopbyhop:ip_id=zero:repeats=4",
+			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+		},
+		HTTPArgs: []string{
+			"--lua-desync=tcpseg:pos=0,midsld:seqovl=568:seqovl_pattern=tls_4pda:tcp_md5:ip6_hopbyhop:ip_id=zero",
+			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
+		},
+		YTArgs: []string{
+			"--lua-desync=tls_client_hello_clone:blob=kclone:fallback=tls_google2:sni_del:sni_first=www.google.com",
+			"--lua-desync=tcpseg:pos=0,midsld:seqovl=681:seqovl_pattern=tls_google:tcp_md5:ip6_hopbyhop:ip_id=zero",
+			"--lua-desync=fake:blob=kclone:tls_mod=rnd,dupsid:tcp_md5:ip6_hopbyhop:ip_id=zero:repeats=4",
 			"--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
 		},
 	},

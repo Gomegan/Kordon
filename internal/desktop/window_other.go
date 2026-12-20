@@ -2,6 +2,8 @@
 
 package desktop
 
+import "time"
+
 type Manager struct {
 	Title      string
 	URL        string
@@ -16,3 +18,5 @@ func (m *Manager) Show() {
 }
 
 func (m *Manager) Close() {}
+
+func (m *Manager) CloseAndWait(time.Duration) {}

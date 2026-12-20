@@ -3,10 +3,68 @@
 package anticheat
 
 import (
+	"os/exec"
 	"strings"
 	"syscall"
 	"unsafe"
 )
+
+const (
+	scManagerConnect   = 0x0001
+	serviceQueryStatus = 0x0004
+	serviceRunning     = 4
+)
+
+var (
+	advapi32DLL           = syscall.NewLazyDLL("advapi32.dll")
+	procOpenSCManagerW    = advapi32DLL.NewProc("OpenSCManagerW")
+	procOpenServiceW      = advapi32DLL.NewProc("OpenServiceW")
+	procQueryServiceStat  = advapi32DLL.NewProc("QueryServiceStatus")
+	procCloseServiceHdl   = advapi32DLL.NewProc("CloseServiceHandle")
+)
+
+type winServiceStatus struct {
+	serviceType             uint32
+	currentState            uint32
+	controlsAccepted        uint32
+	win32ExitCode           uint32
+	serviceSpecificExitCode uint32
+	checkPoint              uint32
+	waitHint                uint32
+}
+
+func hideWindowCmd(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+}
+
+// detectConflictingServicesPlatform queries the Windows SCM directly via advapi32.dll
+// with ZERO sc.exe subprocess spawns (no CPU/DPC stutter during competitive gaming).
+func detectConflictingServicesPlatform(candidates []string) []string {
+	scm, _, _ := procOpenSCManagerW.Call(0, 0, scManagerConnect)
+	if scm == 0 {
+		return nil
+	}
+	defer procCloseServiceHdl.Call(scm)
+
+	var found []string
+	for _, svc := range candidates {
+		namePtr, err := syscall.UTF16PtrFromString(svc)
+		if err != nil {
+			continue
+		}
+		h, _, _ := procOpenServiceW.Call(scm, uintptr(unsafe.Pointer(namePtr)), serviceQueryStatus)
+		if h == 0 {
+			continue
+		}
+		var st winServiceStatus
+		r1, _, _ := procQueryServiceStat.Call(h, uintptr(unsafe.Pointer(&st)))
+		_, _, _ = procCloseServiceHdl.Call(h)
+		if r1 != 0 && st.currentState == serviceRunning {
+			found = append(found, svc)
+		}
+	}
+	return found
+}
 
 // listProcessNamesLower returns a set of all currently running lowercase process exe names
 // using native Win32 CreateToolhelp32Snapshot — ZERO child process spawns (no tasklist.exe),

@@ -3,6 +3,7 @@ package anticheat
 import (
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestListProcessNamesLowerReturnsRunningProcesses(t *testing.T) {
@@ -27,5 +28,16 @@ func TestDetectActiveVPNIncludesSoftEtherAndDeduplicates(t *testing.T) {
 	}
 	if empty := detectActiveVPNFromMap(map[string]struct{}{"fortniteclient-win64-shipping.exe": {}}); empty != "" {
 		t.Fatalf("expected no VPN detected for game process, got %q", empty)
+	}
+}
+
+func TestDetectConflictingServicesNativeSCM(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows only")
+	}
+	started := time.Now()
+	_ = detectConflictingServices()
+	if elapsed := time.Since(started); elapsed > 200*time.Millisecond {
+		t.Fatalf("expected native Win32 SCM check (<200ms, zero sc.exe spawns), took %v", elapsed)
 	}
 }

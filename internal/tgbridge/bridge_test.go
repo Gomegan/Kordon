@@ -1,0 +1,776 @@
+package tgbridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"kordon/internal/dns"
+)
+
+func TestDecodeCFDomainsAndWorkerNormalization(t *testing.T) {
+	cases := map[string]string{
+		"virkgj.com":     "pclead.co.uk",
+		"vmmzovy.com":    "offshor.co.uk",
+		"mkuosckvso.com": "cakeisalie.co.uk",
+	}
+	for enc, want := range cases {
+		if got := decodeCFDomain(enc); got != want {
+			t.Errorf("decodeCFDomain(%q) = %q, want %q", enc, got, want)
+		}
+	}
+
+	pool := newDomainPool()
+	if len(pool.domains) < 10 {
+		t.Fatalf("expected >=10 decoded CF domains, got %d", len(pool.domains))
+	}
+	pool.MarkGood(4, "cakeisalie.co.uk")
+	cands := pool.CandidatesForDC(4)
+	if len(cands) == 0 || cands[0] != "cakeisalie.co.uk" {
+		t.Fatalf("expected sticky best domain cakeisalie.co.uk first for DC4, got %v", cands[:min(3, len(cands))])
+	}
+	pool.MarkBad("cakeisalie.co.uk", time.Minute)
+	cands2 := pool.CandidatesForDC(4)
+	if len(cands2) > 0 && cands2[0] == "cakeisalie.co.uk" {
+		t.Fatalf("expected cooled-down domain to be skipped")
+	}
+
+	if got := NormalizeWorkerHost("https://My-TG.Workers.Dev/apiws"); got != "my-tg.workers.dev" {
+		t.Errorf("NormalizeWorkerHost failed: got %q", got)
+	}
+	if got := NormalizeWorkerHost("not a host"); got != "" {
+		t.Errorf("expected empty for invalid worker host, got %q", got)
+	}
+}
+
+func makeClientTestInit(secret16 []byte, protoTag [4]byte, dcID int16) ([]byte, cipher.Stream, cipher.Stream) {
+	var initBuf [64]byte
+	for {
+		_, _ = rand.Read(initBuf[:])
+		if !isReservedStart(initBuf[:]) {
+			break
+		}
+	}
+	copy(initBuf[56:60], protoTag[:])
+	binary.LittleEndian.PutUint16(initBuf[60:62], uint16(dcID))
+
+	hEnc := sha256.New()
+	hEnc.Write(initBuf[8:40])
+	hEnc.Write(secret16)
+	encBlk, _ := aes.NewCipher(hEnc.Sum(nil))
+	encStream := cipher.NewCTR(encBlk, initBuf[40:56])
+
+	var rev [48]byte
+	for i := 0; i < 48; i++ {
+		rev[i] = initBuf[55-i]
+	}
+	hDec := sha256.New()
+	hDec.Write(rev[:32])
+	hDec.Write(secret16)
+	decBlk, _ := aes.NewCipher(hDec.Sum(nil))
+	decStream := cipher.NewCTR(decBlk, rev[32:48])
+
+	var encrypted [64]byte
+	encStream.XORKeyStream(encrypted[:], initBuf[:])
+	wire := make([]byte, 64)
+	copy(wire[:56], initBuf[:56])
+	copy(wire[56:64], encrypted[56:64])
+	return wire, encStream, decStream
+}
+
+func TestMTProtoHandshakeCryptoAndMsgSplitter(t *testing.T) {
+	secHex := GenerateSecret()
+	sec16, clean, err := ParseSecret("dd" + secHex)
+	if err != nil || clean != secHex || len(sec16) != 16 {
+		t.Fatalf("ParseSecret failed: clean=%q err=%v", clean, err)
+	}
+
+	tag := [4]byte{0xdd, 0xdd, 0xdd, 0xdd}
+	wire, cltEnc, _ := makeClientTestInit(sec16, tag, -4) // DC4 media
+
+	parsed, ok := parseClientHandshake(wire, sec16)
+	if !ok {
+		t.Fatalf("parseClientHandshake failed")
+	}
+	if parsed.DC != 4 || !parsed.IsMedia || parsed.ProtoTagUint != protoTagPadded {
+		t.Fatalf("unexpected parsed handshake: %+v", parsed)
+	}
+
+	relayInit, err := generateRelayInit(parsed.ProtoTag, -4)
+	if err != nil {
+		t.Fatalf("generateRelayInit: %v", err)
+	}
+	cctx, err := buildCryptoCtx(parsed.ClientPreIV, sec16, relayInit)
+	if err != nil {
+		t.Fatalf("buildCryptoCtx: %v", err)
+	}
+
+	// Verify 2-stage client -> proxy -> telegram CTR re-encryption round-trips cleanly!
+	samplePlain := make([]byte, 20)
+	binary.LittleEndian.PutUint32(samplePlain[0:4], 16)
+	copy(samplePlain[4:], []byte("HELLO_MTPROTO_OK"))
+
+	cltCipher := make([]byte, len(samplePlain))
+	cltEnc.XORKeyStream(cltCipher, samplePlain)
+
+	proxyPlain := make([]byte, len(samplePlain))
+	cctx.cltDec.XORKeyStream(proxyPlain, cltCipher)
+	if !bytes.Equal(proxyPlain, samplePlain) {
+		t.Fatalf("client->proxy decrypt mismatch")
+	}
+
+	// Verify msgSplitter emits exact MTProto intermediate frame boundary
+	sp := newMsgSplitter(protoTagPadded)
+	if parts := sp.split(cltCipher[:10], proxyPlain[:10]); len(parts) != 0 {
+		t.Fatalf("expected 0 complete parts after partial frame, got %d", len(parts))
+	}
+	parts := sp.split(cltCipher[10:], proxyPlain[10:])
+	if len(parts) != 1 || !bytes.Equal(parts[0], cltCipher) {
+		t.Fatalf("expected 1 complete MTProto packet frame, got %d", len(parts))
+	}
+}
+
+func TestLiveMTProtoReqPQThroughLocalBridgeOptional(t *testing.T) {
+	if os.Getenv("KORDON_LIVE_TGBRIDGE") != "1" {
+		t.Skip("set KORDON_LIVE_TGBRIDGE=1 to run live MTProto req_pq_multi -> Telegram resPQ test")
+	}
+
+	br := New(dns.NewResolver())
+	st, err := br.Start(Config{Enabled: true, Port: 0})
+	if err != nil {
+		t.Fatalf("Bridge.Start: %v", err)
+	}
+	defer br.Stop()
+
+	if !st.Running || st.Port == 0 || st.TGLink == "" {
+		t.Fatalf("unexpected bridge status: %+v", st)
+	}
+	sec16, _, err := ParseSecret(st.Secret)
+	if err != nil {
+		t.Fatalf("ParseSecret: %v", err)
+	}
+
+	for _, dc := range []int16{2, 4} {
+		start := time.Now()
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(st.Port))
+		c, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial local bridge DC%d: %v", dc, err)
+		}
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+
+		wireInit, encStream, decStream := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, dc)
+		if _, err := c.Write(wireInit); err != nil {
+			c.Close()
+			t.Fatalf("write init DC%d: %v", dc, err)
+		}
+
+		// Send real MTProto req_pq_multi#be7e8ef1 (44 bytes Padded Intermediate)
+		var nonce [16]byte
+		_, _ = rand.Read(nonce[:])
+		reqFrame := make([]byte, 44)
+		binary.LittleEndian.PutUint32(reqFrame[0:4], 40)
+		msgID := (uint64(time.Now().Unix()) << 32) &^ 3
+		binary.LittleEndian.PutUint64(reqFrame[12:20], msgID)
+		binary.LittleEndian.PutUint32(reqFrame[20:24], 20)
+		binary.LittleEndian.PutUint32(reqFrame[24:28], 0xbe7e8ef1)
+		copy(reqFrame[28:44], nonce[:])
+
+		encReq := make([]byte, len(reqFrame))
+		encStream.XORKeyStream(encReq, reqFrame)
+		if _, err := c.Write(encReq); err != nil {
+			c.Close()
+			t.Fatalf("write req_pq_multi DC%d: %v", dc, err)
+		}
+
+		// Read and decrypt Telegram's real resPQ#05162463 response!
+		decReader := &cipher.StreamReader{S: decStream, R: c}
+		var lenBuf [4]byte
+		if _, err := io.ReadFull(decReader, lenBuf[:]); err != nil {
+			c.Close()
+			t.Fatalf("read resPQ len DC%d: %v", dc, err)
+		}
+		frameLen := binary.LittleEndian.Uint32(lenBuf[:])
+		if frameLen < 40 || frameLen > 4096 {
+			c.Close()
+			t.Fatalf("unexpected resPQ frameLen DC%d: %d", dc, frameLen)
+		}
+		body := make([]byte, frameLen)
+		if _, err := io.ReadFull(decReader, body); err != nil {
+			c.Close()
+			t.Fatalf("read resPQ body DC%d: %v", dc, err)
+		}
+		c.Close()
+
+		ctor := binary.LittleEndian.Uint32(body[20:24])
+		if ctor != 0x05162463 {
+			t.Fatalf("DC%d expected Telegram resPQ constructor 0x05162463, got 0x%08x", dc, ctor)
+		}
+		if !bytes.Equal(body[24:40], nonce[:]) {
+			t.Fatalf("DC%d resPQ nonce mismatch!", dc)
+		}
+		curSt := br.Status()
+		t.Logf("LIVE TELEGRAM DC%d RES_PQ VERIFIED OK! RTT=%dms route=%q bytesUp=%d bytesDown=%d",
+			dc, time.Since(start).Milliseconds(), curSt.ActiveRoute, curSt.BytesUp, curSt.BytesDown)
+	}
+}
+
+func TestH2MTProtoPacketReadAndEncodeReply(t *testing.T) {
+	// Dummy identity cipher stream via same key/iv XOR pair
+	var key [32]byte
+	var iv [16]byte
+	blk, _ := aes.NewCipher(key[:])
+
+	// 1. Padded Intermediate (0xdd) unencrypted message (auth_key_id=0) + 12 bytes random padding -> strips padding cleanly!
+	plainUnenc := make([]byte, 40)
+	binary.LittleEndian.PutUint32(plainUnenc[16:20], 20)
+	binary.LittleEndian.PutUint32(plainUnenc[20:24], 0xbe7e8ef1)
+	paddedFrame := make([]byte, 4+40+12)
+	binary.LittleEndian.PutUint32(paddedFrame[:4], 52)
+	copy(paddedFrame[4:44], plainUnenc)
+	copy(paddedFrame[44:], []byte("RANDOMPAD123"))
+
+	encWire := make([]byte, len(paddedFrame))
+	cipher.NewCTR(blk, iv[:]).XORKeyStream(encWire, paddedFrame)
+	got, err := readMTProtoPacket(bytes.NewReader(encWire), cipher.NewCTR(blk, iv[:]), protoTagPadded)
+	if err != nil {
+		t.Fatalf("readMTProtoPacket unencrypted padded: %v", err)
+	}
+	if !bytes.Equal(got, plainUnenc) {
+		t.Fatalf("stripped unencrypted packet mismatch: got len %d want %d", len(got), len(plainUnenc))
+	}
+
+	// 2. Padded Intermediate (0xdd) encrypted MTProto 2.0 (auth_key_id != 0, 24 + 32 = 56 bytes) + 11 bytes random padding
+	plainEnc := make([]byte, 56)
+	binary.LittleEndian.PutUint64(plainEnc[0:8], 0x1122334455667788)
+	encFrame := make([]byte, 4+56+11)
+	binary.LittleEndian.PutUint32(encFrame[:4], 67)
+	copy(encFrame[4:60], plainEnc)
+	copy(encFrame[60:], []byte("12345678901"))
+
+	encWire2 := make([]byte, len(encFrame))
+	cipher.NewCTR(blk, iv[:]).XORKeyStream(encWire2, encFrame)
+	got2, err := readMTProtoPacket(bytes.NewReader(encWire2), cipher.NewCTR(blk, iv[:]), protoTagPadded)
+	if err != nil {
+		t.Fatalf("readMTProtoPacket encrypted padded: %v", err)
+	}
+	if !bytes.Equal(got2, plainEnc) {
+		t.Fatalf("stripped encrypted packet mismatch: got len %d want %d", len(got2), len(plainEnc))
+	}
+
+	// 3. encodeMTProtoReply round-trip across Abridged (0xef), Intermediate (0xee), Padded (0xdd)
+	for _, tag := range []uint32{protoTagAbridged, protoTagIntermediate, protoTagPadded} {
+		encoded, err := encodeMTProtoReply(plainEnc, tag)
+		if err != nil {
+			t.Fatalf("encodeMTProtoReply(0x%08x): %v", tag, err)
+		}
+		// Decode back via readMTProtoPacket using matching CTR pair
+		w := make([]byte, len(encoded))
+		cipher.NewCTR(blk, iv[:]).XORKeyStream(w, encoded)
+		back, err := readMTProtoPacket(bytes.NewReader(w), cipher.NewCTR(blk, iv[:]), tag)
+		if err != nil || !bytes.Equal(back, plainEnc) {
+			t.Fatalf("round-trip failed for 0x%08x: err=%v len=%d", tag, err, len(back))
+		}
+	}
+}
+
+func TestWSPoolPopAndClose(t *testing.T) {
+	wp := newWSPool()
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	w := &wsConn{conn: c1}
+
+	wp.mu.Lock()
+	wp.idle[4] = []pooledWS{{ws: w, route: "Cloudflare WS (test)", createdAt: time.Now()}}
+	wp.mu.Unlock()
+
+	gotWS, route, hit := wp.Pop(4)
+	if !hit || gotWS != w || route != "Cloudflare WS (test)" {
+		t.Fatalf("expected pool hit, got hit=%v route=%q", hit, route)
+	}
+	if _, _, hit2 := wp.Pop(4); hit2 {
+		t.Fatalf("expected empty pool on second pop")
+	}
+
+	// Stale socket (> wsPoolMaxAge) must be evicted and closed
+	c3, c4 := net.Pipe()
+	defer c4.Close()
+	wStale := &wsConn{conn: c3}
+	wp.mu.Lock()
+	wp.idle[2] = []pooledWS{{ws: wStale, route: "stale", createdAt: time.Now().Add(-2 * wsPoolMaxAge)}}
+	wp.mu.Unlock()
+	if _, _, hit3 := wp.Pop(2); hit3 || !wStale.IsClosed() {
+		t.Fatalf("expected stale socket evicted and closed (hit=%v closed=%v)", hit3, wStale.IsClosed())
+	}
+	wp.CloseAll()
+}
+
+func TestLiveH2MediaAndWSPoolThroughBridgeOptional(t *testing.T) {
+	if os.Getenv("KORDON_LIVE_TGBRIDGE") != "1" {
+		t.Skip("set KORDON_LIVE_TGBRIDGE=1 to run live HTTP/2 media & WS pool benchmark")
+	}
+
+	br := New(dns.NewResolver())
+	st, err := br.Start(Config{Enabled: true, Port: 14450})
+	if err != nil {
+		t.Fatalf("Bridge.Start: %v", err)
+	}
+	defer br.Stop()
+	sec16, _, _ := ParseSecret(st.Secret)
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(st.Port))
+
+	// 1. MEDIA DC-4 (photos/videos) MUST use HTTP/2 Media transport (POST /api) and handle 4 sequential padded packets cleanly!
+	cMedia, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial media DC-4: %v", err)
+	}
+	_ = cMedia.SetDeadline(time.Now().Add(15 * time.Second))
+	wireInit, encS, decS := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, -4)
+	_, _ = cMedia.Write(wireInit)
+	dr := &cipher.StreamReader{S: decS, R: cMedia}
+
+	mediaStart := time.Now()
+	for r := 0; r < 4; r++ {
+		var nonce [16]byte
+		_, _ = rand.Read(nonce[:])
+		// Include 8 bytes of random padding (real Telegram Desktop 0xdd padded intermediate!)
+		reqFrame := make([]byte, 4+40+8)
+		binary.LittleEndian.PutUint32(reqFrame[0:4], 48)
+		binary.LittleEndian.PutUint64(reqFrame[12:20], (uint64(time.Now().Unix())<<32)+uint64(r*4))
+		binary.LittleEndian.PutUint32(reqFrame[20:24], 20)
+		binary.LittleEndian.PutUint32(reqFrame[24:28], 0xbe7e8ef1)
+		copy(reqFrame[28:44], nonce[:])
+		_, _ = rand.Read(reqFrame[44:])
+		encReq := make([]byte, len(reqFrame))
+		encS.XORKeyStream(encReq, reqFrame)
+		if _, err := cMedia.Write(encReq); err != nil {
+			t.Fatalf("media write round %d: %v", r, err)
+		}
+		var lb [4]byte
+		if _, err := io.ReadFull(dr, lb[:]); err != nil {
+			t.Fatalf("media read len round %d: %v", r, err)
+		}
+		fl := binary.LittleEndian.Uint32(lb[:])
+		body := make([]byte, fl)
+		if _, err := io.ReadFull(dr, body); err != nil {
+			t.Fatalf("media read body round %d: %v", r, err)
+		}
+		if ctor := binary.LittleEndian.Uint32(body[20:24]); ctor != 0x05162463 || !bytes.Equal(body[24:40], nonce[:]) {
+			t.Fatalf("media DC-4 bad resPQ round %d: ctor=0x%08x", r, ctor)
+		}
+	}
+	cMedia.Close()
+	stMedia := br.Status()
+	t.Logf("LIVE H2 MEDIA DC-4 (4 padded packets): total=%dms route=%q", time.Since(mediaStart).Milliseconds(), stMedia.ActiveRoute)
+
+	// 2. CHAT DC+2: 1st conn warms WS pool, wait 1.5s, 2nd conn gets instant pre-warmed WS hit!
+	runChat := func() int64 {
+		t0 := time.Now()
+		c, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+		if err != nil {
+			t.Fatalf("dial chat DC+2: %v", err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		wInit, eS, dS := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, 2)
+		_, _ = c.Write(wInit)
+		var nonce [16]byte
+		_, _ = rand.Read(nonce[:])
+		req := make([]byte, 44)
+		binary.LittleEndian.PutUint32(req[0:4], 40)
+		binary.LittleEndian.PutUint64(req[12:20], (uint64(time.Now().Unix())<<32)&^3)
+		binary.LittleEndian.PutUint32(req[20:24], 20)
+		binary.LittleEndian.PutUint32(req[24:28], 0xbe7e8ef1)
+		copy(req[28:44], nonce[:])
+		enc := make([]byte, 44)
+		eS.XORKeyStream(enc, req)
+		_, _ = c.Write(enc)
+		dR := &cipher.StreamReader{S: dS, R: c}
+		var lb [4]byte
+		if _, err := io.ReadFull(dR, lb[:]); err != nil {
+			t.Fatalf("chat read len: %v", err)
+		}
+		body := make([]byte, binary.LittleEndian.Uint32(lb[:]))
+		if _, err := io.ReadFull(dR, body); err != nil {
+			t.Fatalf("chat read body: %v", err)
+		}
+		if ctor := binary.LittleEndian.Uint32(body[20:24]); ctor != 0x05162463 || !bytes.Equal(body[24:40], nonce[:]) {
+			t.Fatalf("chat DC+2 bad resPQ")
+		}
+		return time.Since(t0).Milliseconds()
+	}
+
+	coldMs := runChat()
+	time.Sleep(1500 * time.Millisecond) // allow lazy pool refill goroutine to warm 2 idle sockets
+	warmMs := runChat()
+	t.Logf("LIVE WS POOL DC+2: cold=%dms -> pre-warmed=%dms (speedup=%.1fx)", coldMs, warmMs, float64(coldMs)/float64(max(1, warmMs)))
+}
+
+func startMockH2MediaBridge(t *testing.T, timing h2TimingConfig, handler http.HandlerFunc) (net.Conn, *Bridge, cipher.Stream, cipher.Stream, func()) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+
+	br := New(nil)
+	br.h2.client = srv.Client()
+	br.h2.timing = timing
+
+	sec16, _, _ := ParseSecret(GenerateSecret())
+	wireInit, cltEnc, cltDec := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, -2)
+	parsed, ok := parseClientHandshake(wireInit, sec16)
+	if !ok {
+		t.Fatalf("parseClientHandshake failed")
+	}
+	relayInit, err := generateRelayInit(parsed.ProtoTag, -2)
+	if err != nil {
+		t.Fatalf("generateRelayInit: %v", err)
+	}
+	cctx, err := buildCryptoCtx(parsed.ClientPreIV, sec16, relayInit)
+	if err != nil {
+		t.Fatalf("buildCryptoCtx: %v", err)
+	}
+
+	clientSide, bridgeSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		br.bridgeH2Media(ctx, bridgeSide, srv.Listener.Addr().String(), "mock.test", cctx, parsed.ProtoTagUint)
+	}()
+
+	cleanup := func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = bridgeSide.Close()
+		<-done
+		srv.Close()
+	}
+	return clientSide, br, cltEnc, cltDec, cleanup
+}
+
+func makeEncryptedMTProtoPacket(authKeyID uint64, seq byte, payloadSize int) []byte {
+	// auth_key_id(8) + msg_key(16) + 16*k encrypted body
+	if payloadSize < 16 {
+		payloadSize = 16
+	}
+	payloadSize = ((payloadSize + 15) / 16) * 16
+	pkt := make([]byte, 24+payloadSize)
+	binary.LittleEndian.PutUint64(pkt[0:8], authKeyID)
+	pkt[8] = seq
+	for i := 24; i < len(pkt); i++ {
+		pkt[i] = seq
+	}
+	return pkt
+}
+
+func writePaddedFrame(t *testing.T, w io.Writer, enc cipher.Stream, rawBody []byte) {
+	t.Helper()
+	frame := make([]byte, 4+len(rawBody)+5) // 5 bytes random padding (real 0xdd client)
+	binary.LittleEndian.PutUint32(frame[:4], uint32(len(rawBody)+5))
+	copy(frame[4:4+len(rawBody)], rawBody)
+	copy(frame[4+len(rawBody):], []byte("PAD12"))
+	enc.XORKeyStream(frame, frame)
+	if _, err := w.Write(frame); err != nil {
+		t.Fatalf("writePaddedFrame: %v", err)
+	}
+}
+
+func readPaddedReply(t *testing.T, r io.Reader, dec cipher.Stream) []byte {
+	t.Helper()
+	var lb [4]byte
+	if _, err := io.ReadFull(r, lb[:]); err != nil {
+		t.Fatalf("readPaddedReply len: %v", err)
+	}
+	dec.XORKeyStream(lb[:], lb[:])
+	n := int(binary.LittleEndian.Uint32(lb[:]) & 0x7FFFFFFF)
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		t.Fatalf("readPaddedReply body (%d bytes): %v", n, err)
+	}
+	dec.XORKeyStream(buf, buf)
+	// Strip 0..3 random reply padding bytes to raw 4-byte aligned MTProto payload
+	return buf[:(len(buf)/4)*4]
+}
+
+func TestH2MediaReplayDrainsServerQueueImmediately(t *testing.T) {
+	// Simulates real Telegram /api behavior:
+	//   POST #1 (original upload.getFile) -> server replies with small 40B msgs_ack while photo sits in server queue!
+	//   POST #2 (automatic 0ms replay poll) -> server flushes the queued 64KB photo chunk!
+	var hits atomic.Int32
+	ackReply := makeEncryptedMTProtoPacket(0xAABBCCDD11223344, 0x01, 16)
+	photoChunk := makeEncryptedMTProtoPacket(0xAABBCCDD11223344, 0x02, 65536)
+
+	timing := h2TimingConfig{
+		requestTimeout:     5 * time.Second,
+		replayIdleWait:     80 * time.Millisecond,
+		replayOverdue:      200 * time.Millisecond,
+		replayCheckTick:    20 * time.Millisecond,
+		replayMaxAge:       5 * time.Second,
+		replaySlotRotate:   500 * time.Millisecond,
+		replayRetryBackoff: 120 * time.Millisecond,
+	}
+
+	client, br, enc, dec, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		switch hits.Add(1) {
+		case 1:
+			_, _ = w.Write(ackReply)
+		case 2:
+			_, _ = w.Write(photoChunk)
+		default:
+			// Queue now empty -> return 0 bytes
+			w.WriteHeader(http.StatusOK)
+		}
+	})
+	defer cleanup()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	start := time.Now()
+	reqPkt := makeEncryptedMTProtoPacket(0xAABBCCDD11223344, 0x10, 32)
+	writePaddedFrame(t, client, enc, reqPkt)
+
+	got1 := readPaddedReply(t, client, dec)
+	if !bytes.Equal(got1, ackReply) {
+		t.Fatalf("reply #1 mismatch: got len %d want %d", len(got1), len(ackReply))
+	}
+	// WITHOUT sending a second client request, the replay loop MUST automatically flush photoChunk!
+	got2 := readPaddedReply(t, client, dec)
+	elapsed := time.Since(start)
+	if !bytes.Equal(got2, photoChunk) {
+		t.Fatalf("reply #2 (queued photo chunk) mismatch: got len %d want %d", len(got2), len(photoChunk))
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("expected immediate 0ms queue drain, took %dms", elapsed.Milliseconds())
+	}
+	if br.h2.replays.Load() < 1 {
+		t.Fatalf("expected >=1 replay recorded, got %d", br.h2.replays.Load())
+	}
+}
+
+func TestH2MediaOverdueHeaderHedgeReplay(t *testing.T) {
+	// Simulates a single POST /api hanging before response headers (slow CF/TG backend worker):
+	//   POST #1 blocks until cancelled
+	//   POST #2 (overdue hedge replay after 120ms) returns the 32KB chunk immediately!
+	var hits atomic.Int32
+	chunk := makeEncryptedMTProtoPacket(0x5566778899AABBCC, 0x09, 32768)
+
+	timing := h2TimingConfig{
+		requestTimeout:     10 * time.Second,
+		replayIdleWait:     100 * time.Millisecond,
+		replayOverdue:      120 * time.Millisecond,
+		replayCheckTick:    20 * time.Millisecond,
+		replayMaxAge:       5 * time.Second,
+		replaySlotRotate:   500 * time.Millisecond,
+		replayRetryBackoff: 150 * time.Millisecond,
+	}
+
+	client, br, enc, dec, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if hits.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(chunk)
+	})
+	defer cleanup()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	start := time.Now()
+	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x5566778899AABBCC, 0x20, 32))
+	got := readPaddedReply(t, client, dec)
+	elapsed := time.Since(start)
+	if !bytes.Equal(got, chunk) {
+		t.Fatalf("overdue hedge reply mismatch: got len %d want %d", len(got), len(chunk))
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("overdue hedge took too long (%dms); expected fast replay after 120ms", elapsed.Milliseconds())
+	}
+	if br.h2.replays.Load() < 1 {
+		t.Fatalf("expected >=1 overdue hedge replay, got %d", br.h2.replays.Load())
+	}
+}
+
+func TestH2MediaTransportErrorForwardedCleanly(t *testing.T) {
+	timing := defaultH2Timing()
+	client, _, enc, dec, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusTooManyRequests) // HTTP 429 -> must send MTProto int32(-429)
+	})
+	defer cleanup()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+
+	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x1111222233334444, 0x30, 32))
+	got := readPaddedReply(t, client, dec)
+	if len(got) != 4 {
+		t.Fatalf("expected 4-byte transport error frame, got %d bytes", len(got))
+	}
+	code := int32(binary.LittleEndian.Uint32(got))
+	if code != -429 {
+		t.Fatalf("expected MTProto transport error -429, got %d", code)
+	}
+}
+
+func TestTLSConfigsPinClassicX25519(t *testing.T) {
+	cfg := tgBridgeTLSConfig("kws2.pclead.co.uk", []string{"h2", "http/1.1"})
+	if len(cfg.CurvePreferences) == 0 || cfg.CurvePreferences[0] != tls.X25519 {
+		t.Fatalf("expected classic tls.X25519 first to disable Go 1.24 PQ 2-packet ClientHello, got %v", cfg.CurvePreferences)
+	}
+	if cfg.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("expected MinVersion TLS 1.2")
+	}
+}
+
+func TestH2MediaMultiChunkAlbumDrainsWithoutBackoff(t *testing.T) {
+	// Proves 4 queued 32KB chunks drain back-to-back in <150ms even when retry backoff is 2s,
+	// because large (>4KB) new media chunks clear backoff while empty/small replies stop cleanly.
+	var hits atomic.Int32
+	chunks := [][]byte{
+		makeEncryptedMTProtoPacket(0xCAFEBABE11223344, 0x01, 32768),
+		makeEncryptedMTProtoPacket(0xCAFEBABE11223344, 0x02, 32768),
+		makeEncryptedMTProtoPacket(0xCAFEBABE11223344, 0x03, 32768),
+		makeEncryptedMTProtoPacket(0xCAFEBABE11223344, 0x04, 32768),
+	}
+	timing := h2TimingConfig{
+		requestTimeout:     5 * time.Second,
+		replayIdleWait:     1000 * time.Millisecond,
+		replayOverdue:      3000 * time.Millisecond,
+		replayCheckTick:    50 * time.Millisecond,
+		replayMaxAge:       10 * time.Second,
+		replaySlotRotate:   5 * time.Second,
+		replayRetryBackoff: 2000 * time.Millisecond,
+	}
+
+	client, _, enc, dec, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		idx := int(hits.Add(1)) - 1
+		if idx < len(chunks) {
+			_, _ = w.Write(chunks[idx])
+			return
+		}
+		w.WriteHeader(http.StatusOK) // queue drained
+	})
+	defer cleanup()
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	start := time.Now()
+	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0xCAFEBABE11223344, 0xAA, 32))
+	for i, want := range chunks {
+		got := readPaddedReply(t, client, dec)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("chunk #%d mismatch: got len %d want %d", i+1, len(got), len(want))
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
+		t.Fatalf("expected 4 queued chunks to drain without 2s backoff stalls, took %dms", elapsed.Milliseconds())
+	}
+}
+
+func TestH2PostPacketRetriesOnceOnStaleReusedConn(t *testing.T) {
+	var reqCount atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := reqCount.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		if n == 2 {
+			// Simulate Cloudflare/NAT abruptly dropping an idle reused HTTP/2/TCP connection mid-response.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte{0x01, 0x02, 0x03, 0x04})
+	}))
+	defer srv.Close()
+
+	h2c := &h2MediaClient{
+		client: srv.Client(),
+		timing: defaultH2Timing(),
+	}
+	// Request #1 warms the keep-alive connection.
+	host := strings.TrimPrefix(srv.URL, "https://")
+	if got, err := h2c.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, nil, nil); err != nil || len(got) != 4 {
+		t.Fatalf("warm postPacket failed: err=%v len=%d", err, len(got))
+	}
+	// Request #2 reuses the warm connection, gets abruptly closed by server, and MUST transparently retry once!
+	if got, err := h2c.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, nil, nil); err != nil || len(got) != 4 {
+		t.Fatalf("expected transparent 1-retry on stale reused conn to succeed: err=%v len=%d", err, len(got))
+	}
+	if reqCount.Load() != 3 {
+		t.Fatalf("expected 3 total HTTP requests (warm + dropped reused + fresh retry), got %d", reqCount.Load())
+	}
+}
+
+func TestWSFragmentedPayloadOverMaxRejected(t *testing.T) {
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	w := &wsConn{conn: c1, br: bufio.NewReader(c1)}
+
+	go func() {
+		// Frame 1: non-FIN binary with wsMaxPayload bytes
+		var hdr [10]byte
+		hdr[0] = wsOpBinary // FIN=0
+		hdr[1] = 127
+		binary.BigEndian.PutUint64(hdr[2:10], wsMaxPayload)
+		_, _ = c2.Write(hdr[:])
+		chunk := make([]byte, 64*1024)
+		for rem := uint64(wsMaxPayload); rem > 0; {
+			n := uint64(len(chunk))
+			if rem < n {
+				n = rem
+			}
+			if _, err := c2.Write(chunk[:n]); err != nil {
+				return
+			}
+			rem -= n
+		}
+		// Frame 2: FIN continuation frame with 1 extra byte -> total wsMaxPayload+1 must be rejected!
+		_, _ = c2.Write([]byte{0x80 | wsOpCont, 1, 0xAA})
+	}()
+
+	if _, err := w.RecvBinary(); err == nil || !strings.Contains(err.Error(), "fragmented") {
+		t.Fatalf("expected fragmented payload overflow error, got %v", err)
+	}
+}
+
+func TestBridgeSetConfigWhileStopped(t *testing.T) {
+	br := New(nil)
+	sec := GenerateSecret()
+	br.SetConfig(Config{
+		Enabled:      false,
+		Port:         1449,
+		Secret:       sec,
+		CustomWorker: "https://my-worker.workers.dev/",
+		LANEnabled:   true,
+	})
+	st := br.Status()
+	if st.Running {
+		t.Fatalf("expected stopped bridge")
+	}
+	if !st.LANEnabled || st.CustomWorker != "my-worker.workers.dev" || st.Secret != sec || st.Port != 1449 {
+		t.Fatalf("SetConfig while stopped did not persist cleanly into Status(): %+v", st)
+	}
+}

@@ -30,6 +30,60 @@ func IsCloudflareIP(ip net.IP) bool {
 	return false
 }
 
+// translateArgForRouter replaces Kordon-only custom blobs and Lua helpers with stock nfqws2 built-ins.
+func translateArgForRouter(arg string) (string, bool) {
+	if strings.HasPrefix(arg, "--lua-desync=tls_client_hello_clone:") {
+		return "", false
+	}
+	out := arg
+	replacements := [][2]string{
+		{"blob=zero4", "blob=0x00000000"},
+		{"blob=tls_sochi_park", "blob=fake_default_tls"},
+		{"blob=tls_sferum", "blob=fake_default_tls"},
+		{"blob=tls_google3", "blob=fake_default_tls"},
+		{"blob=tls_google2", "blob=fake_default_tls"},
+		{"blob=tls_google", "blob=fake_default_tls"},
+		{"blob=tls_4pda", "blob=fake_default_tls"},
+		{"blob=kclone", "blob=fake_default_tls"},
+		{"seqovl_pattern=tls_google3", "seqovl_pattern=fake_default_tls"},
+		{"seqovl_pattern=tls_google2", "seqovl_pattern=fake_default_tls"},
+		{"seqovl_pattern=tls_google", "seqovl_pattern=fake_default_tls"},
+		{"seqovl_pattern=tls_sferum", "seqovl_pattern=fake_default_tls"},
+		{"seqovl_pattern=tls_4pda", "seqovl_pattern=fake_default_tls"},
+		{"blob=stun2", "blob=fake_default_quic"},
+		{"blob=stun", "blob=fake_default_quic"},
+	}
+	for _, r := range replacements {
+		out = strings.ReplaceAll(out, r[0], r[1])
+	}
+	return out, true
+}
+
+func writeRouterSpecArgs(b *strings.Builder, preArgs, httpArgs, mainArgs []string) {
+	if len(preArgs) > 0 {
+		b.WriteString("--payload=empty\n")
+		for _, arg := range preArgs {
+			if tr, ok := translateArgForRouter(arg); ok {
+				b.WriteString(tr + "\n")
+			}
+		}
+	}
+	if len(httpArgs) > 0 {
+		b.WriteString("--payload=http_req\n")
+		for _, arg := range httpArgs {
+			if tr, ok := translateArgForRouter(arg); ok {
+				b.WriteString(tr + "\n")
+			}
+		}
+	}
+	b.WriteString("--payload=tls_client_hello\n")
+	for _, arg := range mainArgs {
+		if tr, ok := translateArgForRouter(arg); ok {
+			b.WriteString(tr + "\n")
+		}
+	}
+}
+
 // BuildRouterExport translates Kordon's synthesized Windows winws2 Profile into a clean Linux nfqws2
 // NFQWS2_OPT configuration compatible with OpenWrt and Keenetic (Entware) zapret2 installations.
 func BuildRouterExport(p Profile) RouterExport {
@@ -65,19 +119,13 @@ func BuildRouterExport(p Profile) RouterExport {
 	b.WriteString("# 2. Discord (чаты, аватарки, файлы)\n")
 	b.WriteString("--filter-tcp=443,2053,2083,2087,2096,8443\n")
 	b.WriteString("--hostlist-domains=discord.com,discord.gg,discordapp.com,discordapp.net,discord.media,discordcdn.com\n")
-	b.WriteString("--payload=tls_client_hello\n")
-	for _, arg := range dcSpec.TLSArgs {
-		b.WriteString(arg + "\n")
-	}
+	writeRouterSpecArgs(&b, dcSpec.PreArgs, dcSpec.HTTPArgs, dcSpec.TLSArgs)
 	b.WriteString("--new\n")
 
 	// 3. YouTube & GoogleVideo
 	b.WriteString("# 3. YouTube / GoogleVideo\n")
 	b.WriteString("--filter-tcp=443 --hostlist-domains=youtube.com,googlevideo.com,ytimg.com,youtu.be,ggpht.com\n")
-	b.WriteString("--payload=tls_client_hello\n")
-	for _, arg := range ytSpec.YTArgs {
-		b.WriteString(arg + "\n")
-	}
+	writeRouterSpecArgs(&b, ytSpec.PreArgs, ytSpec.HTTPArgs, ytSpec.YTArgs)
 	b.WriteString("--new\n")
 
 	// 4. QUIC -> TCP instant fallback for Instagram / X / Discord / AI
@@ -89,19 +137,13 @@ func BuildRouterExport(p Profile) RouterExport {
 	// 5. Cloudflare CDN (16-20 KB zone)
 	b.WriteString("# 5. Cloudflare CDN (X.com, 16-20 КБ)\n")
 	b.WriteString("--filter-tcp=80,443,2053,2083,2087,2096,8443 --hostlist-domains=x.com,twitter.com,cloudflare.com,cdnjs.cloudflare.com\n")
-	b.WriteString("--payload=tls_client_hello\n")
-	for _, arg := range cfSpec.TLSArgs {
-		b.WriteString(arg + "\n")
-	}
+	writeRouterSpecArgs(&b, cfSpec.PreArgs, cfSpec.HTTPArgs, cfSpec.TLSArgs)
 	b.WriteString("--new\n")
 
 	// 6. General foreign HTTPS
 	b.WriteString("# 6. Остальные заблокированные сайты (Instagram, Wintun и др.)\n")
 	b.WriteString("--filter-tcp=80,443,8443 --hostlist-exclude-domains=ru,su,xn--p1ai,vk.com,yandex.net,yastatic.net,steamcontent.com,steampipe.akamaized.net\n")
-	b.WriteString("--payload=tls_client_hello\n")
-	for _, arg := range genSpec.TLSArgs {
-		b.WriteString(arg + "\n")
-	}
+	writeRouterSpecArgs(&b, genSpec.PreArgs, genSpec.HTTPArgs, genSpec.TLSArgs)
 	b.WriteString("\"\n")
 
 	summary := fmt.Sprintf("Экспорт nfqws2 (OpenWrt / Keenetic): YT=%s · Discord=%s · CF=%s · General=%s",

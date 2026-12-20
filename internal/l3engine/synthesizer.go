@@ -74,7 +74,7 @@ var DefaultHealthTargets = []HealthTarget{
 	{Class: ClassCloudflare, Name: "Cloudflare Edge", Host: "www.cloudflare.com", Port: 443, Path: "/"},
 	{Class: ClassCloudflare, Name: "X / Twitter (>24KB)", Host: "x.com", Port: 443, Path: "/home", Check32K: true},
 
-	{Class: ClassGames, Name: "Epic Games Web", Host: "www.epicgames.com", Port: 443, Path: "/robots.txt"},
+	{Class: ClassGames, Name: "Epic Games Store (>24KB)", Host: "store.epicgames.com", Port: 443, Path: "/", Check32K: true},
 	{Class: ClassGames, Name: "Epic Store Covers (CDN)", Host: "cdn1.epicgames.com", Port: 443, Path: "/"},
 	{Class: ClassGames, Name: "Fortnite Matchmaking", Host: "account-public-service-prod.ol.epicgames.com", Port: 443, Path: "/"},
 
@@ -167,6 +167,10 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 		s.mu.Unlock()
 	}()
 
+	if s.Manager.Status().PausedAntiCheat {
+		return nil, fmt.Errorf("синтез отменён: активна пауза античита")
+	}
+
 	startAll := time.Now()
 	baseProfile := s.Manager.Profile()
 	matrix := map[ServiceClass][]ClassScore{
@@ -201,6 +205,12 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 			return nil, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.Manager.Status().PausedAntiCheat {
+		return nil, fmt.Errorf("синтез отменён: активна пауза античита")
+	}
 
 	// Select Top-3 winners per class for live circular self-healing!
 	ytTop := pickTopForClass(ClassYouTube, matrix[ClassYouTube], baseProfile.YouTubeStrategy, 3)
@@ -209,28 +219,43 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 	gmTop := pickTopForClass(ClassGames, matrix[ClassGames], baseProfile.GamesStrategy, 3)
 	genTop := pickTopForClass(ClassGeneral, matrix[ClassGeneral], baseProfile.GeneralStrategy, 3)
 
-	best := baseProfile
-	best.YouTubeStrategy = ytTop[0]
-	best.DiscordStrategy = dcTop[0]
-	best.CloudflareStrategy = cfTop[0]
-	best.GamesStrategy = gmTop[0]
-	best.GeneralStrategy = genTop[0]
-	best.FallbackStrategies = map[ServiceClass][]string{
+	fallbacks := map[ServiceClass][]string{
 		ClassYouTube:    ytTop,
 		ClassDiscord:    dcTop,
 		ClassCloudflare: cfTop,
 		ClassGeneral:    genTop,
 	}
+	if gmTop[0] != "direct_none" {
+		gmFallbacks := make([]string, 0, len(gmTop))
+		for _, id := range gmTop {
+			if id != "direct_none" {
+				gmFallbacks = append(gmFallbacks, id)
+			}
+		}
+		if len(gmFallbacks) > 0 {
+			fallbacks[ClassGames] = gmFallbacks
+		}
+	}
+
+	// Re-fetch current profile so concurrent user toggles/exclusions made during synthesis are preserved.
+	cur := s.Manager.Profile()
+	best := cur.Clone()
+	best.YouTubeStrategy = ytTop[0]
+	best.DiscordStrategy = dcTop[0]
+	best.CloudflareStrategy = cfTop[0]
+	best.GamesStrategy = gmTop[0]
+	best.GeneralStrategy = genTop[0]
+	best.FallbackStrategies = fallbacks
 	best.SynthVersion = CurrentSynthVersion
 	best.LastSynthesized = time.Now()
 
 	s.setProgressStep(len(Catalog), len(Catalog), "Применение лучшей конфигурации...")
-	if s.Manager.Status().Running && !winwsProfileChanged(baseProfile, best) {
+	if s.Manager.Status().Running && !winwsProfileChanged(cur, best) {
 		if err := SaveProfile(s.Manager.ProfilePath, best); err != nil {
 			return nil, err
 		}
 		s.Manager.mu.Lock()
-		s.Manager.profile = best
+		s.Manager.profile = best.Clone()
 		s.Manager.mu.Unlock()
 	} else {
 		if err := s.Manager.ApplyProfileAndEnsureRunning(best); err != nil {
@@ -312,7 +337,7 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 
 	results := make([]map[ServiceClass]ClassScore, len(Catalog))
 	var completed atomic.Int32
-	sem := make(chan struct{}, 16)
+	sem := make(chan struct{}, 32)
 	var wg sync.WaitGroup
 
 	for _, job := range jobs {
@@ -320,23 +345,32 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 		go func(j stratJob) {
 			defer wg.Done()
 			var slotCounter uint32 = uint32(time.Now().UnixNano() % ProbePortStride)
+			var jobFails atomic.Int32
 			r1 := make([]HealthResult, len(j.targets))
 			r2 := make([]HealthResult, len(j.targets))
 
 			var twg sync.WaitGroup
+			allowRetryDirect := j.spec.ID == "direct_none"
+			shouldRetry := func(cls ServiceClass) bool {
+				if allowRetryDirect {
+					return true
+				}
+				// Skip slow retries once a strategy already failed 4+ probes; keep retry accuracy on healthy ones.
+				return jobFails.Add(1) <= 3 && (cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare)
+			}
 			for tIdx, tgt := range j.targets {
 				twg.Add(2)
 				go func(idx int, t HealthTarget) {
 					defer twg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					r1[idx] = s.probeOneFromSlot(ctx, t, j.slot, &slotCounter)
+					r1[idx] = s.probeOneFromSlotCond(ctx, t, j.slot, &slotCounter, shouldRetry)
 				}(tIdx, tgt)
 				go func(idx int, t HealthTarget) {
 					defer twg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					r2[idx] = s.probeOneFromSlot(ctx, t, j.slot, &slotCounter)
+					r2[idx] = s.probeOneFromSlotCond(ctx, t, j.slot, &slotCounter, shouldRetry)
 				}(tIdx, tgt)
 			}
 			twg.Wait()
@@ -379,8 +413,9 @@ func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Prof
 		if spec.ID == "direct_none" {
 			s.setProgressStep(len(Catalog)-1, len(Catalog), "Проверка прямого доступа для игр...")
 			s.Manager.StopWinwsOnly()
-			r1 := s.probeTargets(ctx, filterTargets(DefaultHealthTargets, ClassGames))
-			r2 := s.probeTargets(ctx, filterTargets(DefaultHealthTargets, ClassGames))
+			gameTargets := filterTargets(DefaultHealthTargets, ClassGames)
+			r1 := s.probeTargetsWithRetry(ctx, gameTargets, true)
+			r2 := s.probeTargetsWithRetry(ctx, gameTargets, true)
 			matrix[ClassGames] = append(matrix[ClassGames], scoreClassPair(ClassGames, spec.ID, r1, r2, true))
 			continue
 		}
@@ -636,9 +671,13 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 }
 
 func (s *Synthesizer) probeTargets(ctx context.Context, targets []HealthTarget) []HealthResult {
+	return s.probeTargetsWithRetry(ctx, targets, false)
+}
+
+func (s *Synthesizer) probeTargetsWithRetry(ctx context.Context, targets []HealthTarget, forceRetry bool) []HealthResult {
 	out := make([]HealthResult, len(targets))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 10)
+	sem := make(chan struct{}, 15)
 
 	for i, t := range targets {
 		wg.Add(1)
@@ -646,7 +685,7 @@ func (s *Synthesizer) probeTargets(ctx context.Context, targets []HealthTarget) 
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[idx] = s.probeOneFromSlot(ctx, tgt, -1, nil)
+			out[idx] = s.probeOneFromSlotWithRetry(ctx, tgt, -1, nil, forceRetry)
 		}(i, t)
 	}
 	wg.Wait()
@@ -658,13 +697,23 @@ func (s *Synthesizer) probeOne(ctx context.Context, t HealthTarget) HealthResult
 }
 
 func (s *Synthesizer) probeOneFromSlot(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32) HealthResult {
+	return s.probeOneFromSlotWithRetry(ctx, t, slot, slotCounter, false)
+}
+
+func (s *Synthesizer) probeOneFromSlotWithRetry(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32, forceRetry bool) HealthResult {
+	return s.probeOneFromSlotCond(ctx, t, slot, slotCounter, func(cls ServiceClass) bool {
+		return forceRetry || cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare
+	})
+}
+
+func (s *Synthesizer) probeOneFromSlotCond(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32, shouldRetry func(ServiceClass) bool) HealthResult {
 	var last HealthResult
 	for attempt := 0; attempt < 2; attempt++ {
 		last = s.probeAttempt(ctx, t, slot, slotCounter)
 		if last.OK {
 			return last
 		}
-		if attempt == 0 && (t.Class == ClassYouTube || t.Class == ClassDiscord || t.Class == ClassCloudflare) {
+		if attempt == 0 && shouldRetry != nil && shouldRetry(t.Class) {
 			time.Sleep(220 * time.Millisecond)
 			continue
 		}
@@ -847,6 +896,10 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 		return nil, fmt.Errorf("сейчас уже выполняется подбор стратегий — дождитесь окончания")
 	}
 	defer s.running.Store(false)
+
+	if s.Manager.Status().PausedAntiCheat {
+		return nil, fmt.Errorf("тест стратегий недоступен: активна пауза античита")
+	}
 
 	startAll := time.Now()
 	dnsRes, err := s.Resolver.Resolve(ctx, host, false)

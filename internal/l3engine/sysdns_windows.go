@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,12 +54,17 @@ type primaryAdapterInfo struct {
 func EnableLocalDNS(backupPath string) (*DNSBackup, error) {
 	ps := `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric | Select-Object -First 1
+$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
 if (-not $rt) { exit 1 }
 $idx = [int]$rt.InterfaceIndex
 $alias = [string]$rt.InterfaceAlias
-$v4 = ((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses) -join ','
-$v6 = ((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses) -join ','
+$guid = (Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue).InterfaceGuid
+$v4 = ''
+$v6 = ''
+if ($guid) {
+    $v4 = [string](Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid" -Name 'NameServer' -ErrorAction SilentlyContinue).NameServer
+    $v6 = [string](Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$guid" -Name 'NameServer' -ErrorAction SilentlyContinue).NameServer
+}
 [PSCustomObject]@{index=$idx; alias=$alias; v4=$v4; v6=$v6} | ConvertTo-Json -Compress
 `
 	cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
@@ -94,19 +100,20 @@ $v6 = ((Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv6 -Err
 	}
 
 	if backup == nil {
+		splitServers := func(raw string) []string {
+			return strings.FieldsFunc(raw, func(r rune) bool {
+				return r == ',' || r == ' ' || r == '\t' || r == ';'
+			})
+		}
 		var prevV4, prevV6 []string
-		if strings.TrimSpace(info.V4) != "" {
-			for _, ip := range strings.Split(info.V4, ",") {
-				if ip = strings.TrimSpace(ip); ip != "" && ip != "127.0.0.1" {
-					prevV4 = append(prevV4, ip)
-				}
+		for _, ip := range splitServers(info.V4) {
+			if ip = strings.TrimSpace(ip); ip != "" && ip != "127.0.0.1" && net.ParseIP(ip) != nil {
+				prevV4 = append(prevV4, ip)
 			}
 		}
-		if strings.TrimSpace(info.V6) != "" {
-			for _, ip := range strings.Split(info.V6, ",") {
-				if ip = strings.TrimSpace(ip); ip != "" && ip != "::1" && !strings.HasPrefix(strings.ToLower(ip), "fec0:") {
-					prevV6 = append(prevV6, ip)
-				}
+		for _, ip := range splitServers(info.V6) {
+			if ip = strings.TrimSpace(ip); ip != "" && ip != "::1" && !strings.HasPrefix(strings.ToLower(ip), "fec0:") && net.ParseIP(ip) != nil {
+				prevV6 = append(prevV6, ip)
 			}
 		}
 		backup = &DNSBackup{
@@ -166,6 +173,15 @@ func (b *DNSBackup) Restore() {
 	if b == nil || (b.InterfaceAlias == "" && b.InterfaceIndex <= 0) {
 		return
 	}
+	formatPSServers := func(servers []string) string {
+		var quoted []string
+		for _, s := range servers {
+			if ip := net.ParseIP(strings.TrimSpace(s)); ip != nil {
+				quoted = append(quoted, "'"+ip.String()+"'")
+			}
+		}
+		return strings.Join(quoted, ",")
+	}
 	target := b.netshTarget()
 	if len(b.PrevIPv4Servers) == 0 {
 		cmd := exec.Command("netsh", "interface", "ipv4", "set", "dns", "name="+target, "source=dhcp")
@@ -179,11 +195,21 @@ func (b *DNSBackup) Restore() {
 	} else {
 		cmd := exec.Command("netsh", "interface", "ipv4", "set", "dns", "name="+target, "source=static", "addr="+b.PrevIPv4Servers[0], "validate=no")
 		hideWindow(cmd)
-		_ = cmd.Run()
+		v4Err := cmd.Run()
 		for i := 1; i < len(b.PrevIPv4Servers); i++ {
 			add := exec.Command("netsh", "interface", "ipv4", "add", "dns", "name="+target, "addr="+b.PrevIPv4Servers[i], fmt.Sprintf("index=%d", i+1), "validate=no")
 			hideWindow(add)
-			_ = add.Run()
+			if err := add.Run(); err != nil && v4Err == nil {
+				v4Err = err
+			}
+		}
+		if v4Err != nil && b.InterfaceIndex > 0 {
+			if list := formatPSServers(b.PrevIPv4Servers); list != "" {
+				fb := exec.Command("powershell", "-NoProfile", "-Command",
+					fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @(%s)", b.InterfaceIndex, list))
+				hideWindow(fb)
+				_ = fb.Run()
+			}
 		}
 	}
 
@@ -191,15 +217,30 @@ func (b *DNSBackup) Restore() {
 		if len(b.PrevIPv6Servers) == 0 {
 			cmd := exec.Command("netsh", "interface", "ipv6", "set", "dns", "name="+target, "source=dhcp")
 			hideWindow(cmd)
-			_ = cmd.Run()
+			if err := cmd.Run(); err != nil && b.InterfaceIndex > 0 {
+				fb := exec.Command("powershell", "-NoProfile", "-Command",
+					fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ResetServerAddresses", b.InterfaceIndex))
+				hideWindow(fb)
+				_ = fb.Run()
+			}
 		} else {
 			cmd := exec.Command("netsh", "interface", "ipv6", "set", "dns", "name="+target, "source=static", "addr="+b.PrevIPv6Servers[0], "validate=no")
 			hideWindow(cmd)
-			_ = cmd.Run()
+			v6Err := cmd.Run()
 			for i := 1; i < len(b.PrevIPv6Servers); i++ {
 				add := exec.Command("netsh", "interface", "ipv6", "add", "dns", "name="+target, "addr="+b.PrevIPv6Servers[i], fmt.Sprintf("index=%d", i+1), "validate=no")
 				hideWindow(add)
-				_ = add.Run()
+				if err := add.Run(); err != nil && v6Err == nil {
+					v6Err = err
+				}
+			}
+			if v6Err != nil && b.InterfaceIndex > 0 {
+				if list := formatPSServers(b.PrevIPv6Servers); list != "" {
+					fb := exec.Command("powershell", "-NoProfile", "-Command",
+						fmt.Sprintf("Set-DnsClientServerAddress -InterfaceIndex %d -ServerAddresses @(%s)", b.InterfaceIndex, list))
+					hideWindow(fb)
+					_ = fb.Run()
+				}
 			}
 		}
 	}
@@ -220,7 +261,7 @@ func RestoreSavedDNS(backupPath string) error {
 	// Fallback: detect primary adapter and reset to DHCP if stuck on 127.0.0.1
 	ps := `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object RouteMetric | Select-Object -First 1
+$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
 if ($rt) { [PSCustomObject]@{index=[int]$rt.InterfaceIndex; alias=[string]$rt.InterfaceAlias} | ConvertTo-Json -Compress }
 `
 	cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
@@ -264,18 +305,39 @@ func flushWindowsDNS() {
 }
 
 func saveDNSBackup(path string, b *DNSBackup) error {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	raw, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "kordon-dns-backup-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func loadDNSBackup(path string) (*DNSBackup, error) {

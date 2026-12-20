@@ -38,8 +38,8 @@ try {
     & $goExe vet ./...
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[4/5] Running unit tests..." -ForegroundColor Cyan
-    & $goExe test -v ./...
+    Write-Host "[4/5] Running unit tests with race detector..." -ForegroundColor Cyan
+    & $goExe test -race -count=1 ./...
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "[5/5] Building standalone Kordon.exe (-H=windowsgui, embedded engine + UI + icon + UAC)..." -ForegroundColor Cyan

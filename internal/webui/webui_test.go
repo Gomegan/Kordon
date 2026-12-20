@@ -1,11 +1,16 @@
 package webui
 
 import (
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"kordon/internal/l3engine"
+	"kordon/internal/tgbridge"
 )
 
 func TestSecurityMiddlewareBlocksCSRFAndDNSRebinding(t *testing.T) {
@@ -99,6 +104,7 @@ func TestEmbeddedUIMatchesBackendJSONContracts(t *testing.T) {
 		"p.host", "p.ping_ms", "p.tg_link", "p.fake_tls", "s.ping_ms",
 		"/api/vpns/stop", "/api/site/probe", "/api/ecmp/reprobe", "/api/export/router", "disable_nodriver_fallback",
 		"st.update", "updateDialog", "uninstallDialog", "/api/update/apply", "res.relaunching",
+		"/api/tgbridge/config", "/api/yt/probe", "/api/yt/clusters", "add_exclude_app", "pin_strategy", "unpin_strategy", "st.tg_bridge",
 	} {
 		if !strings.Contains(html, mustContain) {
 			t.Errorf("ui/index.html missing expected backend JSON/API contract %q", mustContain)
@@ -131,5 +137,73 @@ func TestListenWithFallbackBypassesBusyPort(t *testing.T) {
 	}
 	if !strings.HasPrefix(boundAddr, "127.0.0.1:") {
 		t.Fatalf("expected 127.0.0.1 loopback address, got %q", boundAddr)
+	}
+}
+
+func TestV110APIEndpointsTGBridgePinningAppsAndYTClusters(t *testing.T) {
+	dir := t.TempDir()
+	mgr := l3engine.NewManager(dir, filepath.Join(dir, "profile.json"))
+	br := tgbridge.New(nil)
+	defer br.Stop()
+
+	var savedProf l3engine.Profile
+	srv := &Server{
+		Manager:  mgr,
+		TGBridge: br,
+		OnProfileSaved: func(p l3engine.Profile) {
+			savedProf = p
+		},
+	}
+
+	// 1. Exclude app via /api/site/action
+	rec := httptest.NewRecorder()
+	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"C:\\Steam\\Steam.exe","action":"add_exclude_app"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("add_exclude_app HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(savedProf.ExcludeApps) != 1 || savedProf.ExcludeApps[0] != "steam.exe" {
+		t.Fatalf("expected ExcludeApps=[steam.exe], got %v", savedProf.ExcludeApps)
+	}
+
+	// 2. Pin and unpin single domain strategy
+	rec = httptest.NewRecorder()
+	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"https://Example.ORG/foo","action":"pin_strategy","strategy_id":"fake_tcpseg_md5"}`)))
+	if rec.Code != http.StatusOK || savedProf.PinnedStrategies["example.org"] != "fake_tcpseg_md5" {
+		t.Fatalf("pin_strategy failed: code=%d pins=%v", rec.Code, savedProf.PinnedStrategies)
+	}
+	rec = httptest.NewRecorder()
+	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"example.org","action":"unpin_strategy"}`)))
+	if rec.Code != http.StatusOK || len(savedProf.PinnedStrategies) != 0 {
+		t.Fatalf("unpin_strategy failed: code=%d pins=%v", rec.Code, savedProf.PinnedStrategies)
+	}
+
+	// 3. YouTube GGC cluster blocklist (validates strict sn-<cluster> filter, rejects apex)
+	rec = httptest.NewRecorder()
+	srv.handleYTClusters(rec, httptest.NewRequest(http.MethodPost, "/api/yt/clusters", strings.NewReader(`{"clusters":["googlevideo.com","sn-bad17k","rr4---sn-dead99.googlevideo.com"]}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handleYTClusters HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(savedProf.BlockedYTClusters) != 2 || savedProf.BlockedYTClusters[0] != "sn-bad17k" || savedProf.BlockedYTClusters[1] != "sn-dead99" {
+		t.Fatalf("unexpected BlockedYTClusters: %v", savedProf.BlockedYTClusters)
+	}
+
+	// 4. Local Telegram Bridge config start + custom worker + stop
+	rec = httptest.NewRecorder()
+	srv.handleTGBridgeConfig(rec, httptest.NewRequest(http.MethodPost, "/api/tgbridge/config", strings.NewReader(`{"enabled":true,"custom_worker":"https://My-TG.Workers.Dev/"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("handleTGBridgeConfig start HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var tbSt tgbridge.Status
+	if err := json.Unmarshal(rec.Body.Bytes(), &tbSt); err != nil {
+		t.Fatalf("decode tgbridge status: %v", err)
+	}
+	if !tbSt.Running || tbSt.CustomWorker != "my-tg.workers.dev" || !strings.HasPrefix(tbSt.TGLink, "tg://proxy?server=127.0.0.1&port=") {
+		t.Fatalf("unexpected tgbridge status: %+v", tbSt)
+	}
+
+	rec = httptest.NewRecorder()
+	srv.handleTGBridgeConfig(rec, httptest.NewRequest(http.MethodPost, "/api/tgbridge/config", strings.NewReader(`{"enabled":false}`)))
+	if rec.Code != http.StatusOK || br.Status().Running {
+		t.Fatalf("expected tgbridge stopped, code=%d running=%v", rec.Code, br.Status().Running)
 	}
 }

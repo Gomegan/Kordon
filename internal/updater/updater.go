@@ -23,7 +23,7 @@ import (
 )
 
 // CurrentVersion is the semantic version of this Kordon binary.
-const CurrentVersion = "1.0.6"
+const CurrentVersion = "1.1.0"
 
 // ReleaseRepo is the GitHub "owner/repo" slug queried for updates (override at build time with:
 // -ldflags "-X kordon/internal/updater.ReleaseRepo=owner/repo"). Empty disables network checks cleanly.
@@ -192,7 +192,8 @@ func DownloadAndVerify(ctx context.Context, info *UpdateInfo, destPath string) e
 	startTime := time.Now()
 
 	// Probe redirect target, Range support, and exact file size with a 1-byte Range request.
-	probeClient := newFreshHTTP11Client(15 * time.Second)
+	// Timeout: 0 so a full HTTP 200 non-Range stream body relies on ResponseHeaderTimeout (7s) and reqCtx (120s).
+	probeClient := newFreshHTTP11Client(0)
 	defer probeClient.CloseIdleConnections()
 	probeReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, info.DownloadURL, nil)
 	if err != nil {
@@ -474,10 +475,17 @@ func downloadParallelRange(ctx context.Context, finalURL string, totalSize int64
 	}
 	wg.Wait()
 
-	if firstErr != nil {
+	rem := remaining.Load()
+	if firstErr != nil || dlCtx.Err() != nil || rem != 0 {
 		_ = f.Close()
 		_ = os.Remove(tmp)
-		return firstErr
+		if firstErr != nil {
+			return firstErr
+		}
+		if dlCtx.Err() != nil {
+			return dlCtx.Err()
+		}
+		return fmt.Errorf("неполная загрузка: осталось %d фрагментов", rem)
 	}
 
 	// Verify exact size and full on-disk SHA-256 before moving into place.
@@ -547,12 +555,15 @@ func fetchSingleRangeChunk(parentCtx context.Context, client *http.Client, final
 	lastByteUnixNano.Store(started.UnixNano())
 
 	doneWatch := make(chan struct{})
-	defer close(doneWatch)
+	watchDone := make(chan struct{})
 	if !isFinalAttempt {
+		fastAbort := parallelFastAbortAfter
+		stallTimeout := parallelStallTimeout
 		go func() {
+			defer close(watchDone)
 			tickInterval := 200 * time.Millisecond
-			if parallelFastAbortAfter > 0 && parallelFastAbortAfter/4 < tickInterval {
-				tickInterval = parallelFastAbortAfter / 4
+			if fastAbort > 0 && fastAbort/4 < tickInterval {
+				tickInterval = fastAbort / 4
 				if tickInterval < 20*time.Millisecond {
 					tickInterval = 20 * time.Millisecond
 				}
@@ -571,14 +582,14 @@ func fetchSingleRangeChunk(parentCtx context.Context, client *http.Client, final
 					got := bytesGot.Load()
 
 					// 1. Complete connection stall (no bytes arriving) -> evict socket & re-queue.
-					if parallelStallTimeout > 0 && sinceLast > parallelStallTimeout {
+					if stallTimeout > 0 && sinceLast > stallTimeout {
 						abortedSlow.Store(true)
 						cancel()
 						return
 					}
 					// 2. Adaptive ECMP slow-branch eviction: another worker proved the line is fast,
-					//    but this socket is crawling (< 220 KB/s after parallelFastAbortAfter) -> evict & re-queue!
-					if fastObserved.Load() && parallelFastAbortAfter > 0 && elapsed > parallelFastAbortAfter {
+					//    but this socket is crawling (< 220 KB/s after fastAbort) -> evict & re-queue!
+					if fastObserved.Load() && fastAbort > 0 && elapsed > fastAbort {
 						bps := float64(got) / elapsed.Seconds()
 						if bps < 220*1024 {
 							abortedSlow.Store(true)
@@ -587,7 +598,7 @@ func fetchSingleRangeChunk(parentCtx context.Context, client *http.Client, final
 						}
 					}
 					// 3. Even before fastObserved is set, abort severely throttled branches (< 100 KB/s after 2x fastAbort).
-					if parallelFastAbortAfter > 0 && elapsed > parallelFastAbortAfter*2 {
+					if fastAbort > 0 && elapsed > fastAbort*2 {
 						bps := float64(got) / elapsed.Seconds()
 						if bps < 100*1024 {
 							abortedSlow.Store(true)
@@ -598,7 +609,13 @@ func fetchSingleRangeChunk(parentCtx context.Context, client *http.Client, final
 				}
 			}
 		}()
+	} else {
+		close(watchDone)
 	}
+	defer func() {
+		close(doneWatch)
+		<-watchDone
+	}()
 
 	resp, err := client.Do(req)
 	if err != nil {

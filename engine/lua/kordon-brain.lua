@@ -147,7 +147,10 @@ function kordon_circular(ctx, desync)
 				end
 				return VERDICT_PASS
 			end
-			if #(desync.reasm_data or desync.dis.payload or "") == 0 then
+			local flags = tcp.th_flags or 0
+			local is_syn = (bitand(flags, TH_SYN + TH_ACK) == TH_SYN)
+			local plen = #(desync.reasm_data or desync.dis.payload or "")
+			if plen == 0 and (not (is_syn and oarg.haspre == "1")) then
 				if ctx then
 					execution_plan_cancel(ctx)
 				end
@@ -242,7 +245,23 @@ function kordon_circular(ctx, desync)
 		end
 	end
 
+	local is_syn_pre = false
+	if desync.dis and desync.dis.tcp and desync.outgoing then
+		local flags = desync.dis.tcp.th_flags or 0
+		is_syn_pre = (bitand(flags, TH_SYN + TH_ACK) == TH_SYN) and (#(desync.reasm_data or desync.dis.payload or "") == 0)
+	end
+
 	local active_strat = (kcirc and kcirc.chosen) or 1
+	if is_syn_pre and (not kcirc or kcirc.chosen == nil) then
+		-- Read-only hostname lookup only: never pollute kordon_circ_hosts with raw IPs during SYN.
+		local h = desync.track and desync.track.hostname
+		if h and h ~= "" then
+			local hrec = kordon_circ_hosts[class_key .. ":" .. tostring(h)]
+			if hrec then
+				active_strat = hrec.active
+			end
+		end
+	end
 	if active_strat > max_strat then
 		active_strat = 1
 	end
@@ -251,10 +270,12 @@ function kordon_circular(ctx, desync)
 	for i = 1, #plan do
 		local inst = plan[i]
 		local ks = inst and inst.arg and tonumber(inst.arg.kstrat)
-		if ks == nil or ks == active_strat then
+		local is_pre_inst = (inst and inst.arg and inst.arg.kpre == "1")
+		if is_pre_inst == is_syn_pre and (ks == nil or ks == active_strat) then
 			apply_execution_plan(desync, inst)
 			if desync.arg then
 				desync.arg.kstrat = nil
+				desync.arg.kpre = nil
 			end
 			verdict = plan_instance_execute_preapplied(desync, verdict, inst)
 		end
@@ -265,11 +286,15 @@ end
 -- Source-port multiplexer for parallel zero-restart synthesis probing.
 -- Maps local port in [base, base + stride*(N+1)) to strategy slot = floor((port - base)/stride).
 -- Slot 0 always passes through untouched (direct_none baseline).
+-- Supports both phase-0 SYN strategies (:kpre=1, e.g. syndata) and ClientHello strategies.
 function kordon_probe_dispatch(ctx, desync)
 	if not desync or not desync.dis or not desync.dis.tcp then
 		return VERDICT_PASS
 	end
-	if (not desync.outgoing) or #(desync.reasm_data or desync.dis.payload or "") == 0 then
+	local flags = desync.dis.tcp.th_flags or 0
+	local is_syn = desync.outgoing and (bitand(flags, TH_SYN + TH_ACK) == TH_SYN)
+	local plen = #(desync.reasm_data or desync.dis.payload or "")
+	if (not desync.outgoing) or (plen == 0 and (not is_syn)) then
 		if ctx then
 			execution_plan_cancel(ctx)
 		end
@@ -301,17 +326,20 @@ function kordon_probe_dispatch(ctx, desync)
 		or (h:find("googlevideo.com", 1, true) ~= nil)
 		or (h:find("ytimg.com", 1, true) ~= nil)
 		or (h:find("youtu.be", 1, true) ~= nil)
+	local is_syn_pre = (plen == 0 and is_syn)
 
 	local verdict = VERDICT_PASS
 	for i = 1, #plan do
 		local inst = plan[i]
 		local islot = inst and inst.arg and tonumber(inst.arg.slot)
 		local yt_flag = inst and inst.arg and inst.arg.yt
-		if islot == slot and (yt_flag == nil or (yt_flag == "1") == is_yt) then
+		local is_pre_inst = (inst and inst.arg and inst.arg.kpre == "1")
+		if islot == slot and is_pre_inst == is_syn_pre and (is_syn_pre or yt_flag == nil or (yt_flag == "1") == is_yt) then
 			apply_execution_plan(desync, inst)
 			if desync.arg then
 				desync.arg.slot = nil
 				desync.arg.yt = nil
+				desync.arg.kpre = nil
 			end
 			verdict = plan_instance_execute_preapplied(desync, verdict, inst)
 		end

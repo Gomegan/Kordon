@@ -55,6 +55,21 @@ func NormalizeHostInput(raw string) string {
 	return h
 }
 
+// NormalizeExcludeEntry accepts a valid hostname/URL, IPv4/IPv6 address, or IPv4/IPv6 CIDR prefix.
+func NormalizeExcludeEntry(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return ""
+	}
+	if _, ipNet, err := net.ParseCIDR(s); err == nil && ipNet != nil {
+		return ipNet.String()
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return NormalizeHostInput(s)
+}
+
 func isHostInDomainList(host string, domains []string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	if h == "" {
@@ -213,8 +228,15 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 				return diag
 			}
 			if totalRead > 0 {
-				// Partial small response timed out on keep-alive/close, treat as OK if we got HTTP headers
-				break
+				if ne, ok := rerr.(net.Error); ok && ne.Timeout() && firstLine != "" {
+					// Partial response timed out waiting on keep-alive/close after valid HTTP headers.
+					break
+				}
+				diag.Verdict = "TLS_DPI_BLOCK"
+				diag.Summary = "Соединение сброшено при чтении ответа после TLS"
+				diag.Recommendation = "Попробуйте запустить Авто-синтез или добавить сайт в исключения (если CDN не любит фейки)."
+				diag.SuggestedAct = "resynthesize"
+				return diag
 			}
 			diag.Verdict = "TLS_DPI_BLOCK"
 			diag.Summary = "Таймаут чтения ответа после TLS"

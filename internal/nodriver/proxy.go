@@ -20,16 +20,45 @@ import (
 // Strictly loopback-only (never 0.0.0.0) so LAN hosts cannot use it.
 const DefaultListenAddr = "127.0.0.1:10808"
 
-// Proxy implements a pure user-space HTTP/HTTPS CONNECT proxy that splits TLS ClientHello
-// (right inside the SNI hostname) and plain HTTP Host headers using standard TCP sockets
-// (TCP_NODELAY) — requiring ZERO kernel drivers (no WinDivert64.sys), completely invisible
-// to strict kernel anti-cheats like FACEIT AC and Riot Vanguard.
+// desyncMode represents one pure user-space DPI bypass strategy used by the zero-driver proxy.
+type desyncMode uint8
+
+const (
+	modeTLSRecSplit   desyncMode = 0 // Primary: RFC-valid 2-record TLS Handshake fragmentation across SNI + TCP split
+	modeOOBSplit      desyncMode = 1 // ByeDPI-style Winsock MSG_OOB (TCP Urgent byte) inside SNI + TCP split
+	modeTLSRecOOB     desyncMode = 2 // Combined TLS record fragmentation + Winsock MSG_OOB
+	modePlainTCPSplit desyncMode = 3 // Classic 3-chunk TCP ClientHello split fallback
+	desyncModeCount   desyncMode = 4
+)
+
+func (m desyncMode) String() string {
+	switch m {
+	case modeTLSRecSplit:
+		return "tls_record_split"
+	case modeOOBSplit:
+		return "oob_split"
+	case modeTLSRecOOB:
+		return "tls_record_oob"
+	default:
+		return "tcp_split"
+	}
+}
+
+const maxCachedHostModes = 1024
+
+// Proxy implements a pure user-space HTTP/HTTPS CONNECT proxy with ByeDPI-grade techniques:
+// TLS record fragmentation (RFC 5246/8446), Winsock MSG_OOB (TCP Urgent byte), TCP segmentation,
+// and transparent per-host auto-escalation on early DPI reset/timeout — requiring ZERO kernel drivers
+// (no WinDivert64.sys), completely invisible to strict kernel anti-cheats like FACEIT AC and Riot Vanguard.
 type Proxy struct {
 	mu           sync.Mutex
 	ln           net.Listener
 	listenAddr   string
 	running      bool
 	excludeSet   map[string]struct{}
+	excludeCIDRs []*net.IPNet
+	hostModes    map[string]desyncMode
+	dialFunc     func(ctx context.Context, network, addr string) (net.Conn, error) // test hook
 	activeConns  atomic.Int64
 	handledConns atomic.Uint64
 	cancel       context.CancelFunc
@@ -48,6 +77,7 @@ type StatusSnapshot struct {
 func NewProxy() *Proxy {
 	return &Proxy{
 		excludeSet: make(map[string]struct{}),
+		hostModes:  make(map[string]desyncMode, 64),
 	}
 }
 
@@ -73,25 +103,33 @@ func (p *Proxy) Start(addr string, extraExcludeDomains []string) (string, error)
 	}
 
 	excl := make(map[string]struct{}, len(extraExcludeDomains))
+	var exclCIDRs []*net.IPNet
 	for _, d := range extraExcludeDomains {
 		norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
-		if norm != "" {
-			excl[norm] = struct{}{}
+		if norm == "" {
+			continue
 		}
+		if _, cidr, err := net.ParseCIDR(norm); err == nil {
+			exclCIDRs = append(exclCIDRs, cidr)
+			continue
+		}
+		excl[norm] = struct{}{}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	listenAddr := ln.Addr().String()
 	p.ln = ln
-	p.listenAddr = ln.Addr().String()
+	p.listenAddr = listenAddr
 	p.running = true
 	p.excludeSet = excl
+	p.excludeCIDRs = exclCIDRs
 	p.cancel = cancel
 	p.wg.Add(1)
 	p.mu.Unlock()
 
 	go p.acceptLoop(ctx, ln)
-	log.Printf("[nodriver] бездрайверный запасной режим запущен на %s (0 драйверов ядра — безопасно для Vanguard/FACEIT)", p.listenAddr)
-	return p.listenAddr, nil
+	log.Printf("[nodriver] бездрайверный запасной режим запущен на %s (0 драйверов ядра — безопасно для Vanguard/FACEIT)", listenAddr)
+	return listenAddr, nil
 }
 
 // Stop shuts down the proxy listener and cancels pending upstream dials cleanly.
@@ -137,7 +175,20 @@ func (p *Proxy) isExcludedHost(host string) bool {
 		return true
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+			return true
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if _, ok := p.excludeSet[h]; ok {
+			return true
+		}
+		for _, cidr := range p.excludeCIDRs {
+			if cidr.Contains(ip) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, suf := range []string{".ru", ".su", ".xn--p1ai", ".local", ".lan", ".internal"} {
 		if strings.HasSuffix(h, suf) {
@@ -186,6 +237,8 @@ func (p *Proxy) acceptLoop(ctx context.Context, ln net.Listener) {
 
 func (p *Proxy) handleClient(ctx context.Context, client net.Conn) {
 	defer client.Close()
+	stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopClient()
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
@@ -205,6 +258,50 @@ func (p *Proxy) handleClient(ctx context.Context, client net.Conn) {
 	p.handlePlainHTTP(ctx, client, br, req)
 }
 
+func (p *Proxy) getHostMode(host string) desyncMode {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m, ok := p.hostModes[h]; ok {
+		return m
+	}
+	return modeTLSRecSplit
+}
+
+func (p *Proxy) setHostMode(host string, m desyncMode) {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.hostModes == nil {
+		p.hostModes = make(map[string]desyncMode, 64)
+	}
+	if len(p.hostModes) >= maxCachedHostModes {
+		// Evict roughly half to stay bounded in RAM
+		n := 0
+		for k := range p.hostModes {
+			delete(p.hostModes, k)
+			n++
+			if n >= maxCachedHostModes/2 {
+				break
+			}
+		}
+	}
+	p.hostModes[h] = m
+}
+
+func (p *Proxy) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
+	p.mu.Lock()
+	fn := p.dialFunc
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, "tcp", target)
+	}
+	return (&net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", target)
+}
+
 func (p *Proxy) handleConnect(ctx context.Context, client net.Conn, br *bufio.Reader, target string) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
@@ -213,36 +310,122 @@ func (p *Proxy) handleConnect(ctx context.Context, client net.Conn, br *bufio.Re
 		target = net.JoinHostPort(host, port)
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	up, err := (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp", target)
-	cancel()
-	if err != nil {
-		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+	// Excluded hosts (RU, LAN, Steam/Epic CDNs) pass through directly without ClientHello buffering.
+	if p.isExcludedHost(host) {
+		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		up, err := p.dialUpstream(dialCtx, target)
+		cancel()
+		if err != nil {
+			_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		defer up.Close()
+		if tc, ok := up.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		relayBidirectional(ctx, client, br, up)
 		return
 	}
-	defer up.Close()
-	if tc, ok := up.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-	}
 
+	// Establish the tunnel with the browser first so we can read its initial TLS ClientHello ONCE
+	// and transparently auto-escalate across ByeDPI-grade user-space techniques (TLS record split ->
+	// Winsock MSG_OOB -> TLS record split + MSG_OOB -> TCP split) if TSPU resets/drops the first attempt!
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
 
-	// Read initial TLS ClientHello (including modern Chrome ML-KEM multi-segment ~1.7KB ClientHello)
-	// and split it strictly across the SNI hostname without any kernel driver!
-	if !p.isExcludedHost(host) {
-		first, rerr := readInitialTLSRecord(client, br)
-		if len(first) > 0 {
-			if err := writeSplitTLSClientHello(up, first); err != nil {
-				return
-			}
+	first, rerr := readInitialTLSRecord(client, br)
+	if len(first) == 0 {
+		return
+	}
+
+	// If it's not a TLS ClientHello (e.g. raw WebSocket or custom protocol), forward directly once.
+	if !isTLSClientHello(first) {
+		dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		up, err := p.dialUpstream(dialCtx, target)
+		cancel()
+		if err != nil {
+			return
+		}
+		defer up.Close()
+		if tc, ok := up.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		if _, err := up.Write(first); err != nil {
+			return
 		}
 		if rerr != nil {
 			return
 		}
+		relayBidirectional(ctx, client, br, up)
+		return
 	}
 
+	startMode := p.getHostMode(host)
+	var up net.Conn
+	var peeked []byte
+	peekBuf := make([]byte, 4096)
+
+	for step := desyncMode(0); step < desyncModeCount; step++ {
+		if ctx.Err() != nil {
+			return
+		}
+		mode := (startMode + step) % desyncModeCount
+
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		cand, derr := p.dialUpstream(dialCtx, target)
+		cancel()
+		if derr != nil {
+			// TCP SYN itself failed (network error or IP blackhole); retrying other TLS modes won't help.
+			return
+		}
+		if tc, ok := cand.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+
+		if werr := writeClientHelloWithMode(cand, first, mode); werr != nil {
+			_ = cand.Close()
+			continue
+		}
+
+		// Wait briefly for the first byte(s) of ServerHello (0x16) to verify DPI didn't RST, blackhole, or send TLS Alert (0x15).
+		stopCand := context.AfterFunc(ctx, func() { _ = cand.Close() })
+		_ = cand.SetReadDeadline(time.Now().Add(2600 * time.Millisecond))
+		n, perr := cand.Read(peekBuf)
+		_ = cand.SetReadDeadline(time.Time{})
+		stopCand()
+
+		if n > 0 && peekBuf[0] == 0x16 {
+			up = cand
+			peeked = append([]byte(nil), peekBuf[:n]...)
+			if mode != startMode {
+				p.setHostMode(host, mode)
+				log.Printf("[nodriver] авто-эскалация для %s: сработал режим %s (0 драйверов)", host, mode.String())
+			}
+			break
+		}
+		_ = cand.Close()
+		if perr == nil || (n > 0 && peekBuf[0] == 0x15) {
+			continue
+		}
+	}
+
+	if up == nil {
+		return
+	}
+	defer up.Close()
+
+	if len(peeked) > 0 {
+		if _, err := client.Write(peeked); err != nil {
+			return
+		}
+	}
+	if rerr != nil {
+		return
+	}
 	relayBidirectional(ctx, client, br, up)
 }
 
@@ -411,6 +594,54 @@ func FindTLSSNISplitOffset(data []byte) int {
 	return -1
 }
 
+func isTLSClientHello(data []byte) bool {
+	return len(data) >= 44 && data[0] == 0x16 && data[1] == 0x03 && data[5] == 0x01
+}
+
+// SplitTLSRecord fragments a single TLS Handshake ClientHello record (0x16 0x03 <minor> <len> <payload>)
+// into TWO valid RFC 5246/8446 TLSPlaintext records split right across the SNI hostname!
+// Even stateful DPIs that reassemble TCP segments often fail to parse an SNI broken across a TLS record header.
+// Any trailing bytes beyond the first TLS record are appended intact to the second fragment.
+func SplitTLSRecord(data []byte) ([][]byte, bool) {
+	if !isTLSClientHello(data) {
+		return nil, false
+	}
+	recLen := int(binary.BigEndian.Uint16(data[3:5]))
+	recEnd := 5 + recLen
+	if recLen < 40 || recEnd > len(data) {
+		return nil, false
+	}
+	sniMid := FindTLSSNISplitOffset(data[:recEnd])
+	if sniMid <= 6 || sniMid >= recEnd-1 {
+		// Fallback split point inside handshake payload if SNI missing
+		sniMid = 5 + recLen/2
+	}
+	part1Len := sniMid - 5
+	part2Len := recEnd - sniMid
+	if part1Len <= 0 || part2Len <= 0 || part1Len > 0xFFFF || part2Len > 0xFFFF {
+		return nil, false
+	}
+
+	rec1 := make([]byte, 5+part1Len)
+	rec1[0] = data[0] // 0x16 Handshake
+	rec1[1] = data[1] // 0x03
+	rec1[2] = data[2] // record minor version (typically 0x01)
+	binary.BigEndian.PutUint16(rec1[3:5], uint16(part1Len))
+	copy(rec1[5:], data[5:sniMid])
+
+	trailing := data[recEnd:]
+	rec2 := make([]byte, 5+part2Len+len(trailing))
+	rec2[0] = data[0]
+	rec2[1] = data[1]
+	rec2[2] = data[2]
+	binary.BigEndian.PutUint16(rec2[3:5], uint16(part2Len))
+	copy(rec2[5:], data[sniMid:recEnd])
+	if len(trailing) > 0 {
+		copy(rec2[5+part2Len:], trailing)
+	}
+	return [][]byte{rec1, rec2}, true
+}
+
 // SplitTLSClientHello splits a TLS ClientHello into 3 non-overlapping chunks:
 // [0:1], [1:sniMid], [sniMid:] (or [0:2], [2:] if no SNI found).
 func SplitTLSClientHello(data []byte) [][]byte {
@@ -424,6 +655,52 @@ func SplitTLSClientHello(data []byte) [][]byte {
 		return [][]byte{data[:2], data[2:]}
 	}
 	return [][]byte{data}
+}
+
+func writeClientHelloWithMode(up net.Conn, data []byte, mode desyncMode) error {
+	switch mode {
+	case modeTLSRecSplit:
+		if recs, ok := SplitTLSRecord(data); ok {
+			return writeSegmented(up, recs)
+		}
+		return writeSplitTLSClientHello(up, data)
+	case modeOOBSplit:
+		return writeOOBSplit(up, data)
+	case modeTLSRecOOB:
+		if recs, ok := SplitTLSRecord(data); ok && len(recs) == 2 {
+			if _, err := up.Write(recs[0]); err != nil {
+				return err
+			}
+			_ = sendTCPOutOfBandByte(up, 'a')
+			time.Sleep(1500 * time.Microsecond)
+			_, err := up.Write(recs[1])
+			return err
+		}
+		return writeOOBSplit(up, data)
+	default:
+		return writeSplitTLSClientHello(up, data)
+	}
+}
+
+// writeOOBSplit splits the ClientHello across the SNI hostname and injects 1 Winsock MSG_OOB (URG) byte
+// right between the halves (pure user-space ByeDPI --oob technique, zero kernel drivers).
+func writeOOBSplit(up net.Conn, data []byte) error {
+	cut := FindTLSSNISplitOffset(data)
+	if cut <= 2 || cut >= len(data)-1 {
+		cut = len(data) / 2
+	}
+	if cut <= 0 || cut >= len(data) {
+		_, err := up.Write(data)
+		return err
+	}
+	if _, err := up.Write(data[:cut]); err != nil {
+		return err
+	}
+	// Inject 1 Urgent/OOB byte (falls back gracefully to plain split if OS/mock conn rejects MSG_OOB)
+	_ = sendTCPOutOfBandByte(up, 'a')
+	time.Sleep(1500 * time.Microsecond)
+	_, err := up.Write(data[cut:])
+	return err
 }
 
 func writeSplitTLSClientHello(up net.Conn, data []byte) error {
