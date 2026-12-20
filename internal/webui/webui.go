@@ -60,12 +60,51 @@ type Server struct {
 	OnShutdown         func()
 }
 
+// ListenWithFallback binds preferredAddr (e.g. 127.0.0.1:10809), and if that port is already
+// occupied by another local program (most commonly v2rayN's default HTTP proxy on :10809),
+// automatically falls back to clean alternative loopback ports and finally an OS-assigned port.
+func ListenWithFallback(preferredAddr string) (net.Listener, string, error) {
+	host := "127.0.0.1"
+	if h, _, err := net.SplitHostPort(strings.TrimSpace(preferredAddr)); err == nil && h != "" {
+		host = h
+	}
+	candidates := []string{strings.TrimSpace(preferredAddr)}
+	for _, port := range []string{"10819", "10829", "10839", "18089", "0"} {
+		cand := net.JoinHostPort(host, port)
+		if cand != candidates[0] {
+			candidates = append(candidates, cand)
+		}
+	}
+	var lastErr error
+	for _, addr := range candidates {
+		if addr == "" {
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err == nil {
+			return ln, ln.Addr().String(), nil
+		}
+		lastErr = err
+	}
+	return nil, "", fmt.Errorf("bind local Web UI listener: %w", lastErr)
+}
+
 // ListenAndServe runs the HTTP API and embedded UI until ctx is cancelled.
 func (s *Server) ListenAndServe(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.ListenAddr)
+	if err != nil {
+		return err
+	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve serves the HTTP API and embedded UI on an already-bound listener until ctx is cancelled.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	mux := http.NewServeMux()
 
 	uiSub, err := fs.Sub(embeddedUI, "ui")
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	mux.Handle("/", http.FileServer(http.FS(uiSub)))
@@ -97,14 +136,14 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 
 	srv := &http.Server{
-		Addr:    s.ListenAddr,
+		Addr:    ln.Addr().String(),
 		Handler: securityMiddleware(mux),
 	}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil

@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,5 +108,28 @@ func TestEmbeddedUIMatchesBackendJSONContracts(t *testing.T) {
 		if strings.Contains(html, mustNotContain) {
 			t.Errorf("ui/index.html contains stale/invalid Telegram proxy field %q", mustNotContain)
 		}
+	}
+}
+
+func TestListenWithFallbackBypassesBusyPort(t *testing.T) {
+	// Occupy a local port (simulating v2rayN holding 127.0.0.1:10809)
+	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("bind blocker: %v", err)
+	}
+	defer blocker.Close()
+
+	busyAddr := blocker.Addr().String()
+	ln, boundAddr, err := ListenWithFallback(busyAddr)
+	if err != nil {
+		t.Fatalf("ListenWithFallback(%q) failed: %v", busyAddr, err)
+	}
+	defer ln.Close()
+
+	if boundAddr == "" || boundAddr == busyAddr {
+		t.Fatalf("expected fallback to a different free loopback port, got %q (busy=%q)", boundAddr, busyAddr)
+	}
+	if !strings.HasPrefix(boundAddr, "127.0.0.1:") {
+		t.Fatalf("expected 127.0.0.1 loopback address, got %q", boundAddr)
 	}
 }

@@ -69,8 +69,9 @@ func main() {
 		return
 	}
 
+	activeUIAddr := *uiAddr
 	openBrowser := func() {
-		_ = openExternalURL("http://" + *uiAddr)
+		_ = openExternalURL("http://" + activeUIAddr)
 	}
 
 	if exe, err := os.Executable(); err == nil && exe != "" {
@@ -471,16 +472,28 @@ func main() {
 		OnShutdown: requestShutdown,
 	}
 
-	go func() {
-		log.Printf("[webui] панель управления Kordon: http://%s", *uiAddr)
-		if err := uiSrv.ListenAndServe(ctx); err != nil {
-			log.Printf("[webui] error: %v", err)
+	uiLn, boundAddr, uiBindErr := webui.ListenWithFallback(*uiAddr)
+	if uiBindErr != nil {
+		log.Printf("[webui] ошибка привязки локального порта: %v", uiBindErr)
+	} else {
+		activeUIAddr = boundAddr
+		uiSrv.ListenAddr = boundAddr
+		winMgr.URL = "http://" + boundAddr
+		if boundAddr != *uiAddr {
+			log.Printf("[webui] порт %s занят другой программой (например v2rayN/VPN) — панель Kordon перенесена на http://%s", *uiAddr, boundAddr)
+		} else {
+			log.Printf("[webui] панель управления Kordon: http://%s", boundAddr)
 		}
-	}()
+		go func() {
+			if err := uiSrv.Serve(ctx, uiLn); err != nil {
+				log.Printf("[webui] error: %v", err)
+			}
+		}()
+	}
 
 	if (desktopMode && !startMinimized) || (!desktopMode && *openUI) {
 		go func() {
-			time.Sleep(180 * time.Millisecond)
+			time.Sleep(80 * time.Millisecond)
 			showWindow()
 		}()
 	}
@@ -644,7 +657,7 @@ func main() {
 	})
 
 	if desktopMode {
-		log.Printf("[kordon] запущен в системном трее (API: http://%s)", *uiAddr)
+		log.Printf("[kordon] запущен в системном трее (API: http://%s)", activeUIAddr)
 		go func() {
 			<-ctx.Done()
 			tray.Quit()

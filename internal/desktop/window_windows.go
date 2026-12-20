@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -426,6 +427,10 @@ func (m *Manager) runWindow() {
 		_, _, _ = procDwmSetWindowAttr.Call(hwnd, dwmwaBorderColor, uintptr(unsafe.Pointer(&border)), unsafe.Sizeof(border))
 	}
 
+	// Ensure Kordon's private WebView2 instance ALWAYS connects directly to 127.0.0.1
+	// and never routes local UI requests through a Windows system VPN/HTTP proxy (prevents HTTP 400).
+	ensureWebView2DirectLoopback()
+
 	chromium := edge.NewChromium()
 	chromium.DataPath = m.DataPath
 	chromium.SetPermission(edge.CoreWebView2PermissionKindClipboardRead, edge.CoreWebView2PermissionStateAllow)
@@ -494,6 +499,20 @@ func (m *Manager) runWindow() {
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+	}
+}
+
+func ensureWebView2DirectLoopback() {
+	const envKey = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+	const flag = "--no-proxy-server"
+	cur := strings.TrimSpace(os.Getenv(envKey))
+	if strings.Contains(cur, flag) {
+		return
+	}
+	if cur == "" {
+		_ = os.Setenv(envKey, flag)
+	} else {
+		_ = os.Setenv(envKey, cur+" "+flag)
 	}
 }
 
