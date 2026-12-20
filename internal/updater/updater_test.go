@@ -100,3 +100,43 @@ func TestCheckLatestAndDownloadVerifySHA256(t *testing.T) {
 		t.Fatalf("bad binary should not exist after failed verification")
 	}
 }
+
+func TestMonitorAutoCheckWithTransientRetry(t *testing.T) {
+	origRepo := ReleaseRepo
+	ReleaseRepo = "Gomegan/Kordon"
+	defer func() { ReleaseRepo = origRepo }()
+
+	calls := 0
+	m := NewMonitor()
+	m.checkFn = func(ctx context.Context) (*UpdateInfo, error) {
+		calls++
+		if calls == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return &UpdateInfo{
+			CurrentVersion:  "1.0.0",
+			LatestVersion:   "1.1.0",
+			DownloadURL:     "https://example.test/Kordon.exe",
+			ReleaseURL:      "https://example.test/releases/v1.1.0",
+			Notes:           "## Fixes\n- Auto update on startup",
+			SHA256:          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			UpdateAvailable: true,
+			Configured:      true,
+		}, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.RunAutoCheck(ctx, 1, 1, 0, nil)
+
+	snap := m.Status()
+	if calls != 2 {
+		t.Fatalf("expected 1 initial attempt + 1 retry (2 calls), got %d", calls)
+	}
+	if !snap.Checked || snap.Checking || snap.LastError != "" {
+		t.Fatalf("unexpected monitor check flags: %+v", snap)
+	}
+	if !snap.UpdateAvailable || snap.LatestVersion != "1.1.0" || snap.DownloadURL == "" {
+		t.Fatalf("expected cached update snapshot, got %+v", snap)
+	}
+}

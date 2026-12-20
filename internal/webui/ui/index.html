@@ -215,6 +215,15 @@
     opacity: 1;
   }
 
+  .nav-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    margin-left: auto;
+    flex: 0 0 6px;
+  }
+
   .nav-bottom {
     border-top: 1px solid var(--stroke-subtle);
     padding: 10px 10px 2px;
@@ -336,6 +345,62 @@
     border-color: var(--err-border);
     background: var(--err-bg);
     color: var(--err-text);
+  }
+
+  /* Fluent 2 Information InfoBar for dismissed update reminder */
+  .update-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--accent-border);
+    background: #1D232B;
+    color: var(--text);
+    font-size: 12.5px;
+  }
+
+  .update-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .update-bar-icon {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    color: var(--accent);
+  }
+
+  .update-bar-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .update-bar-copy strong {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .update-bar-copy span {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .update-bar-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .banner-icon {
@@ -541,6 +606,22 @@
     font-size: 12.5px;
   }
 
+  /* Primer / Apple HIG destructive button: muted red outline, never primary filled */
+  .btn-danger {
+    background: transparent;
+    border-color: var(--err-border);
+    color: var(--err-text);
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    background: var(--err-bg);
+    border-color: #6E3E45;
+  }
+
+  .btn-danger:active:not(:disabled) {
+    background: #332023;
+  }
+
   .text-link {
     border: none;
     background: transparent;
@@ -608,6 +689,233 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Fluent 2 SettingsCard Action Rows (left title+description, right 1 aligned control) */
+  .action-row {
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    border-top: 1px solid #2E2E34;
+  }
+
+  .action-row:first-child {
+    border-top: none;
+  }
+
+  .action-row-acts {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .action-inset {
+    padding: 0 16px 14px;
+  }
+
+  /* Isolated Danger Zone card (GitHub Primer / Apple HIG / Claude Desktop) */
+  .card-danger {
+    background: #231D1F;
+    border-color: var(--err-border);
+  }
+
+  .sec-label-danger {
+    color: var(--err-text);
+  }
+
+  /* Fluent 2 SettingsExpander via native <details>/<summary> */
+  details.expander {
+    overflow: hidden;
+  }
+
+  summary.expander-head {
+    list-style: none;
+    padding: 13px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    cursor: pointer;
+    transition: background-color 120ms ease;
+  }
+
+  summary.expander-head::-webkit-details-marker {
+    display: none;
+  }
+
+  summary.expander-head:hover {
+    background: var(--card-hover);
+  }
+
+  .expander-chev {
+    width: 15px;
+    height: 15px;
+    flex: 0 0 15px;
+    color: var(--text-secondary);
+    transition: transform 160ms ease;
+  }
+
+  details.expander[open] > summary.expander-head .expander-chev {
+    transform: rotate(180deg);
+  }
+
+  .expander-body {
+    border-top: 1px solid #2E2E34;
+  }
+
+  .expander-domains {
+    padding: 14px 16px;
+    border-top: 1px solid #2E2E34;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .save-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 2px 2px 6px;
+  }
+
+  .save-hint {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .save-hint[data-dirty="1"] {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .router-pre {
+    max-height: 210px;
+  }
+
+  /* Native HTML <dialog> modal (Fluent 2 ContentDialog + Modern Web Guidance) */
+  dialog.k-dialog {
+    padding: 0;
+    border: 1px solid var(--stroke-strong);
+    border-radius: 8px;
+    background: var(--card);
+    color: var(--text);
+    width: min(440px, calc(100vw - 32px));
+    max-height: calc(100vh - 48px);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.58);
+  }
+
+  dialog.k-dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog.k-dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog.k-dialog::backdrop {
+    background: rgba(10, 10, 13, 0.66);
+    overflow: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .dlg-body {
+    padding: 18px 20px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+  }
+
+  .dlg-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .dlg-title {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.3;
+  }
+
+  .dlg-ver {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    white-space: nowrap;
+  }
+
+  .dlg-desc {
+    margin: 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+    line-height: 1.48;
+  }
+
+  .dlg-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .dlg-notes {
+    margin: 0;
+    padding: 10px 12px;
+    max-height: 170px;
+    overflow-y: auto;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--stroke);
+    background: var(--input-bg);
+    color: #C8C8D0;
+    font-family: var(--font-sans);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .dlg-status {
+    font-size: 12.5px;
+    color: var(--accent);
+    line-height: 1.4;
+  }
+
+  .dlg-status[data-tone="err"] {
+    color: var(--err-text);
+  }
+
+  .dlg-foot {
+    padding: 12px 20px;
+    border-top: 1px solid var(--stroke-subtle);
+    background: #202024;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .dlg-foot-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
   }
 
   /* Authentic Windows 11 Dark ToggleSwitch */
@@ -778,28 +1086,6 @@
     font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.45;
-  }
-
-  .check-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .check-row {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    font-size: 13px;
-    color: var(--text);
-    cursor: pointer;
-  }
-
-  .check-row input[type="checkbox"] {
-    width: 15px;
-    height: 15px;
-    margin: 0;
-    cursor: pointer;
   }
 
   .ai-results {
@@ -1011,7 +1297,7 @@
     padding: 2px 7px 2px 8px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--stroke-strong);
-    background: var(--surface);
+    background: var(--ctrl);
     color: var(--text);
     font-family: var(--font-mono);
     font-size: 11.5px;
@@ -1048,7 +1334,7 @@
     padding: 0 9px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--stroke-strong);
-    background: var(--surface);
+    background: var(--card);
     color: var(--text);
     font: inherit;
     font-size: 12px;
@@ -1059,18 +1345,6 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 2px;
-  }
-
-  .maint-note {
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.45;
-  }
-
-  .btn-danger-armed {
-    border-color: var(--err-border) !important;
-    background: var(--err-bg) !important;
-    color: var(--err-text) !important;
   }
 
   @media (max-width: 640px) {
@@ -1126,6 +1400,7 @@
             <path d="M10.5 10.5L14 14"/>
           </svg>
           <span>Инструменты</span>
+          <span class="nav-dot" id="navUpdateDot" hidden aria-hidden="true"></span>
         </button>
         <button type="button" class="nav-btn" data-tab="logs">
           <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
@@ -1170,6 +1445,23 @@
             <button type="button" class="btn btn-sm" id="alertActBtn"></button>
             <button type="button" class="btn btn-sm" id="alertActBtn2" hidden></button>
           </div>
+        </div>
+      </div>
+
+      <div class="update-bar" id="updateBar" hidden>
+        <div class="update-bar-left">
+          <svg class="update-bar-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.5v7.5M5 7l3 3 3-3"/>
+            <path d="M2.5 12.5h11"/>
+          </svg>
+          <div class="update-bar-copy">
+            <strong id="updateBarTitle">Доступно обновление</strong>
+            <span id="updateBarSub">Скачивание с проверкой SHA-256 и автоматический перезапуск</span>
+          </div>
+        </div>
+        <div class="update-bar-acts">
+          <button type="button" class="text-link" id="btnUpdateBarDetails">Подробнее</button>
+          <button type="button" class="btn btn-accent btn-sm" id="btnUpdateBarInstall">Обновить</button>
         </div>
       </div>
 
@@ -1264,21 +1556,51 @@
         <button type="button" class="btn btn-sm" id="btnSynth">Подобрать под провайдера</button>
       </div>
 
-      <div class="card card-pad">
-        <div class="card-title-row">
-          <h2 class="card-title">Обслуживание</h2>
+      <div class="sec-head">
+        <span class="sec-label">Быстрые действия</span>
+      </div>
+
+      <div class="card">
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Голос Discord (ECMP)</span>
+            <span class="lr-desc">Переподобрать чистый UDP-маршрут при скачках пинга</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnECMPReprobe">Переподобрать</button>
+          </div>
         </div>
-        <div class="btn-row">
-          <button type="button" class="btn btn-sm" id="btnAC">Пауза для античита</button>
-          <button type="button" class="btn btn-sm" id="btnECMPReprobe">Переподобрать голос Discord</button>
-          <button type="button" class="btn btn-sm" id="btnAICheck">Проверить нейросети</button>
-          <button type="button" class="btn btn-sm" id="btnAIRefresh">Сменить ИИ-прокси</button>
+
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Нейросети (ИИ-прокси)</span>
+            <span class="lr-desc">Проверить Gemini, Claude, ChatGPT или переключить сервер</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnAICheck">Проверить</button>
+            <button type="button" class="btn btn-sm" id="btnAIRefresh">Сменить</button>
+          </div>
         </div>
-        <div class="ai-results" id="aiCheckBox" hidden></div>
+        <div class="action-inset" id="aiCheckWrap" hidden>
+          <div class="ai-results" id="aiCheckBox"></div>
+        </div>
+
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Пауза для античита</span>
+            <span class="lr-desc">Выгрузить WinDivert и включить бездрайверный прокси для браузера</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnAC">Включить паузу</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec-head">
+        <span class="sec-label">Стратегии по сервисам</span>
       </div>
 
       <div class="card card-pad">
-        <h2 class="card-title">Стратегии обхода</h2>
         <div class="field-grid">
           <div class="field">
             <label for="pYT">YouTube</label>
@@ -1335,85 +1657,120 @@
             </select>
           </div>
         </div>
+      </div>
 
-        <div class="check-list">
-          <label class="check-row" for="pAntiDropECH">
-            <input type="checkbox" id="pAntiDropECH" checked>
-            <span>Защита от фальшивых обрывов ТСПУ, ECH-ловушек и самолечение сайтов</span>
+      <details class="card expander" id="advExpander">
+        <summary class="expander-head">
+          <span class="lr-copy">
+            <span class="lr-title">Дополнительные параметры и списки доменов</span>
+            <span class="lr-desc">Защита от сбросов ТСПУ, Watchdog, античит и ручные исключения</span>
+          </span>
+          <svg class="expander-chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6l4 4 4-4"/>
+          </svg>
+        </summary>
+        <div class="expander-body">
+          <label class="list-row" for="pAntiDropECH">
+            <span class="lr-copy">
+              <span class="lr-title">Защита от фальшивых сбросов ТСПУ и ECH</span>
+              <span class="lr-desc">Отсекает поддельные RST-пакеты и автоматически чинит сбойные домены</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pAntiDropECH" checked>
           </label>
-          <label class="check-row" for="pDCEcmp">
-            <input type="checkbox" id="pDCEcmp" checked>
-            <span>Умный маршрут Discord (защита от скачков пинга ECMP)</span>
+          <label class="list-row" for="pDCEcmp">
+            <span class="lr-copy">
+              <span class="lr-title">Умный маршрут голоса Discord (ECMP)</span>
+              <span class="lr-desc">Ищет чистый UDP-порт для защиты от скачков пинга и потерь</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pDCEcmp" checked>
           </label>
-          <label class="check-row" for="pYTQuic">
-            <input type="checkbox" id="pYTQuic">
-            <span>Сбрасывать QUIC для YouTube (принудительный TCP)</span>
+          <label class="list-row" for="pYTQuic">
+            <span class="lr-copy">
+              <span class="lr-title">Принудительный TCP для YouTube</span>
+              <span class="lr-desc">Сбрасывает QUIC, если видео тормозит или зависает на провайдере</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pYTQuic">
           </label>
-          <label class="check-row" for="pWD">
-            <input type="checkbox" id="pWD">
-            <span>Автовосстановление при сбоях (Watchdog)</span>
+          <label class="list-row" for="pWD">
+            <span class="lr-copy">
+              <span class="lr-title">Автовосстановление при сбоях (Watchdog)</span>
+              <span class="lr-desc">Фоновая проверка доступности с автоподбором (не срабатывает в играх)</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pWD">
           </label>
-          <label class="check-row" for="pAC">
-            <input type="checkbox" id="pAC">
-            <span>Автопауза при FACEIT / Riot Vanguard</span>
+          <label class="list-row" for="pAC">
+            <span class="lr-copy">
+              <span class="lr-title">Автопауза для FACEIT и Riot Vanguard</span>
+              <span class="lr-desc">Выгружает драйвер WinDivert при запуске античита и возвращает после игры</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pAC">
           </label>
-          <label class="check-row" for="pNoDriver">
-            <input type="checkbox" id="pNoDriver" checked>
-            <span>Бездрайверный режим для браузера во время паузы античита</span>
+          <label class="list-row" for="pNoDriver">
+            <span class="lr-copy">
+              <span class="lr-title">Бездрайверный режим для браузера в паузе античита</span>
+              <span class="lr-desc">Сохраняет доступ к YouTube и Discord через локальный прокси 127.0.0.1:10808</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pNoDriver" checked>
           </label>
-          <label class="check-row" for="pSS">
-            <input type="checkbox" id="pSS">
-            <span>Умная проверка профиля при запуске</span>
+          <label class="list-row" for="pSS">
+            <span class="lr-copy">
+              <span class="lr-title">Умная проверка профиля при запуске</span>
+              <span class="lr-desc">Запускает переподбор, только если сохранённые стратегии перестали работать</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pSS">
           </label>
-        </div>
 
-        <div class="domain-group">
-          <div class="domain-group-head">
-            <span>Домены в обходе (принудительно)</span>
-            <span class="chip-empty" id="cntCustom">0</span>
-          </div>
-          <div class="chip-list" id="listCustom"></div>
-          <div class="chip-add">
-            <input type="text" id="addCustomIn" placeholder="example.com" autocomplete="off">
-            <button type="button" class="btn btn-sm" id="btnAddCustom">Добавить</button>
-          </div>
-        </div>
+          <div class="expander-domains">
+            <div class="domain-group">
+              <div class="domain-group-head">
+                <span>Домены в обходе (принудительно)</span>
+                <span class="chip-empty" id="cntCustom">0</span>
+              </div>
+              <div class="chip-list" id="listCustom"></div>
+              <div class="chip-add">
+                <input type="text" id="addCustomIn" placeholder="example.com" autocomplete="off">
+                <button type="button" class="btn btn-sm" id="btnAddCustom">Добавить</button>
+              </div>
+            </div>
 
-        <div class="domain-group">
-          <div class="domain-group-head">
-            <span>Исключения (напрямую без обхода)</span>
-            <span class="chip-empty" id="cntExclude">0</span>
-          </div>
-          <div class="chip-list" id="listExclude"></div>
-          <div class="chip-add">
-            <input type="text" id="addExcludeIn" placeholder="site.ru или IP" autocomplete="off">
-            <button type="button" class="btn btn-sm" id="btnAddExclude">Добавить</button>
-          </div>
-        </div>
+            <div class="domain-group">
+              <div class="domain-group-head">
+                <span>Исключения (напрямую без обхода)</span>
+                <span class="chip-empty" id="cntExclude">0</span>
+              </div>
+              <div class="chip-list" id="listExclude"></div>
+              <div class="chip-add">
+                <input type="text" id="addExcludeIn" placeholder="site.ru или IP" autocomplete="off">
+                <button type="button" class="btn btn-sm" id="btnAddExclude">Добавить</button>
+              </div>
+            </div>
 
-        <div class="domain-group">
-          <div class="domain-group-head">
-            <span>Без QUIC (принудительный TCP 443)</span>
-            <span class="chip-empty" id="cntQuic">0</span>
-          </div>
-          <div class="chip-list" id="listQuic"></div>
-          <div class="chip-add">
-            <input type="text" id="addQuicIn" placeholder="slow-site.com" autocomplete="off">
-            <button type="button" class="btn btn-sm" id="btnAddQuic">Добавить</button>
+            <div class="domain-group">
+              <div class="domain-group-head">
+                <span>Без QUIC (принудительный TCP 443)</span>
+                <span class="chip-empty" id="cntQuic">0</span>
+              </div>
+              <div class="chip-list" id="listQuic"></div>
+              <div class="chip-add">
+                <input type="text" id="addQuicIn" placeholder="slow-site.com" autocomplete="off">
+                <button type="button" class="btn btn-sm" id="btnAddQuic">Добавить</button>
+              </div>
+            </div>
           </div>
         </div>
+      </details>
 
-        <div>
-          <button type="button" class="btn btn-accent" id="btnSaveAdv">Сохранить стратегии</button>
-        </div>
+      <div class="save-bar">
+        <span class="save-hint" id="advDirtyNote">Изменения применяются без разрыва активных игр</span>
+        <button type="button" class="btn btn-accent" id="btnSaveAdv">Сохранить изменения</button>
       </div>
     </section>
 
-    <!-- TAB 3: Tools (Telegram Proxy + Site Doctor) -->
+    <!-- TAB 3: Tools (Telegram Proxy + Site Doctor + System Settings) -->
     <section class="page" id="tab-tools" hidden>
       <div class="page-head">
         <h1 class="page-title">Инструменты</h1>
-        <span class="page-sub">MTProto · Диагностика сайтов</span>
+        <span class="page-sub">Telegram · Диагностика · Система</span>
       </div>
 
       <div class="card card-pad">
@@ -1437,25 +1794,75 @@
         <div id="docResult" hidden></div>
       </div>
 
-      <div class="card card-pad">
-        <div class="card-title-row">
-          <h2 class="card-title">Обслуживание</h2>
-          <span class="page-sub" id="appVersion">v1.0.0</span>
-        </div>
-        <div class="btn-row">
-          <button type="button" class="btn btn-sm" id="btnToolsDiag">Скопировать диагностику</button>
-          <button type="button" class="btn btn-sm" id="btnRouterExport">Экспорт для роутера</button>
-          <button type="button" class="btn btn-sm" id="btnCheckUpdate">Проверить обновления</button>
-          <button type="button" class="btn btn-sm" id="btnRestoreDNS">Восстановить системный DNS</button>
-          <button type="button" class="btn btn-sm" id="btnUninstall">Полный сброс и удаление следов</button>
-        </div>
-        <div class="maint-note" id="updateStatus" hidden></div>
-        <div class="diag-box" id="routerBox" hidden>
-          <div class="card-title-row">
-            <strong id="routerSummary">Конфиг nfqws2 для OpenWrt / Keenetic</strong>
-            <button type="button" class="btn btn-accent btn-sm" id="btnCopyRouter">Скопировать конфиг</button>
+      <div class="sec-head">
+        <span class="sec-label">Система</span>
+        <span class="page-sub" id="appVersion">v1.0.1</span>
+      </div>
+
+      <div class="card">
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Обновление приложения</span>
+            <span class="lr-desc" id="updateRowDesc">Проверка новых версий при запуске включена</span>
           </div>
-          <pre class="log-box" id="routerConfig" style="max-height:210px;"></pre>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnCheckUpdate">Проверить</button>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Отчёт диагностики</span>
+            <span class="lr-desc">Скопировать технический отчёт (личные пути обезличены)</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnToolsDiag">Скопировать</button>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Конфиг для роутера</span>
+            <span class="lr-desc">Готовые параметры nfqws2 для OpenWrt и Keenetic</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnRouterExport">Показать</button>
+          </div>
+        </div>
+        <div class="action-inset" id="routerBox" hidden>
+          <div class="diag-box">
+            <div class="card-title-row">
+              <strong id="routerSummary">Конфиг nfqws2 для OpenWrt / Keenetic</strong>
+              <button type="button" class="btn btn-accent btn-sm" id="btnCopyRouter">Скопировать</button>
+            </div>
+            <pre class="log-box router-pre" role="region" aria-labelledby="routerSummary" tabindex="0"><code id="routerConfig"></code></pre>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Системный DNS</span>
+            <span class="lr-desc">Вернуть исходные настройки DNS сетевого адаптера Windows</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm" id="btnRestoreDNS">Восстановить</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec-head">
+        <span class="sec-label sec-label-danger">Опасная зона</span>
+      </div>
+
+      <div class="card card-danger">
+        <div class="action-row">
+          <div class="lr-copy">
+            <span class="lr-title">Полный сброс и удаление следов</span>
+            <span class="lr-desc">Восстановит DNS, отключит автозапуск, удалит профили и закроет Kordon</span>
+          </div>
+          <div class="action-row-acts">
+            <button type="button" class="btn btn-sm btn-danger" id="btnUninstall">Сбросить всё…</button>
+          </div>
         </div>
       </div>
     </section>
@@ -1464,9 +1871,9 @@
     <section class="page full-height" id="tab-logs" hidden>
       <div class="page-head">
         <h1 class="page-title">Журнал работы</h1>
-        <div class="btn-row">
-          <button type="button" class="btn btn-sm" id="btnDiagReport">Отчёт для поддержки</button>
-          <button type="button" class="btn btn-sm" id="btnLogBottom">В конец</button>
+        <div class="action-row-acts">
+          <button type="button" class="text-link" id="btnLogBottom">В конец</button>
+          <button type="button" class="text-link" id="btnDiagReport">Отчёт</button>
           <button type="button" class="btn btn-sm" id="btnCopyLog">Скопировать</button>
         </div>
       </div>
@@ -1475,20 +1882,75 @@
   </main>
 </div>
 
+<!-- Native Modal: Automatic / Manual App Update (Fluent 2 ContentDialog + MWG <dialog>) -->
+<dialog id="updateDialog" class="k-dialog" closedby="any" aria-labelledby="updDlgTitle">
+  <div class="dlg-body">
+    <div class="dlg-head">
+      <h1 class="dlg-title" id="updDlgTitle">Доступно обновление</h1>
+      <span class="dlg-ver" id="updDlgVer"></span>
+    </div>
+    <p class="dlg-desc" id="updDlgMeta">Проверка целостности SHA-256 · Автоматический перезапуск</p>
+    <pre class="dlg-notes" id="updDlgNotes" hidden></pre>
+    <div class="dlg-status" id="updDlgStatus" hidden></div>
+  </div>
+  <form method="dialog" class="dlg-foot">
+    <button type="button" class="text-link" id="updDlgGitHub" hidden>На GitHub</button>
+    <div class="dlg-foot-right">
+      <button type="submit" value="later" class="btn btn-sm" id="updDlgLater">Позже</button>
+      <button type="button" class="btn btn-accent btn-sm" id="updDlgApply" autofocus>Обновить сейчас</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Native Modal: Destructive Full Uninstall Confirmation (Apple HIG / GitHub Primer safe default) -->
+<dialog id="uninstallDialog" class="k-dialog" closedby="any" aria-labelledby="uninstDlgTitle">
+  <div class="dlg-body">
+    <h1 class="dlg-title" id="uninstDlgTitle">Удалить все данные Kordon?</h1>
+    <p class="dlg-desc">Это действие нельзя отменить. Будет выполнено:</p>
+    <ul class="dlg-list">
+      <li>Восстановление исходных настроек DNS и системного прокси Windows</li>
+      <li>Отключение автозапуска и выгрузка драйвера WinDivert</li>
+      <li>Удаление профилей провайдера, списков и распакованного движка</li>
+      <li>Завершение работы приложения (сам файл Kordon.exe можно удалить вручную)</li>
+    </ul>
+  </div>
+  <form method="dialog" class="dlg-foot">
+    <div class="dlg-foot-right">
+      <button type="submit" value="cancel" class="btn btn-sm" autofocus>Отмена</button>
+      <button type="button" class="btn btn-sm btn-danger" id="uninstDlgConfirm">Удалить и выйти</button>
+    </div>
+  </form>
+</dialog>
+
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
 
 let latestStatus = null;
+let latestUpdate = null;
+let promptedUpdateVersion = '';
+let updateApplying = false;
 let profileSynced = false;
 let advDirty = false;
 let busyPower = false;
 let quitArmedUntil = 0;
-let uninstallArmedUntil = 0;
 let toastTimer = null;
 let currentTab = 'overview';
 let tgLoadedOnce = false;
+
+function setAdvDirty(dirty) {
+  advDirty = !!dirty;
+  const hint = $('advDirtyNote');
+  if (!hint) return;
+  if (advDirty) {
+    hint.dataset.dirty = '1';
+    hint.textContent = 'Есть несохранённые изменения';
+  } else {
+    delete hint.dataset.dirty;
+    hint.textContent = 'Изменения применяются без разрыва активных игр';
+  }
+}
 
 function showToast(msg) {
   const el = $('toast');
@@ -1927,6 +2389,7 @@ function renderStatus(st) {
   $('navMeta').innerHTML = escapeHTML(iface) + '<br>' + escapeHTML(dnsLine);
 
   renderBanner(st);
+  renderUpdateState(st);
   renderServices(st);
 
   if (currentTab === 'logs' && Array.isArray(st.logs)) {
@@ -2076,8 +2539,9 @@ $('btnECMPReprobe').addEventListener('click', async () => {
 });
 
 async function runAICheck(refresh) {
+  const wrap = $('aiCheckWrap');
   const box = $('aiCheckBox');
-  box.hidden = false;
+  wrap.hidden = false;
   box.innerHTML = '<div class="ai-row"><span>' + (refresh ? 'Ищем новый ИИ-прокси…' : 'Проверяем Gemini, Claude, ChatGPT…') + '</span></div>';
   try {
     const res = await postJSON(refresh ? '/api/ai/refresh' : '/api/ai/check');
@@ -2102,8 +2566,8 @@ $('btnAICheck').addEventListener('click', () => runAICheck(false));
 $('btnAIRefresh').addEventListener('click', () => runAICheck(true));
 
 for (const id of ['pYT', 'pDC', 'pCF', 'pGM', 'pGEN', 'pDCV', 'pGF', 'pWS', 'pCov', 'pAntiDropECH', 'pDCEcmp', 'pYTQuic', 'pWD', 'pAC', 'pNoDriver', 'pSS']) {
-  $(id).addEventListener('input', () => { advDirty = true; });
-  $(id).addEventListener('change', () => { advDirty = true; });
+  $(id).addEventListener('input', () => setAdvDirty(true));
+  $(id).addEventListener('change', () => setAdvDirty(true));
 }
 
 function bindDomainAdder(inputId, btnId, actionName, label) {
@@ -2156,7 +2620,7 @@ $('btnSaveAdv').addEventListener('click', async () => {
   btn.disabled = true;
   try {
     await postJSON('/api/l3/profile', body);
-    advDirty = false;
+    setAdvDirty(false);
     showToast('Настройки сохранены и применены');
     await pollStatus();
   } catch (e) {
@@ -2423,57 +2887,204 @@ $('docForm').addEventListener('submit', async (e) => {
   }
 });
 
-// Maintenance actions
+// Automatic & manual updates (native <dialog> + Fluent 2 InfoBar)
+function openUpdateDialog(info) {
+  if (!info || !info.update_available) return;
+  const dlg = $('updateDialog');
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.0.1';
+  const nextV = info.latest_version || '';
+  $('updDlgTitle').textContent = 'Доступно обновление Kordon';
+  $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
+  $('updDlgMeta').textContent = info.sha256
+    ? 'Проверка подлинности SHA-256 · Автоматический перезапуск после установки'
+    : 'Релиз на GitHub · Автоматический перезапуск после установки';
+
+  const notesEl = $('updDlgNotes');
+  const notes = (info.notes || '').trim();
+  if (notes) {
+    notesEl.textContent = notes;
+    notesEl.hidden = false;
+  } else {
+    notesEl.hidden = true;
+  }
+
+  const ghBtn = $('updDlgGitHub');
+  ghBtn.hidden = !info.release_url;
+
+  const applyBtn = $('updDlgApply');
+  const laterBtn = $('updDlgLater');
+  if (!updateApplying) {
+    const stEl = $('updDlgStatus');
+    stEl.hidden = true;
+    stEl.removeAttribute('data-tone');
+    applyBtn.disabled = false;
+    laterBtn.disabled = false;
+    applyBtn.textContent = info.download_url ? 'Обновить сейчас' : 'Открыть релиз';
+  }
+
+  if (!dlg.open) {
+    dlg.showModal();
+  }
+}
+
+function renderUpdateState(st) {
+  const upd = st.update || {};
+  latestUpdate = upd;
+  const hasUpd = !!(upd.configured && upd.update_available && upd.latest_version);
+
+  $('navUpdateDot').hidden = !hasUpd;
+
+  const rowDesc = $('updateRowDesc');
+  const checkBtn = $('btnCheckUpdate');
+  const curV = upd.current_version || st.version || '1.0.1';
+
+  if (!upd.configured) {
+    rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
+    checkBtn.className = 'btn btn-sm';
+    checkBtn.textContent = 'Проверить';
+  } else if (hasUpd) {
+    rowDesc.textContent = 'Доступна версия v' + upd.latest_version + (upd.sha256 ? ' (SHA-256 проверен)' : '');
+    checkBtn.className = 'btn btn-accent btn-sm';
+    checkBtn.textContent = 'Обновить v' + upd.latest_version;
+  } else if (upd.checking) {
+    rowDesc.textContent = 'Проверяем наличие обновлений…';
+    checkBtn.className = 'btn btn-sm';
+    checkBtn.textContent = 'Проверка…';
+  } else if (upd.last_error) {
+    rowDesc.textContent = 'Не удалось проверить автоматически · нажмите «Проверить»';
+    checkBtn.className = 'btn btn-sm';
+    checkBtn.textContent = 'Проверить';
+  } else if (upd.checked) {
+    rowDesc.textContent = 'Установлена последняя версия (v' + curV + ')';
+    checkBtn.className = 'btn btn-sm';
+    checkBtn.textContent = 'Проверить';
+  } else {
+    rowDesc.textContent = 'Версия v' + curV + ' · Автопроверка при запуске включена';
+    checkBtn.className = 'btn btn-sm';
+    checkBtn.textContent = 'Проверить';
+  }
+
+  const bar = $('updateBar');
+  if (hasUpd) {
+    $('updateBarTitle').textContent = 'Доступно обновление Kordon v' + upd.latest_version;
+    $('updateBarSub').textContent = 'Установлена v' + curV + ' · Установка в один клик с проверкой SHA-256';
+    const dlg = $('updateDialog');
+    // Prompt immediately on startup once per discovered version
+    if (promptedUpdateVersion !== upd.latest_version && !updateApplying && !dlg.open) {
+      promptedUpdateVersion = upd.latest_version;
+      openUpdateDialog(upd);
+    }
+    bar.hidden = dlg.open;
+  } else {
+    bar.hidden = true;
+  }
+}
+
+async function applyUpdateFlow() {
+  if (updateApplying) return;
+  const info = latestUpdate;
+  if (!info || !info.update_available) return;
+  if (!info.download_url) {
+    if (info.release_url) {
+      await postJSON('/api/open-url', { url: info.release_url });
+      $('updateDialog').close('opened');
+    }
+    return;
+  }
+
+  updateApplying = true;
+  const dlg = $('updateDialog');
+  dlg.setAttribute('closedby', 'none');
+  const applyBtn = $('updDlgApply');
+  const laterBtn = $('updDlgLater');
+  const stEl = $('updDlgStatus');
+  applyBtn.disabled = true;
+  laterBtn.disabled = true;
+  applyBtn.textContent = 'Загрузка…';
+  stEl.hidden = false;
+  stEl.removeAttribute('data-tone');
+  stEl.textContent = 'Скачиваем Kordon v' + info.latest_version + ' и проверяем SHA-256…';
+
+  try {
+    const res = await postJSON('/api/update/apply');
+    if (res && res.relaunching) {
+      stEl.textContent = 'Обновление v' + info.latest_version + ' установлено — перезапускаем Kordon…';
+      applyBtn.textContent = 'Перезапуск…';
+    } else {
+      stEl.textContent = 'Обновление установлено — запустите Kordon.exe заново.';
+      applyBtn.textContent = 'Готово';
+    }
+  } catch (err) {
+    updateApplying = false;
+    dlg.setAttribute('closedby', 'any');
+    stEl.dataset.tone = 'err';
+    stEl.textContent = 'Ошибка обновления: ' + err.message;
+    applyBtn.disabled = false;
+    laterBtn.disabled = false;
+    applyBtn.textContent = 'Повторить';
+  }
+}
+
+$('updateDialog').addEventListener('cancel', (ev) => {
+  if (updateApplying) ev.preventDefault();
+});
+
+$('updateDialog').addEventListener('close', () => {
+  $('updateDialog').returnValue = '';
+  if (latestUpdate && latestUpdate.update_available && !updateApplying) {
+    $('updateBar').hidden = false;
+  }
+});
+
+$('updDlgApply').addEventListener('click', () => applyUpdateFlow());
+$('updDlgGitHub').addEventListener('click', () => {
+  if (latestUpdate && latestUpdate.release_url) {
+    postJSON('/api/open-url', { url: latestUpdate.release_url }).catch(() => {});
+  }
+});
+
+$('btnUpdateBarDetails').addEventListener('click', () => openUpdateDialog(latestUpdate));
+$('btnUpdateBarInstall').addEventListener('click', () => {
+  openUpdateDialog(latestUpdate);
+  applyUpdateFlow();
+});
+
 $('btnCheckUpdate').addEventListener('click', async () => {
+  if (latestUpdate && latestUpdate.update_available && latestUpdate.latest_version) {
+    openUpdateDialog(latestUpdate);
+    return;
+  }
   const btn = $('btnCheckUpdate');
-  const note = $('updateStatus');
+  const rowDesc = $('updateRowDesc');
   btn.disabled = true;
-  note.hidden = false;
-  note.textContent = 'Проверяем наличие новой версии…';
+  btn.textContent = 'Проверка…';
+  rowDesc.textContent = 'Проверяем наличие новой версии…';
   try {
     const res = await fetch('/api/update/check');
     const info = await res.json();
+    if (!res.ok) {
+      throw new Error((info && info.error) || ('HTTP ' + res.status));
+    }
+    latestUpdate = info;
     if (!info.configured) {
-      note.textContent = 'Текущая версия: v' + (info.current_version || '1.0.0') + '. Репозиторий автообновлений не задан в этой сборке.';
-      return;
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.0.1') + ' · Репозиторий обновлений не задан';
+      showToast('Автообновление не настроено в этой сборке');
+    } else if (info.update_available) {
+      promptedUpdateVersion = info.latest_version;
+      openUpdateDialog(info);
+    } else {
+      rowDesc.textContent = 'Установлена последняя версия (v' + info.current_version + ')';
+      showToast('У вас установлена последняя версия');
     }
-    if (!info.update_available) {
-      note.textContent = 'У вас последняя версия (v' + info.current_version + ').';
-      return;
-    }
-    note.innerHTML = '';
-    const msg = document.createElement('span');
-    msg.textContent = 'Доступна версия v' + info.latest_version + (info.sha256 ? ' (SHA-256 проверен). ' : '. ');
-    note.appendChild(msg);
-    if (info.download_url) {
-      const inst = document.createElement('button');
-      inst.type = 'button';
-      inst.className = 'btn btn-accent btn-sm';
-      inst.textContent = 'Установить и закрыть';
-      inst.addEventListener('click', async () => {
-        inst.disabled = true;
-        note.textContent = 'Скачиваем и проверяем обновление…';
-        try {
-          await postJSON('/api/update/apply');
-          note.textContent = 'Обновление установлено — запустите Kordon.exe заново.';
-        } catch (err) {
-          note.textContent = 'Ошибка обновления: ' + err.message;
-          inst.disabled = false;
-        }
-      });
-      note.appendChild(inst);
-    } else if (info.release_url) {
-      const lnk = document.createElement('button');
-      lnk.type = 'button';
-      lnk.className = 'btn btn-sm';
-      lnk.textContent = 'Открыть релиз';
-      lnk.addEventListener('click', () => postJSON('/api/open-url', { url: info.release_url }));
-      note.appendChild(lnk);
-    }
+    await pollStatus();
   } catch (e) {
-    note.textContent = 'Не удалось проверить обновления: ' + e.message;
+    rowDesc.textContent = 'Не удалось проверить обновления: ' + e.message;
+    showToast('Ошибка проверки обновлений');
   } finally {
     btn.disabled = false;
+    if (!latestUpdate || !latestUpdate.update_available) {
+      btn.textContent = 'Проверить';
+    }
   }
 });
 
@@ -2491,31 +3102,46 @@ $('btnRestoreDNS').addEventListener('click', async () => {
   }
 });
 
-$('btnUninstall').addEventListener('click', async () => {
-  const btn = $('btnUninstall');
-  const now = Date.now();
-  if (now > uninstallArmedUntil) {
-    uninstallArmedUntil = now + 4500;
-    btn.classList.add('btn-danger-armed');
-    btn.textContent = 'Подтвердить удаление?';
-    setTimeout(() => {
-      if (Date.now() >= uninstallArmedUntil) {
-        btn.classList.remove('btn-danger-armed');
-        btn.textContent = 'Полный сброс и удаление следов';
-      }
-    }, 4600);
-    return;
-  }
+// Destructive Full Uninstall via native <dialog> confirmation (safe default = Cancel)
+$('btnUninstall').addEventListener('click', () => {
+  $('uninstallDialog').showModal();
+});
+
+$('uninstallDialog').addEventListener('close', () => {
+  $('uninstallDialog').returnValue = '';
+});
+
+$('uninstDlgConfirm').addEventListener('click', async () => {
+  const btn = $('uninstDlgConfirm');
   btn.disabled = true;
   btn.textContent = 'Удаление…';
   try {
     await postJSON('/api/system/uninstall');
+    $('uninstallDialog').close('confirmed');
     showToast('Все следы Kordon удалены, выход…');
   } catch (e) {
     btn.disabled = false;
+    btn.textContent = 'Удалить и выйти';
     showToast('Ошибка: ' + e.message);
   }
 });
+
+// Progressive enhancement for <dialog closedby="any"> light-dismiss
+if (!('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutside = (e, dlg) => {
+    const r = dlg.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    dlg.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e, dlg); });
+    dlg.addEventListener('pointerup', (e) => {
+      if (pressedOutside && isOutside(e, dlg) && !(dlg.id === 'updateDialog' && updateApplying)) {
+        dlg.close();
+      }
+    });
+  }
+}
 
 async function copyDiagnosticsReport(btn) {
   btn.disabled = true;
@@ -2534,11 +3160,12 @@ $('btnToolsDiag').addEventListener('click', () => copyDiagnosticsReport($('btnTo
 
 $('btnRouterExport').addEventListener('click', async () => {
   const box = $('routerBox');
+  const btn = $('btnRouterExport');
   if (!box.hidden) {
     box.hidden = true;
+    btn.textContent = 'Показать';
     return;
   }
-  const btn = $('btnRouterExport');
   btn.disabled = true;
   try {
     const res = await fetch('/api/export/router');
@@ -2547,6 +3174,7 @@ $('btnRouterExport').addEventListener('click', async () => {
     $('routerSummary').textContent = data.summary || 'Конфиг nfqws2 для роутера';
     $('routerConfig').textContent = data.config || '';
     box.hidden = false;
+    btn.textContent = 'Скрыть';
   } catch (e) {
     showToast('Ошибка экспорта: ' + e.message);
   } finally {

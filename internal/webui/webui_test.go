@@ -93,10 +93,11 @@ func TestEmbeddedUIMatchesBackendJSONContracts(t *testing.T) {
 	}
 	html := string(raw)
 
-	// Guard against regression of tgproxy.ProxyEntry, dns.AIServiceCheck, and Stage 2 API contracts
+	// Guard against regression of tgproxy.ProxyEntry, dns.AIServiceCheck, Stage 2, and auto-update dialog contracts
 	for _, mustContain := range []string{
 		"p.host", "p.ping_ms", "p.tg_link", "p.fake_tls", "s.ping_ms",
 		"/api/vpns/stop", "/api/site/probe", "/api/ecmp/reprobe", "/api/export/router", "disable_nodriver_fallback",
+		"st.update", "updateDialog", "uninstallDialog", "/api/update/apply", "res.relaunching",
 	} {
 		if !strings.Contains(html, mustContain) {
 			t.Errorf("ui/index.html missing expected backend JSON/API contract %q", mustContain)

@@ -45,6 +45,7 @@ type Server struct {
 	Manager            *l3engine.Manager
 	Synthesizer        *l3engine.Synthesizer
 	Guard              *anticheat.Guard
+	UpdateMonitor      *updater.Monitor
 	Logs               *logbuf.Ring
 	OnProfileSaved     func(l3engine.Profile)
 	OnStart            func() error
@@ -55,6 +56,7 @@ type Server struct {
 	OnFullUninstall    func() error
 	OnStopConflicts    func() ([]string, error)
 	OnStopVPNs         func() ([]string, error)
+	OnUpdateRestart    func(exePath string)
 	OnShutdown         func()
 }
 
@@ -138,10 +140,18 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.NoDriverStatusFunc != nil {
 		noDrv = s.NoDriverStatusFunc()
 	}
+	updateSnap := updater.StatusSnapshot{
+		CurrentVersion: updater.CurrentVersion,
+		Configured:     updater.IsConfigured(),
+	}
+	if s.UpdateMonitor != nil {
+		updateSnap = s.UpdateMonitor.Status()
+	}
 	synthStep, synthTotal := s.Synthesizer.ProgressStep()
 	payload := map[string]any{
 		"version":            updater.CurrentVersion,
 		"update_configured":  updater.IsConfigured(),
+		"update":             updateSnap,
 		"engine":             s.Manager.Status(),
 		"anticheat":          s.Guard.Status(),
 		"nodriver":           noDrv,
@@ -720,7 +730,15 @@ func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	info, err := updater.CheckLatest(r.Context())
+	var (
+		info *updater.UpdateInfo
+		err  error
+	)
+	if s.UpdateMonitor != nil {
+		info, err = s.UpdateMonitor.CheckNow(r.Context())
+	} else {
+		info, err = updater.CheckLatest(r.Context())
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		writeJSON(w, map[string]string{"error": err.Error()})
@@ -739,7 +757,15 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": "репозиторий обновлений не настроен в этой сборке"})
 		return
 	}
-	info, err := updater.CheckLatest(r.Context())
+	var (
+		info *updater.UpdateInfo
+		err  error
+	)
+	if s.UpdateMonitor != nil {
+		info, err = s.UpdateMonitor.CheckNow(r.Context())
+	} else {
+		info, err = updater.CheckLatest(r.Context())
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		writeJSON(w, map[string]string{"error": err.Error()})
@@ -767,8 +793,18 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, map[string]string{"status": "updated", "version": info.LatestVersion})
-	if s.OnShutdown != nil {
+	relaunching := s.OnUpdateRestart != nil
+	writeJSON(w, map[string]any{
+		"status":      "updated",
+		"version":     info.LatestVersion,
+		"relaunching": relaunching,
+	})
+	if s.OnUpdateRestart != nil {
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			s.OnUpdateRestart(exe)
+		}()
+	} else if s.OnShutdown != nil {
 		go func() {
 			time.Sleep(400 * time.Millisecond)
 			s.OnShutdown()

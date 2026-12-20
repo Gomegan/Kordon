@@ -46,6 +46,7 @@ func main() {
 	minimized := flag.Bool("minimized", false, "Start minimized in the Windows system tray without opening the desktop window")
 	consoleMode := flag.Bool("console", false, "Run attached to terminal without tray icon or desktop window")
 	openUI := flag.Bool("open-ui", false, "Open the Kordon window on startup (default in desktop mode)")
+	relaunchWait := flag.Bool("relaunch", false, "Internal: wait briefly for previous instance to exit during self-update")
 	flag.Parse()
 
 	if *restoreDNSOnly {
@@ -78,8 +79,28 @@ func main() {
 	}
 
 	// Single-Instance Guard: never allow two competing Kordon / winws2 / WinDivert instances!
+	var releaseInstanceOnce sync.Once
+	var rawReleaseMutex func()
+	releaseInstance := func() {
+		releaseInstanceOnce.Do(func() {
+			if rawReleaseMutex != nil {
+				rawReleaseMutex()
+			}
+		})
+	}
 	if !*synthOnly {
-		releaseMutex, acquired := acquireSingleInstance()
+		var acquired bool
+		attempts := 1
+		if *relaunchWait {
+			attempts = 40 // up to 8s waiting for previous Kordon.exe to finish DNS restore & exit
+		}
+		for i := 0; i < attempts; i++ {
+			rawReleaseMutex, acquired = acquireSingleInstance()
+			if acquired {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
 		if !acquired {
 			if desktopMode {
 				if !notifyExistingInstance() {
@@ -90,7 +111,12 @@ func main() {
 			}
 			return
 		}
-		defer releaseMutex()
+		defer releaseInstance()
+		if *relaunchWait {
+			if exe, err := os.Executable(); err == nil && exe != "" {
+				updater.CleanupOldBinary(exe)
+			}
+		}
 	}
 
 	// Capture logs into an in-memory ring buffer so UI always shows live output even in GUI mode.
@@ -122,6 +148,7 @@ func main() {
 	synth.ISPStore = ispStore
 	guard := anticheat.NewGuard()
 	synth.IsGameRunning = guard.ActiveGame
+	updateMonitor := updater.NewMonitor()
 
 	winMgr := &desktop.Manager{
 		Title:      "Kordon",
@@ -380,6 +407,17 @@ func main() {
 		stop()
 		tray.Quit()
 	}
+	requestUpdateRestart := func(exePath string) {
+		log.Println("[updater] завершение текущей версии и запуск обновлённого Kordon...")
+		userStopped.Store(true)
+		cleanup(false)
+		releaseInstance()
+		if err := updater.RelaunchSelf(exePath); err != nil {
+			log.Printf("[updater] не удалось запустить обновлённый Kordon автоматически: %v", err)
+		}
+		stop()
+		tray.Quit()
+	}
 	systemShutdown := func() {
 		userStopped.Store(true)
 		cleanup(true)
@@ -402,6 +440,7 @@ func main() {
 		Manager:            mgr,
 		Synthesizer:        synth,
 		Guard:              guard,
+		UpdateMonitor:      updateMonitor,
 		Logs:               logs,
 		OnStart:            startProtection,
 		OnStop:             stopProtection,
@@ -411,6 +450,7 @@ func main() {
 		OnStopVPNs:         handleStopVPNs,
 		OnRestoreDNS:       handleRestoreDNS,
 		OnFullUninstall:    handleFullUninstall,
+		OnUpdateRestart:    requestUpdateRestart,
 		OnProfileSaved: func(p l3engine.Profile) {
 			if dnsSrv != nil {
 				dnsSrv.SetAIUnlock(p.AIUnlockEnabled)
@@ -455,6 +495,9 @@ func main() {
 
 	// Start Health Watchdog (lightweight, pauses automatically while any game is running)
 	go synth.RunWatchdog(ctx, 4*time.Minute)
+
+	// Start automatic GitHub Releases update check shortly after DNS/engine warmup + every 6 hours
+	go updateMonitor.RunAutoCheck(ctx, 2500*time.Millisecond, 12*time.Second, 6*time.Hour, log.Printf)
 
 	// Startup flow: start saved profile immediately (~0.5s), then apply Smart Startup:
 	// - Explicit -synthesize or first-ever launch -> run full synthesis.
