@@ -135,9 +135,35 @@ func newECMPManager(api *wdAPI) *ecmpManager {
 	m.inSnap.Store(&emptyIn)
 	m.probeSnap.Store(&emptyProbe)
 
+	// Open ONE static inbound WinDivert handle once at startup (strictly Discord Voice server
+	// source ports 19200-19400, 50000-50500 — 0 game traffic touched).
+	// Avoids every 60-second WFP transaction and prevents FWP_E_IN_USE (0x8032000A) mid-game!
+	if api != nil {
+		if h, err := api.openHandle(BuildDiscordNATStaticInboundFilter(), -102); err != nil {
+			log.Printf("[gamefilter] ECMP Smart-Port: не удалось открыть статический inbound-фильтр (%v) — откат на Zero-Ping", err)
+		} else {
+			done := make(chan struct{})
+			m.inHandle = h
+			m.inDone = done
+			m.wg.Add(1)
+			go m.runInboundLoop(h, done)
+		}
+	}
+
 	m.wg.Add(1)
 	go m.reapLoop()
 	return m
+}
+
+// Available reports whether the persistent static inbound NAT handle is open and ready.
+func (m *ecmpManager) Available() bool {
+	if m == nil || m.stopping.Load() {
+		return false
+	}
+	m.inMu.Lock()
+	ok := m.inHandle != 0 && m.inHandle != syscall.InvalidHandle
+	m.inMu.Unlock()
+	return ok
 }
 
 // Stop tears down the inbound WinDivert handle and closes all reserved/standby UDP sockets cleanly.
@@ -905,55 +931,24 @@ func (m *ecmpManager) shouldLogServerLocked(srv ecmpServerKey) bool {
 	return true
 }
 
-// syncInboundFilter opens, swaps (zero-drop!), or closes the ultra-narrow inbound WinDivert handle.
+// syncInboundFilter verifies the persistent static inbound NAT handle is active.
+// Because m.inSnap is published atomically in RAM and the static Discord-port inbound handle
+// is opened once at startup, 60s port rotations require ZERO WinDivertOpen/WFP transactions!
 func (m *ecmpManager) syncInboundFilter(mappings []NATMapping) error {
-	if m.stopping.Load() {
+	if m.stopping.Load() || len(mappings) == 0 {
 		return nil
 	}
-	filter := BuildDiscordNATInboundFilter(mappings)
-
-	m.inMu.Lock()
-	defer m.inMu.Unlock()
-
-	if m.stopping.Load() {
-		return nil
-	}
-	oldH := m.inHandle
-	if filter == "" {
-		if oldH != 0 && oldH != syscall.InvalidHandle {
-			m.inHandle = syscall.InvalidHandle
-			m.inDone = nil
-			m.api.shutdownHandle(oldH, wdShutdownRecv)
-		}
-		return nil
-	}
-
-	nextPrio := int16(-103)
-	if m.inPrio == -103 {
-		nextPrio = -102
-	}
-	newH, err := m.api.openHandle(filter, nextPrio)
-	if err != nil {
-		return fmt.Errorf("open inbound NAT handle: %w", err)
-	}
-
-	newDone := make(chan struct{})
-	m.inHandle = newH
-	m.inPrio = nextPrio
-	m.inDone = newDone
-	m.wg.Add(1)
-	go m.runInboundLoop(newH, newDone)
-
-	// Shut down recv on old handle AFTER newH is live: old loop drains remaining in-flight
-	// packets, rewrites their dstPort, re-injects them, closes oldH, and exits with 0% loss!
-	if oldH != 0 && oldH != syscall.InvalidHandle {
-		m.api.shutdownHandle(oldH, wdShutdownRecv)
+	if !m.Available() {
+		return fmt.Errorf("static inbound NAT handle unavailable")
 	}
 	return nil
 }
 
-// runInboundLoop captures ONLY returning UDP packets from mapped Discord voice servers,
-// rewrites dstPort (mappedPort -> origDiscordSrcPort), recalculates checksum, and delivers to Discord.
+// runInboundLoop captures ONLY returning UDP packets from Discord voice server ports,
+// rewrites dstPort (mappedPort -> origDiscordSrcPort) for active ECMP NAT mappings via lock-free
+// atomic snapshot, recalculates checksum, and delivers to Discord.
+// Live probe replies (unmapped candidate ports) pass untouched to probeServer; delayed probe replies
+// arriving on an already-promoted NAT port are silently dropped so Discord never sees them.
 func (m *ecmpManager) runInboundLoop(h syscall.Handle, done chan struct{}) {
 	defer func() {
 		m.api.closeHandle(h)
@@ -970,11 +965,6 @@ func (m *ecmpManager) runInboundLoop(h syscall.Handle, done chan struct{}) {
 		}
 		pkt := buf[:n]
 
-		// Silently drop any delayed reply belonging to Kordon's own ECMP probe sockets
-		if IsKordonProbeDiscoveryResponse(pkt) {
-			continue
-		}
-
 		srcIP, _, srcPort, dstPort, _, valid := ParseIPv4UDP(pkt)
 		if !valid {
 			m.api.sendPacket(h, pkt, &addr)
@@ -988,6 +978,10 @@ func (m *ecmpManager) runInboundLoop(h syscall.Handle, done chan struct{}) {
 				SrcPort:       srcPort,
 				MappedDstPort: dstPort,
 			}]; entry != nil {
+				// Drop delayed Kordon echo probe replies on an already-promoted NAT port
+				if IsKordonProbeDiscoveryResponse(pkt) {
+					continue
+				}
 				entry.lastSeen.Store(time.Now().UnixNano())
 				RewriteUDPDstPort(pkt, entry.flow.SrcPort)
 				m.api.calcPacketChecksums(pkt, &addr)

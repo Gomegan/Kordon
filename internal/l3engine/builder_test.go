@@ -631,3 +631,29 @@ func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
 		t.Errorf("router export must not contain Windows-only --wf- flags: %s", rExp.Config)
 	}
 }
+
+func TestGitHubFastlyExclusionAndTwitchQUICFallback(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	exclRaw, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	excl := string(exclRaw)
+	for _, dom := range []string{"github.com", "githubusercontent.com", "githubassets.com"} {
+		if !strings.Contains(excl, dom) {
+			t.Errorf("kordon-ru-exclude.txt missing Fastly/GitHub exclusion %q", dom)
+		}
+	}
+
+	quicDomains := EffectiveQUICDropDomains(p)
+	quicJoined := strings.Join(quicDomains, ",")
+	for _, dom := range []string{"twitch.tv", "twitchcdn.net", "jtvnw.net"} {
+		if !strings.Contains(quicJoined, dom) {
+			t.Errorf("EffectiveQUICDropDomains missing Twitch QUIC-drop domain %q", dom)
+		}
+	}
+}

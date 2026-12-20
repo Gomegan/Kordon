@@ -248,6 +248,15 @@ func TestDiscordDiscoveryAndECMPNATPackets(t *testing.T) {
 			if err := CompileFilter(dllPath, f16); err != nil {
 				t.Fatalf("WinDivert rejected 16-flow inbound NAT filter:\n%s\nerr: %v", f16, err)
 			}
+
+			// Verify persistent static Discord inbound NAT filter compiles cleanly in WinDivert.dll
+			fStatic := BuildDiscordNATStaticInboundFilter()
+			if err := CompileFilter(dllPath, fStatic); err != nil {
+				t.Fatalf("WinDivert rejected static Discord inbound NAT filter:\n%s\nerr: %v", fStatic, err)
+			}
+			if !IsDiscordVoicePort(19333) || !IsDiscordVoicePort(50000) || IsDiscordVoicePort(443) || IsDiscordVoicePort(9042) || IsDiscordVoicePort(15042) {
+				t.Fatalf("IsDiscordVoicePort classification mismatch")
+			}
 		}
 	}
 }

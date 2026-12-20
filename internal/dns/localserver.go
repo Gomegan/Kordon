@@ -1717,12 +1717,21 @@ aiFallbackDoH:
 		s.twitchMu.RLock()
 		activeURL := s.twitchActiveURL
 		twChecked := s.twitchStatus.Checked
+		twPinnedIP := net.ParseIP(strings.TrimSpace(s.twitchStatus.ProxyIP)).To4()
 		s.twitchMu.RUnlock()
 		if activeURL != "" {
 			// Suppress Type 65 HTTPS/SVCB and AAAA so Chrome never bypasses our SNI proxy via ipv4hint/HTTP3/IPv6!
 			if qtype == TypeHTTPS || qtype == TypeAAAA {
 				if empty := buildEmptyNOERROR(query); empty != nil {
 					return empty, true
+				}
+			}
+			// Fast-path: serve the already-verified live SNI-proxy IP straight from RAM (<0.05 ms)
+			// instead of waiting 300-600 ms (or 2.5 s timeout) for a DoH lookup to xbox-dns.ru on every TTL expiry!
+			if qtype == TypeA && twChecked && twPinnedIP != nil {
+				if pinnedResp := buildSingleAResponse(query, twPinnedIP, 120); pinnedResp != nil {
+					s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+					return pinnedResp, true
 				}
 			}
 			twCtx, twCancel := context.WithTimeout(ctx, 2500*time.Millisecond)

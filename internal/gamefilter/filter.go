@@ -351,6 +351,20 @@ const (
 	ecmpProbeSSRCMask  uint32 = 0xFFFFFF00
 )
 
+// IsDiscordVoicePort reports whether port falls within Discord's Voice/Stream UDP server port bands.
+func IsDiscordVoicePort(port uint16) bool {
+	return (port >= 19200 && port <= 19400) || (port >= 50000 && port <= 50500)
+}
+
+// BuildDiscordNATStaticInboundFilter constructs a single persistent WinDivert 2.2 inbound filter
+// matching ONLY returning UDP traffic from Discord Voice/Stream server port bands.
+// Opened ONCE at GameFilter startup (before any anti-cheat/game starts), it eliminates ALL
+// runtime WinDivertOpen/WinDivertClose WFP kernel transactions on 60s Discord port rotations
+// and prevents FWP_E_IN_USE (0x8032000A) errors while touching 0 game traffic.
+func BuildDiscordNATStaticInboundFilter() string {
+	return "inbound and ip and udp and not loopback and not impostor and ((udp.SrcPort >= 19200 and udp.SrcPort <= 19400) or (udp.SrcPort >= 50000 and udp.SrcPort <= 50500))"
+}
+
 // BuildDiscordNATInboundFilter constructs an ultra-narrow WinDivert 2.2 inbound filter
 // matching ONLY packets returning from active NAT-mapped Discord Voice/Stream servers
 // to Kordon's pinned ECMP local UDP ports. Returns empty string if no mappings are active.

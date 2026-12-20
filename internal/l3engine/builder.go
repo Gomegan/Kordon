@@ -61,6 +61,8 @@ var baseQUICDropDomains = []string{
 	"discord.com", "cdn.discordapp.com", "media.discordapp.net",
 	"discord-attachments-uploads-prd.storage.googleapis.com",
 	"x.com", "twitter.com", "twimg.com", "vidiq.com",
+	// Twitch web/JS/thumbnails (Fastly & CloudFront UDP 443 routinely blackhole in RF, stalling page loads)
+	"twitch.tv", "twitchcdn.net", "jtvnw.net",
 }
 
 var aiQUICDropDomains = []string{
@@ -306,6 +308,10 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		"download4.epicgames.com",
 		"epicgames-download1.akamaized.net",
 		"fastly-download.epicgames.com",
+		// GitHub & Fastly release download CDNs (unblocked in RF; TLS desync/multidisorder degrades Fastly speed by 25-40% and causes 2s stalls)
+		"github.com",
+		"githubusercontent.com",
+		"githubassets.com",
 		// Riot Games / Vanguard / Valorant attestation & session servers (never desync TLS)
 		"riotgames.com",
 		"riotgames.net",

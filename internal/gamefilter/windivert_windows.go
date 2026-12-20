@@ -425,6 +425,8 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 	ownerRes := newPortOwnerResolver()
 	var curPrio int16 = -100
 	lastPrune := time.Now()
+	var swapBackoffUntil time.Time
+	var lastSwapWarnAt time.Time
 
 	asyncSender := func(pkt []byte, addr wdAddress, withTSPUFakes bool) {
 		e.sendFromAsyncProbe(api, pkt, addr, discordBlob, quicBlob, withTSPUFakes)
@@ -483,7 +485,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// pin to a pre-warmed (0 ms) or freshly probed (~110 ms) clean ECMP local port!
 		// Mid-call RTP streams (already connected before Kordon started) are intentionally NOT
 		// remapped so existing calls experience zero audio interruption.
-		if ecmpMgr != nil && isDiscord && IsDiscordDiscoveryPacket(pkt) && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
+		if ecmpMgr != nil && ecmpMgr.Available() && isDiscord && IsDiscordVoicePort(dstPort) && IsDiscordDiscoveryPacket(pkt) && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
 			if entry, ok := ecmpMgr.TryAssignStandby(key, ownerExe); ok {
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
 				api.calcPacketChecksums(pkt, &addr)
@@ -541,7 +543,9 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 
 		// Once a 5-tuple hits CutoffAfterPackets (confirmed active match or Discord voice/stream!),
 		// perform Zero-Drop Handle Swap excluding ONLY this exact 5-tuple in the Windows kernel!
-		if st.count == CutoffAfterPackets {
+		// If Windows WFP is temporarily locked (e.g. FWP_E_IN_USE during active kernel anti-cheat),
+		// back off cleanly for 60s without log spam while keeping established flows fake-free.
+		if st.count == CutoffAfterPackets && !now.Before(swapBackoffUntil) {
 			newExcluded := e.recordEstablished(key)
 			nextPrio := int16(-101)
 			if curPrio == -101 {
@@ -550,7 +554,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			newFilter := BuildFilterWithOptions(newExcluded, opts)
 			newH, err := api.openHandle(newFilter, nextPrio)
 			if err != nil {
-				log.Printf("[gamefilter] предупреждение при обновлении фильтра для %s: %v", key, err)
+				swapBackoffUntil = now.Add(60 * time.Second)
+				if now.Sub(lastSwapWarnAt) >= 5*time.Minute {
+					lastSwapWarnAt = now
+					log.Printf("[gamefilter] WFP временно занят (%v) — потоки работают в мягком режиме без фейков (повтор через 60с)", err)
+				}
 			} else {
 				api.shutdownHandle(curH, wdShutdownRecv)
 				for {

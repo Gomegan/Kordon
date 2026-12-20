@@ -104,6 +104,9 @@ playvalorant.com
 pvp.net
 rgpub.io
 rdatasrv.net
+github.com
+githubusercontent.com
+githubassets.com
 gosuslugi.ru
 gov.ru
 nalog.ru

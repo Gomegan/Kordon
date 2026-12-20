@@ -578,3 +578,37 @@ func TestLiveGeminiHealOptional(t *testing.T) {
 	t.Logf("LIVE GEMINI HEAL in %v: provider=%q main=%s gem=%s ping=%dms",
 		time.Since(started).Round(time.Millisecond), srv.aiStatus.Provider, srv.aiStatus.ProxyIP, srv.geminiProxyIP, srv.aiStatus.PingMs)
 }
+
+func TestTwitchPinnedRAMFastPath(t *testing.T) {
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	srv.twitchMu.Lock()
+	srv.twitchActiveURL = "https://unreachable.invalid/dns-query"
+	srv.twitchStatus = AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "xbox-dns.ru",
+		ProxyIP:  "87.228.47.197",
+		PingMs:   120,
+	}
+	srv.twitchMu.Unlock()
+
+	for _, host := range []string{"gql.twitch.tv", "usher.ttvnw.net"} {
+		qA, err := encodeDNSQuery(host, TypeA)
+		if err != nil {
+			t.Fatalf("encode %s: %v", host, err)
+		}
+		qA[0], qA[1] = 0x55, 0x66
+		started := time.Now()
+		resp, ok := srv.resolveWireQuery(context.Background(), qA)
+		if !ok {
+			t.Fatalf("expected RAM fast-path for %s to succeed even with unreachable DoH URL", host)
+		}
+		if elapsed := time.Since(started); elapsed > 50*time.Millisecond {
+			t.Fatalf("expected instant RAM fast-path (<50ms) for %s, took %v", host, elapsed)
+		}
+		ips, _, err := decodeDNSResponse(resp)
+		if err != nil || len(ips) != 1 || ips[0].String() != "87.228.47.197" {
+			t.Fatalf("unexpected pinned IP for %s: ips=%v err=%v", host, ips, err)
+		}
+	}
+}
