@@ -1684,6 +1684,13 @@
             </span>
             <input class="w-switch" type="checkbox" role="switch" id="pDCEcmp" checked>
           </label>
+          <label class="list-row" for="pGameEcmp">
+            <span class="lr-copy">
+              <span class="lr-title">Умный маршрут игр (ECMP Smart-Port)</span>
+              <span class="lr-desc">Выбирает быстрый UDP-порт без потерь при входе в матч (Fortnite, Roblox, Unreal/RakNet)</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pGameEcmp" checked>
+          </label>
           <label class="list-row" for="pYTQuic">
             <span class="lr-copy">
               <span class="lr-title">Принудительный TCP для YouTube</span>
@@ -1866,7 +1873,7 @@
 
       <div class="sec-head">
         <span class="sec-label">Система</span>
-        <span class="page-sub" id="appVersion">v1.1.0</span>
+        <span class="page-sub" id="appVersion">v1.2.0</span>
       </div>
 
       <div class="card">
@@ -2237,6 +2244,7 @@ function syncProfileControls(p) {
     $('pCov').value = p.coverage_mode || 'all_foreign';
     $('pAntiDropECH').checked = !p.disable_anti_drop_ech;
     $('pDCEcmp').checked = !p.discord_ecmp_disabled;
+    $('pGameEcmp').checked = !p.game_ecmp_disabled;
     $('pYTQuic').checked = !!p.youtube_quic_drop;
     $('pWD').checked = !!p.watchdog_enabled;
     $('pAC').checked = !!p.anticheat_auto;
@@ -2511,9 +2519,17 @@ function renderStatus(st) {
   }
 
   // Dynamic concise subtitles
-  $('descGames').textContent = (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0)
-    ? ('Голос Discord: чистый маршрут ECMP · ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь')
-    : 'Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP';
+  const gameEcmpActive = gf.game_ecmp_mapped_flows > 0 && gf.game_ecmp_best_rtt_ms > 0;
+  const dcEcmpActive = gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0;
+  if (gameEcmpActive && dcEcmpActive) {
+    $('descGames').textContent = 'Игры ECMP: ' + gf.game_ecmp_best_rtt_ms + ' мс · Discord: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
+  } else if (gameEcmpActive) {
+    $('descGames').textContent = 'Игры: чистый маршрут ECMP · ' + gf.game_ecmp_best_rtt_ms + ' мс · 0% потерь';
+  } else if (dcEcmpActive) {
+    $('descGames').textContent = 'Голос Discord: чистый маршрут ECMP · ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
+  } else {
+    $('descGames').textContent = 'Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP';
+  }
 
   const ai = st.ai_status || {};
   $('descAI').textContent = (prof.ai_unlock_enabled && ai.proxy_ip)
@@ -2718,7 +2734,7 @@ async function runAICheck(refresh) {
 $('btnAICheck').addEventListener('click', () => runAICheck(false));
 $('btnAIRefresh').addEventListener('click', () => runAICheck(true));
 
-for (const id of ['pYT', 'pDC', 'pCF', 'pGM', 'pGEN', 'pDCV', 'pGF', 'pWS', 'pCov', 'pAntiDropECH', 'pDCEcmp', 'pYTQuic', 'pWD', 'pAC', 'pNoDriver', 'pSS']) {
+for (const id of ['pYT', 'pDC', 'pCF', 'pGM', 'pGEN', 'pDCV', 'pGF', 'pWS', 'pCov', 'pAntiDropECH', 'pDCEcmp', 'pGameEcmp', 'pYTQuic', 'pWD', 'pAC', 'pNoDriver', 'pSS']) {
   $(id).addEventListener('input', () => setAdvDirty(true));
   $(id).addEventListener('change', () => setAdvDirty(true));
 }
@@ -2946,6 +2962,7 @@ $('btnSaveAdv').addEventListener('click', async () => {
     coverage_mode: $('pCov').value,
     disable_anti_drop_ech: !$('pAntiDropECH').checked,
     discord_ecmp_disabled: !$('pDCEcmp').checked,
+    game_ecmp_disabled: !$('pGameEcmp').checked,
     youtube_quic_drop: $('pYTQuic').checked,
     watchdog_enabled: $('pWD').checked,
     anticheat_auto: $('pAC').checked,
@@ -3271,7 +3288,7 @@ $('docForm').addEventListener('submit', async (e) => {
 function openUpdateDialog(info) {
   if (!info || !info.update_available) return;
   const dlg = $('updateDialog');
-  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.1.0';
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.2.0';
   const nextV = info.latest_version || '';
   $('updDlgTitle').textContent = 'Доступно обновление Kordon';
   $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
@@ -3316,7 +3333,7 @@ function renderUpdateState(st) {
 
   const rowDesc = $('updateRowDesc');
   const checkBtn = $('btnCheckUpdate');
-  const curV = upd.current_version || st.version || '1.1.0';
+  const curV = upd.current_version || st.version || '1.2.0';
 
   if (!upd.configured) {
     rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
@@ -3447,7 +3464,7 @@ $('btnCheckUpdate').addEventListener('click', async () => {
     }
     latestUpdate = info;
     if (!info.configured) {
-      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.1.0') + ' · Репозиторий обновлений не задан';
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.2.0') + ' · Репозиторий обновлений не задан';
       showToast('Автообновление не настроено в этой сборке');
     } else if (info.update_available) {
       promptedUpdateVersion = info.latest_version;

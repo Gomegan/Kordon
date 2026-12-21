@@ -3,6 +3,9 @@
 package gamefilter
 
 import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -14,13 +17,30 @@ import (
 )
 
 const (
-	maxActiveNATMappings = 16
-	ecmpProbeCandidates  = 6
-	ecmpProbeSpacing     = 25 * time.Millisecond
-	ecmpProbeHardTimeout = 380 * time.Millisecond
-	ecmpStandbyTTL       = 2 * time.Minute
-	ecmpFallbackCooldown = 3 * time.Minute
+	maxActiveNATMappings            = 24
+	ecmpProbeCandidates             = 8
+	ecmpRobloxRaceCandidates        = 12
+	ecmpDiscordProbeCount           = 3
+	ecmpProbeSpacing                = 25 * time.Millisecond
+	ecmpGameProbeCount              = 4
+	ecmpGameProbeSpacing            = 45 * time.Millisecond
+	ecmpProbeHardTimeout            = 450 * time.Millisecond
+	ecmpGameProbeHardTimeout        = 500 * time.Millisecond
+	ecmpFirstReplyTimeout           = 650 * time.Millisecond
+	ecmpFirstReplyDrainWindow       = 550 * time.Millisecond
+	maxConcurrentGameProbes         = 3
+	ecmpStandbyTTL                  = 2 * time.Minute
+	ecmpFallbackCooldown            = 3 * time.Minute
+	probeKindNone             uint8 = 0
+	probeKindDiscord          uint8 = 1
+	probeKindGame             uint8 = 2
 )
+
+const wsaEMsgSize = syscall.Errno(10040) // Windows WSAEMSGSIZE
+
+func isUDPMsgSizeErr(err error) bool {
+	return errors.Is(err, wsaEMsgSize)
+}
 
 type ecmpServerKey struct {
 	DstIP   string
@@ -38,6 +58,8 @@ type activeNATEntry struct {
 	mappedPort  uint16
 	reserveConn *net.UDPConn
 	probeRTTMs  int64
+	isGame      bool
+	isQoS       bool
 	createdAt   time.Time
 	lastSeen    atomic.Int64 // UnixNano
 }
@@ -67,43 +89,53 @@ type probeCandidate struct {
 	conn  *net.UDPConn
 	ssrc1 uint32
 	ssrc2 uint32
+	ssrc3 uint32
 }
 
 type probeResult struct {
-	cand    *probeCandidate
-	replies int
-	avgMs   int64
-	minMs   int64
+	cand     *probeCandidate
+	replies  int
+	avgMs    int64
+	minMs    int64
+	maxMs    int64
+	jitterMs int64
+	scoreMs  int64
 }
 
-// ecmpOutboundSender is called from async probe goroutines to flush buffered Discord
+// ecmpOutboundSender is called from async probe goroutines to flush buffered Discord or game
 // packets safely through the active outbound WinDivert handle.
-type ecmpOutboundSender func(pkt []byte, addr wdAddress, withTSPUFakes bool)
+type ecmpOutboundSender func(pkt []byte, addr wdAddress, isGame bool, fakeRepeats int)
 
-// ecmpManager implements Kordon's Discord ECMP Smart-Port NAT:
-// - Probes 6 candidate ephemeral local UDP ports in parallel (~110 ms) against a Discord
-//   Voice/Stream server using standard 74-byte IP Discovery ("echo") packets.
-// - Picks the lowest-RTT, 0%-loss ECMP branch and keeps a hot standby port ready so every
-//   60-second Discord port rotation switches with 0 ms delay.
-// - Transparently rewrites UDP srcPort <-> mappedPort on outbound/inbound using an
-//   ultra-narrow inbound WinDivert filter (ONLY active mapped Discord servers; 0 games touched).
+// ecmpManager implements Kordon's Discord & Tier-1 Game ECMP Smart-Port NAT:
+//   - Probes 6 candidate local UDP ports in parallel against Discord Voice (IP Discovery) or
+//     stateless Tier-1 game handshakes (RakNet, Unreal, STUN, DTLS-HVR).
+//   - Picks the lowest-RTT, 0%-loss ECMP branch and transparently rewrites UDP srcPort <-> mappedPort
+//     via ONE persistent static inbound WinDivert handle (0 runtime WFP churn).
 type ecmpManager struct {
-	api *wdAPI
+	api  *wdAPI
+	opts Options
 
 	outSnap   atomic.Pointer[map[FlowTuple]*activeNATEntry]
 	inSnap    atomic.Pointer[map[natInKey]*activeNATEntry]
-	probeSnap atomic.Pointer[map[uint16]bool]
+	probeSnap atomic.Pointer[map[uint16]uint8]
+	raceSnap  atomic.Pointer[map[natInKey]*firstReplyRace]
 
-	mu            sync.Mutex
-	stopped       bool
-	stopping      atomic.Bool
-	active        map[FlowTuple]*activeNATEntry
-	pending       map[FlowTuple]*pendingFlow
-	probePorts    map[uint16]bool
-	standby       map[ecmpServerKey]*standbyPort
-	warming       map[ecmpServerKey]bool
-	fallbackUntil map[ecmpServerKey]time.Time
-	loggedSrv     map[ecmpServerKey]time.Time
+	mu               sync.Mutex
+	stopped          bool
+	stopping         atomic.Bool
+	active           map[FlowTuple]*activeNATEntry
+	pending          map[FlowTuple]*pendingFlow
+	probePorts       map[uint16]uint8
+	racePorts        map[natInKey]*firstReplyRace
+	standby          map[ecmpServerKey]*standbyPort
+	warming          map[ecmpServerKey]bool
+	fallbackUntil    map[ecmpServerKey]time.Time
+	loggedSrv        map[ecmpServerKey]time.Time
+	qosEntries       map[string]*activeNATEntry
+	qosWarming       map[string]bool
+	qosLastUse       map[string]time.Time
+	gamePortCursor   uint32
+	activeGameProbes int
 
 	inMu     sync.Mutex
 	inHandle syscall.Handle
@@ -114,39 +146,52 @@ type ecmpManager struct {
 	wg     sync.WaitGroup
 }
 
-func newECMPManager(api *wdAPI) *ecmpManager {
+func newECMPManager(api *wdAPI, opts Options) *ecmpManager {
+	if !opts.IncludeDiscordVoice && !opts.IncludeGames && !opts.DiscordECMPPinning && !opts.GameECMPPinning {
+		opts.IncludeDiscordVoice = true
+		opts.DiscordECMPPinning = true
+	}
 	m := &ecmpManager{
 		api:           api,
+		opts:          opts,
 		active:        make(map[FlowTuple]*activeNATEntry),
 		pending:       make(map[FlowTuple]*pendingFlow),
-		probePorts:    make(map[uint16]bool),
+		probePorts:    make(map[uint16]uint8),
+		racePorts:     make(map[natInKey]*firstReplyRace),
 		standby:       make(map[ecmpServerKey]*standbyPort),
 		warming:       make(map[ecmpServerKey]bool),
 		fallbackUntil: make(map[ecmpServerKey]time.Time),
 		loggedSrv:     make(map[ecmpServerKey]time.Time),
+		qosEntries:    make(map[string]*activeNATEntry),
+		qosWarming:    make(map[string]bool),
+		qosLastUse:    make(map[string]time.Time),
 		inHandle:      syscall.InvalidHandle,
 		inPrio:        -102,
 		stopCh:        make(chan struct{}),
 	}
 	emptyOut := make(map[FlowTuple]*activeNATEntry)
 	emptyIn := make(map[natInKey]*activeNATEntry)
-	emptyProbe := make(map[uint16]bool)
+	emptyProbe := make(map[uint16]uint8)
+	emptyRace := make(map[natInKey]*firstReplyRace)
 	m.outSnap.Store(&emptyOut)
 	m.inSnap.Store(&emptyIn)
 	m.probeSnap.Store(&emptyProbe)
+	m.raceSnap.Store(&emptyRace)
 
-	// Open ONE static inbound WinDivert handle once at startup (strictly Discord Voice server
-	// source ports 19200-19400, 50000-50500 — 0 game traffic touched).
-	// Avoids every 60-second WFP transaction and prevents FWP_E_IN_USE (0x8032000A) mid-game!
+	// Open ONE static inbound WinDivert handle once at startup covering enabled Discord Voice
+	// source bands and/or reserved Game ECMP local ports (43000..43127).
+	// Avoids every runtime WFP transaction and prevents FWP_E_IN_USE (0x8032000A) mid-game!
 	if api != nil {
-		if h, err := api.openHandle(BuildDiscordNATStaticInboundFilter(), -102); err != nil {
-			log.Printf("[gamefilter] ECMP Smart-Port: не удалось открыть статический inbound-фильтр (%v) — откат на Zero-Ping", err)
-		} else {
-			done := make(chan struct{})
-			m.inHandle = h
-			m.inDone = done
-			m.wg.Add(1)
-			go m.runInboundLoop(h, done)
+		if inFilter := BuildStaticECMPInboundFilter(opts); inFilter != "" {
+			if h, err := api.openHandle(inFilter, -102); err != nil {
+				log.Printf("[gamefilter] ECMP Smart-Port: не удалось открыть статический inbound-фильтр (%v) — откат на Zero-Ping", err)
+			} else {
+				done := make(chan struct{})
+				m.inHandle = h
+				m.inDone = done
+				m.wg.Add(1)
+				go m.runInboundLoop(h, done)
+			}
 		}
 	}
 
@@ -183,6 +228,11 @@ func (m *ecmpManager) Stop() {
 			toClose = append(toClose, entry.reserveConn)
 		}
 	}
+	for _, entry := range m.qosEntries {
+		if entry != nil && entry.reserveConn != nil {
+			toClose = append(toClose, entry.reserveConn)
+		}
+	}
 	for _, sb := range m.standby {
 		if sb != nil && sb.conn != nil {
 			toClose = append(toClose, sb.conn)
@@ -191,8 +241,13 @@ func (m *ecmpManager) Stop() {
 	m.active = make(map[FlowTuple]*activeNATEntry)
 	m.pending = make(map[FlowTuple]*pendingFlow)
 	m.standby = make(map[ecmpServerKey]*standbyPort)
-	m.probePorts = make(map[uint16]bool)
+	m.probePorts = make(map[uint16]uint8)
+	m.racePorts = make(map[natInKey]*firstReplyRace)
+	m.qosEntries = make(map[string]*activeNATEntry)
+	m.qosWarming = make(map[string]bool)
+	m.qosLastUse = make(map[string]time.Time)
 	m.publishSnapshotsLocked()
+	m.publishRaceSnapshotLocked()
 	m.mu.Unlock()
 
 	m.inMu.Lock()
@@ -219,13 +274,19 @@ func (m *ecmpManager) Stop() {
 	m.wg.Wait()
 }
 
-// IsProbePort is called on the hot outbound path (lock-free) to recognize Kordon's own ECMP probes.
-func (m *ecmpManager) IsProbePort(srcPort uint16) bool {
+// ProbePortKind is called on the hot outbound path (lock-free) to identify Kordon's own
+// Discord or Game ECMP probe packets.
+func (m *ecmpManager) ProbePortKind(srcPort uint16) uint8 {
 	p := m.probeSnap.Load()
 	if p == nil {
-		return false
+		return probeKindNone
 	}
 	return (*p)[srcPort]
+}
+
+// IsProbePort reports whether srcPort belongs to any active Kordon ECMP probe socket.
+func (m *ecmpManager) IsProbePort(srcPort uint16) bool {
+	return m.ProbePortKind(srcPort) != probeKindNone
 }
 
 // LookupOutbound returns the active NAT entry for a Discord flow (lock-free hot path).
@@ -235,6 +296,20 @@ func (m *ecmpManager) LookupOutbound(flow FlowTuple) *activeNATEntry {
 		return nil
 	}
 	return (*p)[flow]
+}
+
+// HasActiveGameServer reports whether an active non-QoS game ECMP NAT mapping exists for dstIP (lock-free).
+func (m *ecmpManager) HasActiveGameServer(dstIP string) bool {
+	p := m.outSnap.Load()
+	if p == nil {
+		return false
+	}
+	for _, entry := range *p {
+		if entry.isGame && !entry.isQoS && entry.flow.DstIP == dstIP {
+			return true
+		}
+	}
+	return false
 }
 
 // BufferIfPending appends a packet if an initial ECMP probe is currently running for this flow.
@@ -257,23 +332,34 @@ func (m *ecmpManager) BufferIfPending(flow FlowTuple, pkt []byte, addr wdAddress
 func (m *ecmpManager) IsServerFallback(dstIP string, dstPort uint16) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.isServerFallbackLocked(dstIP, dstPort)
+}
+
+func (m *ecmpManager) isServerFallbackLocked(dstIP string, dstPort uint16) bool {
 	until, ok := m.fallbackUntil[ecmpServerKey{DstIP: dstIP, DstPort: dstPort}]
 	return ok && time.Now().Before(until)
 }
 
-// Stats returns active mapped flow count and best measured ECMP RTT.
-func (m *ecmpManager) Stats() (mapped int, bestRTTMs int64) {
+// Stats returns active Discord and Game mapped flow counts and best measured ECMP RTTs.
+func (m *ecmpManager) Stats() (discordMapped int, discordBestRTTMs int64, gameMapped int, gameBestRTTMs int64) {
 	p := m.outSnap.Load()
 	if p == nil {
-		return 0, 0
+		return 0, 0, 0, 0
 	}
 	for _, entry := range *p {
-		mapped++
-		if entry.probeRTTMs > 0 && (bestRTTMs == 0 || entry.probeRTTMs < bestRTTMs) {
-			bestRTTMs = entry.probeRTTMs
+		if entry.isGame {
+			gameMapped++
+			if entry.probeRTTMs > 0 && (gameBestRTTMs == 0 || entry.probeRTTMs < gameBestRTTMs) {
+				gameBestRTTMs = entry.probeRTTMs
+			}
+			continue
+		}
+		discordMapped++
+		if entry.probeRTTMs > 0 && (discordBestRTTMs == 0 || entry.probeRTTMs < discordBestRTTMs) {
+			discordBestRTTMs = entry.probeRTTMs
 		}
 	}
-	return mapped, bestRTTMs
+	return discordMapped, discordBestRTTMs, gameMapped, gameBestRTTMs
 }
 
 // ReprobeActiveServers clears ECMP fallback cooldowns and immediately probes fresh candidate
@@ -289,6 +375,9 @@ func (m *ecmpManager) ReprobeActiveServers() (probed int, bestRTTMs int64) {
 	clear(m.loggedSrv)
 	srvSet := make(map[ecmpServerKey]struct{})
 	for _, entry := range m.active {
+		if entry.isGame {
+			continue
+		}
 		srvSet[ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort}] = struct{}{}
 	}
 	m.mu.Unlock()
@@ -436,14 +525,14 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 			log.Printf("[gamefilter] ECMP Smart-Port: %s:%d не ответил на эхо-зонд — штатный Zero-Ping 0 мс", srv.DstIP, srv.DstPort)
 		}
 		for _, pp := range pf.pkts {
-			sendFn(pp.pkt, pp.addr, true)
+			sendFn(pp.pkt, pp.addr, false, 3)
 		}
 		return
 	}
 
 	winner := results[0]
 	var runnerUp *probeResult
-	if len(results) >= 2 && results[1].replies >= 2 && results[1].avgMs <= winner.avgMs+20 {
+	if len(results) >= 2 && results[1].replies >= 2 && results[1].scoreMs <= winner.scoreMs+25 {
 		runnerUp = &results[1]
 	}
 
@@ -493,7 +582,7 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 		log.Printf("[gamefilter] ECMP Smart-Port: ошибка inbound-фильтра для %s (%v) — откат на Zero-Ping", flow, err)
 		m.removeMapping(flow)
 		for _, pp := range pf.pkts {
-			sendFn(pp.pkt, pp.addr, true)
+			sendFn(pp.pkt, pp.addr, false, 3)
 		}
 		return
 	}
@@ -505,7 +594,11 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 	for i, pp := range pf.pkts {
 		RewriteUDPSrcPort(pp.pkt, entry.mappedPort)
 		m.api.calcPacketChecksums(pp.pkt, &pp.addr)
-		sendFn(pp.pkt, pp.addr, i == 0)
+		reps := 0
+		if i == 0 {
+			reps = 3
+		}
+		sendFn(pp.pkt, pp.addr, false, reps)
 	}
 
 	if shouldLog {
@@ -600,8 +693,865 @@ func (m *ecmpManager) scheduleStandbyWarm(srv ecmpServerKey, delay time.Duration
 	}()
 }
 
-// probeServer opens up to ecmpProbeCandidates local UDP sockets in parallel, sends 2 Discord
-// IP Discovery ("echo") requests on each, and returns surviving candidates sorted best-first.
+// StartGameProbeAndBind starts a non-blocking parallel ECMP probe inside 43000..43127 for a
+// brand-new Tier-1 stateless game handshake (RakNet, Unreal, STUN, DTLS-HVR), buffering Packet #1
+// and flushing it through the lowest-RTT 0%-loss port as soon as the probe finishes.
+func (m *ecmpManager) StartGameProbeAndBind(flow FlowTuple, ownerExe string, proto GameHandshakeProto, reqPayload []byte, pkt []byte, addr wdAddress, sendFn ecmpOutboundSender) bool {
+	m.mu.Lock()
+	if m.stopped || m.activeGameProbes >= maxConcurrentGameProbes {
+		m.mu.Unlock()
+		return false
+	}
+	if _, already := m.pending[flow]; already {
+		m.mu.Unlock()
+		return false
+	}
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+	payloadCopy := make([]byte, len(reqPayload))
+	copy(payloadCopy, reqPayload)
+	m.activeGameProbes++
+	m.pending[flow] = &pendingFlow{
+		flow:      flow,
+		ownerExe:  ownerExe,
+		pkts:      []pendingPacket{{pkt: cp, addr: addr}},
+		startedAt: time.Now(),
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		m.runGameInitialProbe(flow, ownerExe, proto, payloadCopy, sendFn)
+	}()
+	return true
+}
+
+func (m *ecmpManager) runGameInitialProbe(flow FlowTuple, ownerExe string, proto GameHandshakeProto, reqPayload []byte, sendFn ecmpOutboundSender) {
+	defer func() {
+		m.mu.Lock()
+		if m.activeGameProbes > 0 {
+			m.activeGameProbes--
+		}
+		m.mu.Unlock()
+	}()
+	srv := ecmpServerKey{DstIP: flow.DstIP, DstPort: flow.DstPort}
+	results, totalTested := m.probeGameServer(srv, proto, reqPayload)
+
+	m.mu.Lock()
+	pf := m.pending[flow]
+	delete(m.pending, flow)
+	stopped := m.stopped
+	m.mu.Unlock()
+
+	if pf == nil || stopped {
+		closeProbeResults(results, -1, -1)
+		return
+	}
+
+	if len(results) == 0 {
+		m.mu.Lock()
+		m.fallbackUntil[srv] = time.Now().Add(ecmpFallbackCooldown)
+		shouldLog := m.shouldLogServerLocked(srv)
+		m.mu.Unlock()
+		if shouldLog {
+			log.Printf("[gamefilter] ECMP Smart-Port: %s:%d (%s) не ответил на stateless-зонд — штатный 20-пакетный пробой",
+				srv.DstIP, srv.DstPort, proto)
+		}
+		for i, pp := range pf.pkts {
+			reps := 0
+			if i < HandshakePacketsPerFlow {
+				reps = FakesPerHandshakePacket
+			}
+			sendFn(pp.pkt, pp.addr, true, reps)
+		}
+		return
+	}
+
+	winner := results[0]
+	closeProbeResults(results, 0, -1)
+
+	// Drain any residual late probe datagram on winner's reservation socket before exposing it.
+	if winner.cand != nil && winner.cand.conn != nil {
+		var drain [2048]byte
+		_ = winner.cand.conn.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
+		for i := 0; i < 4; i++ {
+			if _, _, derr := winner.cand.conn.ReadFromUDP(drain[:]); derr != nil {
+				break
+			}
+		}
+		_ = winner.cand.conn.SetReadDeadline(time.Time{})
+	}
+
+	entry := &activeNATEntry{
+		flow:        flow,
+		mappedPort:  winner.cand.port,
+		reserveConn: winner.cand.conn,
+		probeRTTMs:  winner.avgMs,
+		isGame:      true,
+		createdAt:   time.Now(),
+	}
+	entry.lastSeen.Store(time.Now().UnixNano())
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		_ = winner.cand.conn.Close()
+		return
+	}
+	evicted := m.insertActiveLocked(entry)
+	mappings := m.snapshotMappingsLocked()
+	shouldLog := m.shouldLogServerLocked(srv)
+	m.mu.Unlock()
+
+	if err := m.syncInboundFilter(mappings); err != nil {
+		log.Printf("[gamefilter] ECMP Smart-Port: ошибка inbound-фильтра для игры %s (%v) — откат на штатный пробой", flow, err)
+		m.removeMapping(flow)
+		for i, pp := range pf.pkts {
+			reps := 0
+			if i < HandshakePacketsPerFlow {
+				reps = FakesPerHandshakePacket
+			}
+			sendFn(pp.pkt, pp.addr, true, reps)
+		}
+		return
+	}
+	for _, c := range evicted {
+		_ = c.Close()
+	}
+
+	for i, pp := range pf.pkts {
+		RewriteUDPSrcPort(pp.pkt, entry.mappedPort)
+		if m.api != nil {
+			m.api.calcPacketChecksums(pp.pkt, &pp.addr)
+		}
+		reps := 0
+		if i == 0 {
+			reps = 2
+		}
+		sendFn(pp.pkt, pp.addr, true, reps)
+	}
+
+	if shouldLog {
+		minMs, maxMs := results[0].avgMs, results[0].avgMs
+		for _, r := range results[1:] {
+			if r.avgMs < minMs {
+				minMs = r.avgMs
+			}
+			if r.avgMs > maxMs {
+				maxMs = r.avgMs
+			}
+		}
+		procTag := ""
+		if ownerExe != "" {
+			procTag = "[" + ownerExe + "] "
+		}
+		log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d (%s) -> чистый порт :%d (%d мс, разброс ветки %d..%d мс, 0%% потерь | ответило %d/%d, порты %d..%d мс)",
+			procTag, srv.DstIP, srv.DstPort, proto, entry.mappedPort, winner.avgMs, winner.minMs, winner.maxMs, len(results), totalTested, minMs, maxMs)
+	}
+}
+
+// TryAssignOrWarmGameQoS provides zero-buffer ECMP Smart-Port pinning for Fortnite/Unreal
+// UDPQoS (:22222) timestamped ping probes. Packet #1 is NEVER buffered: while the clean port
+// warms once in the background, callers send Packet #1 immediately (0 ms wait). Subsequent
+// ephemeral QoS sockets to the same server reuse the cached clean port immediately with a
+// 250ms overlap guard so concurrent probes never cross replies.
+func (m *ecmpManager) TryAssignOrWarmGameQoS(flow FlowTuple, ownerExe string, payload []byte) (*activeNATEntry, bool) {
+	if m.api != nil && !m.Available() {
+		return nil, false
+	}
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil, false
+	}
+	if cur := m.qosEntries[flow.DstIP]; cur != nil {
+		if last := m.qosLastUse[flow.DstIP]; !last.IsZero() && time.Since(last) < 250*time.Millisecond {
+			m.mu.Unlock()
+			return nil, false
+		}
+		now := time.Now()
+		next := &activeNATEntry{
+			flow:        flow,
+			mappedPort:  cur.mappedPort,
+			reserveConn: cur.reserveConn,
+			probeRTTMs:  cur.probeRTTMs,
+			isGame:      true,
+			isQoS:       true,
+			createdAt:   cur.createdAt,
+		}
+		next.lastSeen.Store(now.UnixNano())
+		m.qosEntries[flow.DstIP] = next
+		m.qosLastUse[flow.DstIP] = now
+		m.publishSnapshotsLocked()
+		m.mu.Unlock()
+		if m.api != nil {
+			if err := m.syncInboundFilter([]NATMapping{{
+				OrigSrcPort: next.flow.SrcPort,
+				MappedPort:  next.mappedPort,
+				DstIP:       next.flow.DstIP,
+				DstPort:     next.flow.DstPort,
+				ProbeRTTMs:  next.probeRTTMs,
+			}}); err != nil {
+				return nil, false
+			}
+		}
+		return next, true
+	}
+
+	if !m.qosWarming[flow.DstIP] && m.activeGameProbes < maxConcurrentGameProbes && !m.isServerFallbackLocked(flow.DstIP, flow.DstPort) {
+		payloadCopy := make([]byte, len(payload))
+		copy(payloadCopy, payload)
+		m.qosWarming[flow.DstIP] = true
+		m.activeGameProbes++
+		m.wg.Add(1)
+		m.mu.Unlock()
+		go m.warmGameQoSPort(flow.DstIP, flow.DstPort, ownerExe, payloadCopy)
+		return nil, false
+	}
+	m.mu.Unlock()
+	return nil, false
+}
+
+func (m *ecmpManager) warmGameQoSPort(dstIP string, dstPort uint16, ownerExe string, payload []byte) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.qosWarming, dstIP)
+		if m.activeGameProbes > 0 {
+			m.activeGameProbes--
+		}
+		m.mu.Unlock()
+		m.wg.Done()
+	}()
+
+	srv := ecmpServerKey{DstIP: dstIP, DstPort: dstPort}
+	results, totalTested := m.probeGameServer(srv, ProtoUnreal, payload)
+	if len(results) == 0 {
+		m.mu.Lock()
+		m.fallbackUntil[srv] = time.Now().Add(ecmpFallbackCooldown)
+		m.mu.Unlock()
+		return
+	}
+
+	winner := results[0]
+	closeProbeResults(results, 0, -1)
+
+	if winner.cand != nil && winner.cand.conn != nil {
+		var drain [2048]byte
+		_ = winner.cand.conn.SetReadDeadline(time.Now().Add(1 * time.Millisecond))
+		for i := 0; i < 4; i++ {
+			if _, _, derr := winner.cand.conn.ReadFromUDP(drain[:]); derr != nil {
+				break
+			}
+		}
+		_ = winner.cand.conn.SetReadDeadline(time.Time{})
+	}
+
+	now := time.Now()
+	entry := &activeNATEntry{
+		flow:        FlowTuple{DstIP: dstIP, DstPort: dstPort},
+		mappedPort:  winner.cand.port,
+		reserveConn: winner.cand.conn,
+		probeRTTMs:  winner.avgMs,
+		isGame:      true,
+		isQoS:       true,
+		createdAt:   now,
+	}
+	entry.lastSeen.Store(now.UnixNano())
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		_ = winner.cand.conn.Close()
+		return
+	}
+	var oldConn *net.UDPConn
+	if old := m.qosEntries[dstIP]; old != nil && old.reserveConn != nil {
+		oldConn = old.reserveConn
+	}
+	m.qosEntries[dstIP] = entry
+	m.publishSnapshotsLocked()
+	shouldLog := m.shouldLogServerLocked(srv)
+	m.mu.Unlock()
+
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
+
+	if shouldLog {
+		minMs, maxMs := results[0].avgMs, results[0].avgMs
+		for _, r := range results[1:] {
+			if r.avgMs < minMs {
+				minMs = r.avgMs
+			}
+			if r.avgMs > maxMs {
+				maxMs = r.avgMs
+			}
+		}
+		procTag := ""
+		if ownerExe != "" {
+			procTag = "[" + ownerExe + "] "
+		}
+		log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d (Unreal-QoS) -> чистый порт :%d (%d мс, разброс ветки %d..%d мс, 0%% потерь | без буферизации, ответило %d/%d, порты %d..%d мс)",
+			procTag, srv.DstIP, srv.DstPort, entry.mappedPort, winner.avgMs, winner.minMs, winner.maxMs, len(results), totalTested, minMs, maxMs)
+	}
+}
+
+type firstReplyRace struct {
+	flow         FlowTuple
+	ownerExe     string
+	proto        GameHandshakeProto
+	reqLen       int
+	reqPrefix    [8]byte
+	reqPrefixLen int
+	startedAt    time.Time
+	cands        []*probeCandidate
+	sendFn       ecmpOutboundSender
+
+	winnerPort atomic.Uint32 // 0 = undecided, 0xFFFFFFFF = timed out/stopped, else winning mapped port
+	promoted   atomic.Bool   // true only once insertActiveLocked took ownership of winning conn
+	wonCh      chan struct{}
+
+	statMu       sync.Mutex
+	winRTTMs     int64
+	rspLen       int
+	rspPrefix    [8]byte
+	rspPrefixLen int
+	repliedRTTs  map[uint16]int64
+}
+
+// StartFirstReplyRaceAndBind implements experimental First-Reply Live-Replay ECMP Smart-Port
+// for Roblox's encrypted RbxTransportRnaExp UDP join Packet #1: clones Packet #1 across up to 12
+// strided reserved ports (43000..43127), promotes the FIRST replying port synchronously on inbound arrival,
+// rewrites dstPort back to flow.SrcPort, and silently drops late replies from the losing ports.
+func (m *ecmpManager) StartFirstReplyRaceAndBind(flow FlowTuple, ownerExe string, proto GameHandshakeProto, reqPayload []byte, pkt []byte, addr wdAddress, sendFn ecmpOutboundSender) bool {
+	m.mu.Lock()
+	if m.stopped || m.activeGameProbes >= maxConcurrentGameProbes {
+		m.mu.Unlock()
+		return false
+	}
+	if _, already := m.pending[flow]; already {
+		m.mu.Unlock()
+		return false
+	}
+	if _, exists := m.active[flow]; exists {
+		m.mu.Unlock()
+		return false
+	}
+	m.mu.Unlock()
+
+	cands := m.bindGameCandidateSockets(ecmpRobloxRaceCandidates)
+	if len(cands) == 0 {
+		return false
+	}
+
+	cp := make([]byte, len(pkt))
+	copy(cp, pkt)
+
+	race := &firstReplyRace{
+		flow:        flow,
+		ownerExe:    ownerExe,
+		proto:       proto,
+		reqLen:      len(reqPayload),
+		startedAt:   time.Now(),
+		cands:       cands,
+		sendFn:      sendFn,
+		wonCh:       make(chan struct{}, 1),
+		repliedRTTs: make(map[uint16]int64, len(cands)),
+	}
+	race.reqPrefixLen = min(8, len(reqPayload))
+	copy(race.reqPrefix[:], reqPayload[:race.reqPrefixLen])
+
+	m.mu.Lock()
+	if m.stopped || m.activeGameProbes >= maxConcurrentGameProbes || m.pending[flow] != nil || m.active[flow] != nil {
+		m.mu.Unlock()
+		for _, c := range cands {
+			_ = c.conn.Close()
+		}
+		return false
+	}
+	m.activeGameProbes++
+	m.pending[flow] = &pendingFlow{
+		flow:      flow,
+		ownerExe:  ownerExe,
+		pkts:      []pendingPacket{{pkt: cp, addr: addr}},
+		startedAt: race.startedAt,
+	}
+	for _, c := range cands {
+		m.racePorts[natInKey{
+			SrcIP:         flow.DstIP,
+			SrcPort:       flow.DstPort,
+			MappedDstPort: c.port,
+		}] = race
+	}
+	m.publishRaceSnapshotLocked()
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go m.runFirstReplyRaceWaiter(race, cp, addr)
+	return true
+}
+
+func (m *ecmpManager) removeRaceKeysLocked(race *firstReplyRace) {
+	changed := false
+	for _, c := range race.cands {
+		k := natInKey{
+			SrcIP:         race.flow.DstIP,
+			SrcPort:       race.flow.DstPort,
+			MappedDstPort: c.port,
+		}
+		if cur := m.racePorts[k]; cur == race {
+			delete(m.racePorts, k)
+			changed = true
+		}
+	}
+	if changed {
+		m.publishRaceSnapshotLocked()
+	}
+}
+
+func (m *ecmpManager) runFirstReplyRaceWaiter(race *firstReplyRace, origPkt []byte, origAddr wdAddress) {
+	defer func() {
+		m.mu.Lock()
+		if m.activeGameProbes > 0 {
+			m.activeGameProbes--
+		}
+		m.mu.Unlock()
+		m.wg.Done()
+	}()
+
+	// Emit all 8 live race clones immediately with 0ms stagger and 1 lightweight TSPU fake per port.
+	for _, c := range race.cands {
+		clone := make([]byte, len(origPkt))
+		copy(clone, origPkt)
+		cAddr := origAddr
+		RewriteUDPSrcPort(clone, c.port)
+		if m.api != nil {
+			m.api.calcPacketChecksums(clone, &cAddr)
+		}
+		race.sendFn(clone, cAddr, true, 1)
+	}
+
+	finishWon := func() {
+		drainTimer := time.NewTimer(ecmpFirstReplyDrainWindow)
+		defer drainTimer.Stop()
+		select {
+		case <-drainTimer.C:
+		case <-m.stopCh:
+		}
+
+		winPort := uint16(race.winnerPort.Load())
+		keepWinner := race.promoted.Load()
+
+		m.mu.Lock()
+		m.removeRaceKeysLocked(race)
+		m.mu.Unlock()
+
+		for _, c := range race.cands {
+			if keepWinner && c.port == winPort {
+				continue
+			}
+			_ = c.conn.Close()
+		}
+
+		if !keepWinner {
+			return
+		}
+		race.statMu.Lock()
+		replied := len(race.repliedRTTs)
+		var minMs, maxMs int64
+		first := true
+		for _, v := range race.repliedRTTs {
+			if first {
+				minMs, maxMs = v, v
+				first = false
+			} else {
+				if v < minMs {
+					minMs = v
+				}
+				if v > maxMs {
+					maxMs = v
+				}
+			}
+		}
+		winRTT := race.winRTTMs
+		reqLen := race.reqLen
+		reqHex := race.reqPrefix[:race.reqPrefixLen]
+		rspLen := race.rspLen
+		rspHex := race.rspPrefix[:race.rspPrefixLen]
+		race.statMu.Unlock()
+
+		procTag := ""
+		if race.ownerExe != "" {
+			procTag = "[" + race.ownerExe + "] "
+		}
+		log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d (%s) -> чистый порт :%d (%d мс, 0%% потерь | ответило %d/%d, порты %d..%d мс | req=%dB [%x] rsp=%dB [%x])",
+			procTag, race.flow.DstIP, race.flow.DstPort, race.proto, winPort, winRTT, replied, len(race.cands), minMs, maxMs, reqLen, reqHex, rspLen, rspHex)
+	}
+
+	timer := time.NewTimer(ecmpFirstReplyTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-race.wonCh:
+		finishWon()
+	case <-timer.C:
+		if wp := race.winnerPort.Load(); wp != 0 && wp != 0xFFFFFFFF {
+			finishWon()
+			return
+		}
+		if !race.winnerPort.CompareAndSwap(0, 0xFFFFFFFF) {
+			finishWon()
+			return
+		}
+
+		srv := ecmpServerKey{DstIP: race.flow.DstIP, DstPort: race.flow.DstPort}
+		m.mu.Lock()
+		m.removeRaceKeysLocked(race)
+		pf := m.pending[race.flow]
+		delete(m.pending, race.flow)
+		m.fallbackUntil[srv] = time.Now().Add(ecmpFallbackCooldown)
+		m.mu.Unlock()
+
+		for _, c := range race.cands {
+			_ = c.conn.Close()
+		}
+
+		log.Printf("[gamefilter] ECMP Smart-Port: %s:%d (%s) не ответил за %d мс — штатный 20-пакетный пробой",
+			srv.DstIP, srv.DstPort, race.proto, ecmpFirstReplyTimeout.Milliseconds())
+
+		if pf != nil {
+			for i, pp := range pf.pkts {
+				reps := 0
+				if i < HandshakePacketsPerFlow {
+					reps = FakesPerHandshakePacket
+				}
+				race.sendFn(pp.pkt, pp.addr, true, reps)
+			}
+		}
+	case <-m.stopCh:
+		race.winnerPort.CompareAndSwap(0, 0xFFFFFFFF)
+		winPort := uint16(race.winnerPort.Load())
+		keepWinner := race.promoted.Load()
+		m.mu.Lock()
+		m.removeRaceKeysLocked(race)
+		delete(m.pending, race.flow)
+		m.mu.Unlock()
+		for _, c := range race.cands {
+			if keepWinner && c.port == winPort {
+				continue
+			}
+			_ = c.conn.Close()
+		}
+	}
+}
+
+func (m *ecmpManager) promoteFirstReplyWinner(race *firstReplyRace, winPort uint16, rttMs int64) ([]pendingPacket, []*net.UDPConn) {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil, nil
+	}
+	var winConn *net.UDPConn
+	for _, c := range race.cands {
+		if c.port == winPort {
+			winConn = c.conn
+			break
+		}
+	}
+	pf := m.pending[race.flow]
+	delete(m.pending, race.flow)
+	entry := &activeNATEntry{
+		flow:        race.flow,
+		mappedPort:  winPort,
+		reserveConn: winConn,
+		probeRTTMs:  rttMs,
+		isGame:      true,
+		createdAt:   time.Now(),
+	}
+	entry.lastSeen.Store(time.Now().UnixNano())
+	evicted := m.insertActiveLocked(entry)
+	race.promoted.Store(true)
+	m.mu.Unlock()
+
+	if pf != nil && len(pf.pkts) > 1 {
+		return pf.pkts[1:], evicted
+	}
+	return nil, evicted
+}
+
+func (m *ecmpManager) bindGameCandidateSockets(count int) []*probeCandidate {
+	span := int(GameECMPPortMax-GameECMPPortMin) + 1
+	if span <= 0 || count <= 0 {
+		return nil
+	}
+	var seed [1]byte
+	_, _ = rand.Read(seed[:])
+
+	m.mu.Lock()
+	used := make(map[uint16]bool, len(m.active)+len(m.qosEntries)+len(m.standby)+len(m.probePorts))
+	for _, e := range m.active {
+		used[e.mappedPort] = true
+	}
+	for _, e := range m.qosEntries {
+		if e != nil {
+			used[e.mappedPort] = true
+		}
+	}
+	for _, sb := range m.standby {
+		if sb != nil {
+			used[sb.port] = true
+		}
+	}
+	for p := range m.probePorts {
+		used[p] = true
+	}
+	for k := range m.racePorts {
+		used[k.MappedDstPort] = true
+	}
+	startOff := int((int(m.gamePortCursor) + int(seed[0])) % span)
+	m.gamePortCursor += uint32(count + 7)
+	m.mu.Unlock()
+
+	stride := 7
+	if span%stride == 0 {
+		stride = 1
+	}
+	cands := make([]*probeCandidate, 0, count)
+	for scanned := 0; scanned < span && len(cands) < count; scanned++ {
+		port := GameECMPPortMin + uint16((startOff+scanned*stride)%span)
+		if used[port] {
+			continue
+		}
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: int(port)})
+		if err != nil {
+			continue
+		}
+		used[port] = true
+		cands = append(cands, &probeCandidate{
+			slot: uint8(len(cands) & 0x3F),
+			port: port,
+			conn: conn,
+		})
+	}
+	return cands
+}
+
+// probeGameServer opens up to ecmpProbeCandidates local UDP sockets strictly inside 43000..43127,
+// sends staggered stateless Probe #1 (punched with ACTIVE_GAME_UDP fakes in runLoop) plus 3 pure-RTT
+// probes spaced 45ms apart, and ranks candidates best-first by reply count then (maxMs + jitterMs)
+// so a flat low-jitter branch always beats an oscillating congested branch.
+func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProto, reqPayload []byte) ([]probeResult, int) {
+	dstIP := net.ParseIP(srv.DstIP).To4()
+	if dstIP == nil || srv.DstPort == 0 || len(reqPayload) == 0 {
+		return nil, 0
+	}
+	remote := &net.UDPAddr{IP: dstIP, Port: int(srv.DstPort)}
+
+	cands := m.bindGameCandidateSockets(ecmpProbeCandidates)
+	if len(cands) == 0 {
+		return nil, 0
+	}
+
+	m.mu.Lock()
+	for _, c := range cands {
+		m.probePorts[c.port] = probeKindGame
+	}
+	m.publishProbeSnapshotLocked()
+	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		for _, c := range cands {
+			delete(m.probePorts, c.port)
+		}
+		m.publishProbeSnapshotLocked()
+		m.mu.Unlock()
+	}()
+
+	resCh := make(chan probeResult, len(cands))
+	startAt := time.Now()
+	hardDeadline := startAt.Add(ecmpGameProbeHardTimeout)
+
+	var probeWG sync.WaitGroup
+	for idx, c := range cands {
+		probeWG.Add(1)
+		go func(i int, cand *probeCandidate) {
+			defer probeWG.Done()
+			if i > 0 {
+				select {
+				case <-m.stopCh:
+					resCh <- probeResult{cand: cand}
+					return
+				case <-time.After(time.Duration(i*6) * time.Millisecond):
+				}
+			}
+			_ = cand.conn.SetReadDeadline(hardDeadline)
+
+			var sentNano [ecmpGameProbeCount]atomic.Int64
+			t1 := time.Now()
+			sentNano[0].Store(t1.UnixNano())
+			if _, err := cand.conn.WriteToUDP(reqPayload, remote); err != nil {
+				resCh <- probeResult{cand: cand}
+				return
+			}
+
+			probeDone := make(chan struct{})
+			sendDone := make(chan struct{})
+			go func() {
+				defer close(sendDone)
+				for s := 1; s < ecmpGameProbeCount; s++ {
+					select {
+					case <-m.stopCh:
+						return
+					case <-probeDone:
+						return
+					case <-time.After(ecmpGameProbeSpacing):
+					}
+					sentNano[s].Store(time.Now().UnixNano())
+					_, _ = cand.conn.WriteToUDP(reqPayload, remote)
+				}
+			}()
+
+			buf := make([]byte, 2048)
+			var rtts [ecmpGameProbeCount]int64
+			gotCnt := 0
+			for gotCnt < ecmpGameProbeCount {
+				n, _, err := cand.conn.ReadFromUDP(buf)
+				if err != nil {
+					if isUDPMsgSizeErr(err) {
+						continue
+					}
+					break
+				}
+				if !ValidateGameStatelessReply(proto, reqPayload, buf[:n]) {
+					continue
+				}
+				now := time.Now()
+				baseNano := sentNano[gotCnt].Load()
+				var base time.Time
+				if baseNano > 0 {
+					base = time.Unix(0, baseNano)
+				} else {
+					base = t1.Add(time.Duration(gotCnt) * ecmpGameProbeSpacing)
+				}
+				rtts[gotCnt] = max(int64(1), now.Sub(base).Milliseconds())
+				gotCnt++
+			}
+			close(probeDone)
+			<-sendDone
+
+			out := probeResult{cand: cand, replies: gotCnt}
+			if gotCnt > 0 {
+				samples := rtts[0:1]
+				if gotCnt >= 2 {
+					// Probe #1 carried ACTIVE_GAME_UDP fakes; probes #2..#4 ran with 0 fakes -> pure wire RTTs.
+					samples = rtts[1:gotCnt]
+				}
+				var sum int64
+				minV, maxV := samples[0], samples[0]
+				for _, v := range samples {
+					sum += v
+					if v < minV {
+						minV = v
+					}
+					if v > maxV {
+						maxV = v
+					}
+				}
+				out.avgMs = sum / int64(len(samples))
+				out.minMs = minV
+				out.maxMs = maxV
+				out.jitterMs = maxV - minV
+				out.scoreMs = out.maxMs + out.jitterMs
+			}
+			resCh <- out
+		}(idx, c)
+	}
+
+	var good []probeResult
+	var failed []*probeCandidate
+	fullCount := 0
+	received := 0
+
+	var graceTimer <-chan time.Time
+	deadlineTimer := time.NewTimer(ecmpGameProbeHardTimeout)
+	defer deadlineTimer.Stop()
+
+collectLoop:
+	for received < len(cands) {
+		select {
+		case <-m.stopCh:
+			break collectLoop
+		case r := <-resCh:
+			received++
+			if r.replies > 0 {
+				good = append(good, r)
+				if r.replies >= ecmpGameProbeCount {
+					fullCount++
+					if fullCount == 3 && graceTimer == nil {
+						graceTimer = time.After(35 * time.Millisecond)
+					}
+				}
+			} else {
+				failed = append(failed, r.cand)
+			}
+		case <-graceTimer:
+			break collectLoop
+		case <-deadlineTimer.C:
+			break collectLoop
+		}
+	}
+
+	nowPast := time.Now().Add(-time.Second)
+	for _, c := range cands {
+		isKept := false
+		for _, g := range good {
+			if g.cand == c {
+				isKept = true
+				break
+			}
+		}
+		if !isKept {
+			_ = c.conn.SetReadDeadline(nowPast)
+		}
+	}
+	probeWG.Wait()
+
+	for len(resCh) > 0 {
+		r := <-resCh
+		if r.replies > 0 {
+			good = append(good, r)
+		} else {
+			failed = append(failed, r.cand)
+		}
+	}
+	for _, c := range failed {
+		_ = c.conn.Close()
+	}
+	for _, g := range good {
+		_ = g.cand.conn.SetReadDeadline(time.Time{})
+	}
+
+	sort.Slice(good, func(i, j int) bool {
+		if good[i].replies != good[j].replies {
+			return good[i].replies > good[j].replies
+		}
+		if good[i].scoreMs != good[j].scoreMs {
+			return good[i].scoreMs < good[j].scoreMs
+		}
+		if good[i].avgMs != good[j].avgMs {
+			return good[i].avgMs < good[j].avgMs
+		}
+		return good[i].minMs < good[j].minMs
+	})
+	return good, len(cands)
+}
+
+// probeServer opens up to ecmpProbeCandidates local UDP sockets in parallel, sends 3 Discord
+// IP Discovery ("echo") requests on each, tolerates oversized 1200B QUIC replies without aborting,
+// and returns surviving candidates sorted best-first by reply count then (maxMs + jitterMs).
 // Caller owns closing the net.UDPConn of every returned probeResult!
 func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 	dstIP := net.ParseIP(srv.DstIP).To4()
@@ -623,7 +1573,8 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 			port:  lp,
 			conn:  conn,
 			ssrc1: ecmpProbeSSRCMagic | uint32(slot),
-			ssrc2: ecmpProbeSSRCMagic | 0x80 | uint32(slot),
+			ssrc2: ecmpProbeSSRCMagic | 0x40 | uint32(slot),
+			ssrc3: ecmpProbeSSRCMagic | 0x80 | uint32(slot),
 		})
 	}
 	if len(cands) == 0 {
@@ -633,7 +1584,7 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 	// Register probe ports so outbound runLoop injects lightweight TSPU fakes for them
 	m.mu.Lock()
 	for _, c := range cands {
-		m.probePorts[c.port] = true
+		m.probePorts[c.port] = probeKindDiscord
 	}
 	m.publishProbeSnapshotLocked()
 	m.mu.Unlock()
@@ -658,79 +1609,99 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 			defer probeWG.Done()
 			_ = cand.conn.SetReadDeadline(hardDeadline)
 
-			req1 := BuildDiscordDiscoveryRequest(cand.ssrc1)
-			req2 := BuildDiscordDiscoveryRequest(cand.ssrc2)
+			ssrcs := [ecmpDiscordProbeCount]uint32{cand.ssrc1, cand.ssrc2, cand.ssrc3}
+			var reqs [ecmpDiscordProbeCount][]byte
+			for i := 0; i < ecmpDiscordProbeCount; i++ {
+				reqs[i] = BuildDiscordDiscoveryRequest(ssrcs[i])
+			}
 
+			var sentNano [ecmpDiscordProbeCount]atomic.Int64
 			t1 := time.Now()
-			if _, err := cand.conn.WriteToUDP(req1, remote); err != nil {
+			sentNano[0].Store(t1.UnixNano())
+			if _, err := cand.conn.WriteToUDP(reqs[0], remote); err != nil {
 				resCh <- probeResult{cand: cand}
 				return
 			}
 
-			var t2 time.Time
-			var t2Mu sync.Mutex
-			send2Done := make(chan struct{})
+			probeDone := make(chan struct{})
+			sendDone := make(chan struct{})
 			go func() {
-				defer close(send2Done)
-				select {
-				case <-m.stopCh:
-					return
-				case <-time.After(ecmpProbeSpacing):
+				defer close(sendDone)
+				for s := 1; s < ecmpDiscordProbeCount; s++ {
+					select {
+					case <-m.stopCh:
+						return
+					case <-probeDone:
+						return
+					case <-time.After(ecmpProbeSpacing):
+					}
+					sentNano[s].Store(time.Now().UnixNano())
+					_, _ = cand.conn.WriteToUDP(reqs[s], remote)
 				}
-				t2Mu.Lock()
-				t2 = time.Now()
-				t2Mu.Unlock()
-				_, _ = cand.conn.WriteToUDP(req2, remote)
 			}()
 
-			buf := make([]byte, 256)
-			got1, got2 := false, false
-			var rtt1, rtt2 int64
-			for !(got1 && got2) {
+			buf := make([]byte, 2048)
+			var got [ecmpDiscordProbeCount]bool
+			var rtts [ecmpDiscordProbeCount]int64
+			gotCnt := 0
+			for gotCnt < ecmpDiscordProbeCount {
 				n, _, err := cand.conn.ReadFromUDP(buf)
 				if err != nil {
+					if isUDPMsgSizeErr(err) {
+						continue
+					}
 					break
 				}
 				now := time.Now()
-				if !got1 && IsDiscordDiscoveryResponse(buf[:n], cand.ssrc1) {
-					got1 = true
-					rtt1 = now.Sub(t1).Milliseconds()
-					if rtt1 < 1 {
-						rtt1 = 1
+				reply := buf[:n]
+				for s := 0; s < ecmpDiscordProbeCount; s++ {
+					if got[s] || !IsDiscordDiscoveryResponse(reply, ssrcs[s]) {
+						continue
 					}
-				} else if !got2 && IsDiscordDiscoveryResponse(buf[:n], cand.ssrc2) {
-					got2 = true
-					t2Mu.Lock()
-					base := t2
-					t2Mu.Unlock()
-					if base.IsZero() {
-						base = t1.Add(ecmpProbeSpacing)
+					got[s] = true
+					gotCnt++
+					baseNano := sentNano[s].Load()
+					var base time.Time
+					if baseNano > 0 {
+						base = time.Unix(0, baseNano)
+					} else {
+						base = t1.Add(time.Duration(s) * ecmpProbeSpacing)
 					}
-					rtt2 = now.Sub(base).Milliseconds()
-					if rtt2 < 1 {
-						rtt2 = 1
-					}
+					rtts[s] = max(int64(1), now.Sub(base).Milliseconds())
+					break
 				}
 			}
-			<-send2Done
+			close(probeDone)
+			<-sendDone
 
-			out := probeResult{cand: cand}
-			switch {
-			case got1 && got2:
-				out.replies = 2
-				out.avgMs = (rtt1 + rtt2) / 2
-				out.minMs = rtt1
-				if rtt2 < out.minMs {
-					out.minMs = rtt2
+			out := probeResult{cand: cand, replies: gotCnt}
+			if gotCnt > 0 {
+				var sum int64
+				var minV, maxV int64
+				first := true
+				for s := 0; s < ecmpDiscordProbeCount; s++ {
+					if !got[s] {
+						continue
+					}
+					v := rtts[s]
+					sum += v
+					if first {
+						minV, maxV = v, v
+						first = false
+					} else {
+						if v < minV {
+							minV = v
+						}
+						if v > maxV {
+							maxV = v
+						}
+					}
 				}
-			case got1:
-				out.replies = 1
-				out.avgMs = rtt1
-				out.minMs = rtt1
-			case got2:
-				out.replies = 1
-				out.avgMs = rtt2
-				out.minMs = rtt2
+				out.avgMs = sum / int64(gotCnt)
+				out.minMs = minV
+				out.maxMs = maxV
+				out.jitterMs = maxV - minV
+				out.scoreMs = out.maxMs + out.jitterMs
 			}
 			resCh <- out
 		}(c)
@@ -738,7 +1709,7 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 
 	var good []probeResult
 	var failed []*probeCandidate
-	full2Count := 0
+	fullCount := 0
 	received := 0
 
 	var graceTimer <-chan time.Time
@@ -754,12 +1725,10 @@ collectLoop:
 			received++
 			if r.replies > 0 {
 				good = append(good, r)
-				if r.replies >= 2 {
-					full2Count++
-					// As soon as >=2 clean 2/2 ports finish, allow only a 20ms grace window
-					// for an even faster candidate — typical total probe time: ~115ms!
-					if full2Count == 2 && graceTimer == nil {
-						graceTimer = time.After(20 * time.Millisecond)
+				if r.replies >= ecmpDiscordProbeCount {
+					fullCount++
+					if fullCount == 3 && graceTimer == nil {
+						graceTimer = time.After(25 * time.Millisecond)
 					}
 				}
 			} else {
@@ -806,10 +1775,13 @@ collectLoop:
 		_ = g.cand.conn.SetReadDeadline(time.Time{})
 	}
 
-	// Sort: 2/2 replies (0% loss) strictly before 1/2 replies, then lowest average RTT
+	// Sort: 3/3 replies (0% loss) strictly before 2/3 & 1/3, then lowest (maxMs + jitterMs)
 	sort.Slice(good, func(i, j int) bool {
 		if good[i].replies != good[j].replies {
 			return good[i].replies > good[j].replies
+		}
+		if good[i].scoreMs != good[j].scoreMs {
+			return good[i].scoreMs < good[j].scoreMs
 		}
 		if good[i].avgMs != good[j].avgMs {
 			return good[i].avgMs < good[j].avgMs
@@ -900,10 +1872,21 @@ func (m *ecmpManager) snapshotMappingsLocked() []NATMapping {
 }
 
 func (m *ecmpManager) publishSnapshotsLocked() {
-	outMap := make(map[FlowTuple]*activeNATEntry, len(m.active))
-	inMap := make(map[natInKey]*activeNATEntry, len(m.active))
+	outMap := make(map[FlowTuple]*activeNATEntry, len(m.active)+len(m.qosEntries))
+	inMap := make(map[natInKey]*activeNATEntry, len(m.active)+len(m.qosEntries))
 	for k, v := range m.active {
 		outMap[k] = v
+		inMap[natInKey{
+			SrcIP:         v.flow.DstIP,
+			SrcPort:       v.flow.DstPort,
+			MappedDstPort: v.mappedPort,
+		}] = v
+	}
+	for _, v := range m.qosEntries {
+		if v == nil || v.flow.SrcPort == 0 {
+			continue
+		}
+		outMap[v.flow] = v
 		inMap[natInKey{
 			SrcIP:         v.flow.DstIP,
 			SrcPort:       v.flow.DstPort,
@@ -915,11 +1898,19 @@ func (m *ecmpManager) publishSnapshotsLocked() {
 }
 
 func (m *ecmpManager) publishProbeSnapshotLocked() {
-	cp := make(map[uint16]bool, len(m.probePorts))
-	for p := range m.probePorts {
-		cp[p] = true
+	cp := make(map[uint16]uint8, len(m.probePorts))
+	for p, k := range m.probePorts {
+		cp[p] = k
 	}
 	m.probeSnap.Store(&cp)
+}
+
+func (m *ecmpManager) publishRaceSnapshotLocked() {
+	cp := make(map[natInKey]*firstReplyRace, len(m.racePorts))
+	for k, v := range m.racePorts {
+		cp[k] = v
+	}
+	m.raceSnap.Store(&cp)
 }
 
 func (m *ecmpManager) shouldLogServerLocked(srv ecmpServerKey) bool {
@@ -964,34 +1955,109 @@ func (m *ecmpManager) runInboundLoop(h syscall.Handle, done chan struct{}) {
 			return
 		}
 		pkt := buf[:n]
-
-		srcIP, _, srcPort, dstPort, _, valid := ParseIPv4UDP(pkt)
-		if !valid {
-			m.api.sendPacket(h, pkt, &addr)
-			continue
-		}
-
-		inMap := m.inSnap.Load()
-		if inMap != nil {
-			if entry := (*inMap)[natInKey{
-				SrcIP:         srcIP.String(),
-				SrcPort:       srcPort,
-				MappedDstPort: dstPort,
-			}]; entry != nil {
-				// Drop delayed Kordon echo probe replies on an already-promoted NAT port
-				if IsKordonProbeDiscoveryResponse(pkt) {
-					continue
-				}
-				entry.lastSeen.Store(time.Now().UnixNano())
-				RewriteUDPDstPort(pkt, entry.flow.SrcPort)
-				m.api.calcPacketChecksums(pkt, &addr)
-				m.api.sendPacket(h, pkt, &addr)
-				continue
-			}
-		}
-
-		m.api.sendPacket(h, pkt, &addr)
+		m.handleInboundPacket(pkt, &addr, func(out []byte, outAddr *wdAddress) {
+			m.api.sendPacket(h, out, outAddr)
+		})
 	}
+}
+
+func (m *ecmpManager) handleInboundPacket(pkt []byte, addr *wdAddress, sendFn func([]byte, *wdAddress)) {
+	srcIP, _, srcPort, dstPort, _, valid := ParseIPv4UDP(pkt)
+	if !valid {
+		sendFn(pkt, addr)
+		return
+	}
+
+	inKey := natInKey{
+		SrcIP:         srcIP.String(),
+		SrcPort:       srcPort,
+		MappedDstPort: dstPort,
+	}
+
+	inMap := m.inSnap.Load()
+	if inMap != nil {
+		if entry := (*inMap)[inKey]; entry != nil {
+			// Drop delayed Kordon echo probe replies and stray QUIC v1 Long Header replies
+			// (triggered by ACTIVE_DISCORD_UDP.bin) on an already-promoted Discord NAT port.
+			if !entry.isGame && (IsKordonProbeDiscoveryResponse(pkt) || IsInboundQUICLongHeader(pkt)) {
+				return
+			}
+			entry.lastSeen.Store(time.Now().UnixNano())
+			RewriteUDPDstPort(pkt, entry.flow.SrcPort)
+			if m.api != nil {
+				m.api.calcPacketChecksums(pkt, addr)
+			}
+			sendFn(pkt, addr)
+			return
+		}
+	}
+
+	if rMap := m.raceSnap.Load(); rMap != nil {
+		if race := (*rMap)[inKey]; race != nil {
+			rttMs := max(int64(1), time.Since(race.startedAt).Milliseconds())
+			race.statMu.Lock()
+			if _, seen := race.repliedRTTs[dstPort]; !seen {
+				race.repliedRTTs[dstPort] = rttMs
+			}
+			race.statMu.Unlock()
+
+			if race.winnerPort.CompareAndSwap(0, uint32(dstPort)) {
+				ihl := int(pkt[0]&0x0F) * 4
+				end := len(pkt)
+				if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+					end = ipTotal
+				}
+				if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+					end = ihl + udpLen
+				}
+				payload := pkt[ihl+8 : end]
+				race.statMu.Lock()
+				race.winRTTMs = rttMs
+				race.rspLen = len(payload)
+				race.rspPrefixLen = min(8, len(payload))
+				copy(race.rspPrefix[:], payload[:race.rspPrefixLen])
+				race.statMu.Unlock()
+
+				extraPkts, evicted := m.promoteFirstReplyWinner(race, dstPort, rttMs)
+				select {
+				case race.wonCh <- struct{}{}:
+				default:
+				}
+				RewriteUDPDstPort(pkt, race.flow.SrcPort)
+				if m.api != nil {
+					m.api.calcPacketChecksums(pkt, addr)
+				}
+				sendFn(pkt, addr)
+				for _, c := range evicted {
+					_ = c.Close()
+				}
+				if len(extraPkts) > 0 && race.sendFn != nil {
+					go func() {
+						for _, pp := range extraPkts {
+							RewriteUDPSrcPort(pp.pkt, dstPort)
+							if m.api != nil {
+								m.api.calcPacketChecksums(pp.pkt, &pp.addr)
+							}
+							race.sendFn(pp.pkt, pp.addr, true, 0)
+						}
+					}()
+				}
+				return
+			}
+			if race.winnerPort.Load() == uint32(dstPort) {
+				RewriteUDPDstPort(pkt, race.flow.SrcPort)
+				if m.api != nil {
+					m.api.calcPacketChecksums(pkt, addr)
+				}
+				sendFn(pkt, addr)
+				return
+			}
+			// Losing port (or timed-out sentinel 0xFFFFFFFF): drop silently so client never sees it.
+			return
+		}
+	}
+
+	sendFn(pkt, addr)
 }
 
 // reapLoop periodically cleans up closed Discord sockets and expired standby entries so
@@ -1027,7 +2093,13 @@ func (m *ecmpManager) reapStale() {
 		lastSeen := time.Unix(0, entry.lastSeen.Load())
 		idle := now.Sub(lastSeen)
 		socketClosed := len(livePorts) > 0 && livePorts[flow.SrcPort] == 0
-		if (socketClosed && idle > 8*time.Second) || idle > 90*time.Second {
+		closedGrace := 8 * time.Second
+		maxIdle := 90 * time.Second
+		if entry.isGame {
+			closedGrace = 10 * time.Second
+			maxIdle = 120 * time.Second
+		}
+		if (socketClosed && idle > closedGrace) || idle > maxIdle {
 			if entry.reserveConn != nil {
 				toClose = append(toClose, entry.reserveConn)
 			}
@@ -1038,8 +2110,28 @@ func (m *ecmpManager) reapStale() {
 
 	// Expire standby sockets whose server has no active flows or exceeded TTL
 	activeSrvs := make(map[ecmpServerKey]bool, len(m.active))
+	activeMatchIPs := make(map[string]bool, len(m.active))
 	for _, entry := range m.active {
 		activeSrvs[ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort}] = true
+		if entry.isGame && !entry.isQoS {
+			activeMatchIPs[entry.flow.DstIP] = true
+		}
+	}
+	for dstIP, qe := range m.qosEntries {
+		if qe == nil {
+			delete(m.qosEntries, dstIP)
+			delete(m.qosLastUse, dstIP)
+			continue
+		}
+		idle := now.Sub(time.Unix(0, qe.lastSeen.Load()))
+		if !activeMatchIPs[dstIP] && idle > 60*time.Second {
+			if qe.reserveConn != nil {
+				toClose = append(toClose, qe.reserveConn)
+			}
+			delete(m.qosEntries, dstIP)
+			delete(m.qosLastUse, dstIP)
+			changed = true
+		}
 	}
 	for srv, sb := range m.standby {
 		if sb == nil || now.Sub(sb.probedAt) > ecmpStandbyTTL || (!activeSrvs[srv] && now.Sub(sb.probedAt) > 75*time.Second) {

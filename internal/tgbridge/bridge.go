@@ -356,8 +356,8 @@ func (b *Bridge) handleClient(ctx context.Context, client net.Conn, secret []byt
 	defer client.Close()
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(256 * 1024)
-		_ = tc.SetWriteBuffer(256 * 1024)
+		_ = tc.SetReadBuffer(1024 * 1024)
+		_ = tc.SetWriteBuffer(1024 * 1024)
 	}
 
 	var hs [handshakeLen]byte

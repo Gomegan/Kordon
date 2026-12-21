@@ -711,15 +711,160 @@ func TestH2PostPacketRetriesOnceOnStaleReusedConn(t *testing.T) {
 	}
 	// Request #1 warms the keep-alive connection.
 	host := strings.TrimPrefix(srv.URL, "https://")
-	if got, err := h2c.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, nil, nil); err != nil || len(got) != 4 {
+	if got, _, err := h2c.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, nil, nil); err != nil || len(got) != 4 {
 		t.Fatalf("warm postPacket failed: err=%v len=%d", err, len(got))
 	}
 	// Request #2 reuses the warm connection, gets abruptly closed by server, and MUST transparently retry once!
-	if got, err := h2c.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, nil, nil); err != nil || len(got) != 4 {
+	if got, _, err := h2c.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, -1, nil, nil); err != nil || len(got) != 4 {
 		t.Fatalf("expected transparent 1-retry on stale reused conn to succeed: err=%v len=%d", err, len(got))
 	}
 	if reqCount.Load() != 3 {
 		t.Fatalf("expected 3 total HTTP requests (warm + dropped reused + fresh retry), got %d", reqCount.Load())
+	}
+}
+
+func TestH2PickSlotPrefersFasterAndAvoidsOriginal(t *testing.T) {
+	c0 := &http.Client{}
+	c1 := &http.Client{}
+	c2 := &http.Client{}
+	s0 := &h2TransportSlot{client: c0}
+	s0.ewmaMs.Store(500)
+	s1 := &h2TransportSlot{client: c1}
+	s1.ewmaMs.Store(60)
+	s2 := &h2TransportSlot{client: c2}
+	s2.ewmaMs.Store(120)
+
+	h := &h2MediaClient{
+		client: c0,
+		slots:  []*h2TransportSlot{s0, s1, s2},
+	}
+
+	// Unconstrained pick must select fastest EWMA slot (s1 @ 60ms)
+	idx, got := h.pickSlot(-1)
+	if idx != 1 || got != s1 {
+		t.Fatalf("expected fastest slot 1 (60ms), got idx=%d", idx)
+	}
+	// Hedged replay avoiding original slot 1 must select next best slot 2 (120ms)
+	idx2, got2 := h.pickSlot(1)
+	if idx2 != 2 || got2 != s2 {
+		t.Fatalf("expected replay slot 2 avoiding 1, got idx=%d", idx2)
+	}
+	// Heavily loaded s1 (inflight=10 -> 60 + 350 = 410) shifts traffic to s2 (120ms)
+	s1.inflight.Store(10)
+	idx3, _ := h.pickSlot(-1)
+	if idx3 != 2 {
+		t.Fatalf("expected load-balanced pick slot 2, got %d", idx3)
+	}
+}
+
+func TestH2SelectHostParallelRacePicksFastest(t *testing.T) {
+	mkServer := func(delay time.Duration) *httptest.Server {
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}))
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		return s
+	}
+	slowSrv := mkServer(450 * time.Millisecond)
+	defer slowSrv.Close()
+	fastSrv := mkServer(10 * time.Millisecond)
+	defer fastSrv.Close()
+
+	// Note: selectHost formats "kws{dc}.{d}", so verify race using direct host injection
+	// via a custom RoundTripper that routes kws2.slow.test -> slowSrv and kws2.fast.test -> fastSrv.
+	slowHost := strings.TrimPrefix(slowSrv.URL, "https://")
+	fastHost := strings.TrimPrefix(fastSrv.URL, "https://")
+	baseTr := fastSrv.Client().Transport
+	routeClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			clone := req.Clone(req.Context())
+			switch req.URL.Host {
+			case "kws2.slow.test":
+				clone.URL.Host = slowHost
+			case "kws2.fast.test":
+				clone.URL.Host = fastHost
+			default:
+				return nil, io.EOF
+			}
+			return baseTr.RoundTrip(clone)
+		}),
+	}
+
+	h := newH2MediaClient(nil)
+	h.client = routeClient
+	pool := &domainPool{
+		domains:   []string{"slow.test", "fast.test"},
+		bestPerDC: make(map[int]string),
+		cooldowns: make(map[string]time.Time),
+	}
+	start := time.Now()
+	host, base, ok := h.selectHost(context.Background(), pool, 2)
+	elapsed := time.Since(start)
+	if !ok || host != "kws2.fast.test" || base != "fast.test" {
+		t.Fatalf("expected parallel race to pick fast.test, got ok=%v host=%q base=%q", ok, host, base)
+	}
+	if elapsed > 380*time.Millisecond {
+		t.Fatalf("expected parallel race to return fast without waiting for 450ms slow host, took %v", elapsed)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestH2PostPacketStaleRetrySwitchesSlot(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		if n == 2 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			panic(http.ErrAbortHandler)
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte{0x11, 0x22, 0x33, 0x44})
+	}))
+	defer srv.Close()
+
+	makeSlot := func() *h2TransportSlot {
+		tr := srv.Client().Transport.(*http.Transport).Clone()
+		return &h2TransportSlot{client: &http.Client{Transport: tr}}
+	}
+	s0 := makeSlot()
+	s0.ewmaMs.Store(50) // force slot 0 to be chosen first
+	s1 := makeSlot()
+	s1.ewmaMs.Store(90)
+
+	h := &h2MediaClient{
+		client: s0.client,
+		slots:  []*h2TransportSlot{s0, s1},
+		timing: defaultH2Timing(),
+	}
+	host := strings.TrimPrefix(srv.URL, "https://")
+	// Warm slot 0
+	if _, idx, err := h.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, nil, nil); err != nil || idx != 0 {
+		t.Fatalf("warm request expected slot 0, got idx=%d err=%v", idx, err)
+	}
+	// Request #2 hits dropped reused socket on slot 0 and MUST retry cleanly on slot 1!
+	got, usedIdx, err := h.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, -1, nil, nil)
+	if err != nil || len(got) != 4 || usedIdx != 1 {
+		t.Fatalf("expected stale-socket retry to switch to slot 1, got usedIdx=%d len=%d err=%v", usedIdx, len(got), err)
+	}
+	if s0.consecErrs.Load() < 1 {
+		t.Fatalf("expected failed slot 0 consecErrs >= 1, got %d", s0.consecErrs.Load())
 	}
 }
 
@@ -772,5 +917,71 @@ func TestBridgeSetConfigWhileStopped(t *testing.T) {
 	}
 	if !st.LANEnabled || st.CustomWorker != "my-worker.workers.dev" || st.Secret != sec || st.Port != 1449 {
 		t.Fatalf("SetConfig while stopped did not persist cleanly into Status(): %+v", st)
+	}
+}
+
+func TestH2ThroughputAwarePickSlotAndRotation(t *testing.T) {
+	mkSlot := func(ms, kbps int64) *h2TransportSlot {
+		s := &h2TransportSlot{
+			client: &http.Client{Transport: &http.Transport{}},
+		}
+		s.ewmaMs.Store(ms)
+		s.ewmaKBps.Store(kbps)
+		return s
+	}
+
+	sThrottled := mkSlot(180, 275) // fast TTFB, throttled ~2.2 Mbps
+	sFast := mkSlot(260, 3500)     // slightly higher TTFB, clean ~28 Mbps
+	h := &h2MediaClient{
+		client: sThrottled.client,
+		slots:  []*h2TransportSlot{sThrottled, sFast},
+		timing: defaultH2Timing(),
+	}
+
+	if h2TransportLanes != 5 {
+		t.Fatalf("expected h2TransportLanes == 5, got %d", h2TransportLanes)
+	}
+
+	// pickSlot must prefer fast-throughput slot 1 despite lower TTFB on throttled slot 0.
+	idx, picked := h.pickSlot(-1)
+	if idx != 1 || picked != sFast {
+		t.Fatalf("expected pickSlot to prefer fast slot 1 (3500 KB/s), got idx=%d", idx)
+	}
+
+	// Must NOT rotate while inflight > 1 (concurrent streams active).
+	sThrottled.inflight.Store(2)
+	h.maybeRotateSlowSlot(0, sThrottled)
+	if h.rotations.Load() != 0 || sThrottled.ewmaKBps.Load() != 275 {
+		t.Fatalf("expected no rotation while inflight==2, rotations=%d kbps=%d", h.rotations.Load(), sThrottled.ewmaKBps.Load())
+	}
+
+	// Must rotate once inflight <= 1 when a fast sibling (>= 1200 KB/s) exists.
+	sThrottled.inflight.Store(1)
+	h.maybeRotateSlowSlot(0, sThrottled)
+	if h.rotations.Load() != 1 || sThrottled.ewmaKBps.Load() != 0 || sThrottled.ewmaMs.Load() != 0 || sThrottled.resetSeq.Load() != 1 {
+		t.Fatalf("expected throttled slot rotation reset, rotations=%d kbps=%d ms=%d resetSeq=%d",
+			h.rotations.Load(), sThrottled.ewmaKBps.Load(), sThrottled.ewmaMs.Load(), sThrottled.resetSeq.Load())
+	}
+
+	// Cooldown must suppress immediate re-rotation.
+	sThrottled.ewmaKBps.Store(250)
+	h.maybeRotateSlowSlot(0, sThrottled)
+	if h.rotations.Load() != 1 {
+		t.Fatalf("expected cooldown to block immediate re-rotation, rotations=%d", h.rotations.Load())
+	}
+
+	// Solo severe throttling (< 450 KB/s) must rotate once 30s cooldown has elapsed.
+	sSolo := mkSlot(200, 300)
+	sSolo.inflight.Store(1)
+	sSolo.lastReset.Store(time.Now().Add(-31 * time.Second).UnixNano())
+	hSolo := &h2MediaClient{
+		client: sSolo.client,
+		slots:  []*h2TransportSlot{sSolo},
+		timing: defaultH2Timing(),
+	}
+	hSolo.maybeRotateSlowSlot(0, sSolo)
+	if hSolo.rotations.Load() != 1 || sSolo.ewmaKBps.Load() != 0 || sSolo.resetSeq.Load() != 1 {
+		t.Fatalf("expected solo severe throttling (<450 KB/s) rotation after 30s, rotations=%d kbps=%d resetSeq=%d",
+			hSolo.rotations.Load(), sSolo.ewmaKBps.Load(), sSolo.resetSeq.Load())
 	}
 }

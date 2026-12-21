@@ -337,6 +337,10 @@ func main() {
 		dnsSrv.SetAntiDropECH(!initProf.DisableAntiDropECH)
 		dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(initProf))
 		dnsSrv.SetBlockedYTClusters(initProf.BlockedYTClusters)
+		synth.OnProfileApplied = func(p l3engine.Profile) {
+			dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
+			dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
+		}
 		dnsSrv.IsBusy = func() bool { return startupBusy.Load() || synth.IsSynthesizing() }
 		dnsSrv.IsGameRunning = guard.ActiveGame
 		dnsSrv.OnCacheFlushed = l3engine.FlushWindowsDNS
@@ -572,6 +576,7 @@ func main() {
 		if prof.TwitchUnlockEnabled {
 			go dnsSrv.RefreshTwitchUpstream(ctx)
 		}
+		go dnsSrv.RefreshTelegramWebFallback(ctx)
 	}
 	if startErr == nil {
 		if *runSynth || prof.LastSynthesized.IsZero() {
@@ -619,27 +624,10 @@ func main() {
 					log.Printf("[health] умный старт: %d/%d сервисов доступны (0 сбоев)", okCnt, len(res))
 				}
 
-				needUpgrade := prof.SynthVersion < l3engine.CurrentSynthVersion
-				degraded := coreDown >= 1 || criticalDown >= 2 || okCnt <= len(res)-3
-				if prof.SynthOnStartup && guard.ActiveGame() == "" && (needUpgrade || degraded) {
-					if needUpgrade {
-						log.Printf("[kordon] сохранённый профиль от старой версии (%d < %d) — запуск автоматического обновления...", prof.SynthVersion, l3engine.CurrentSynthVersion)
-					} else {
-						log.Printf("[kordon] обнаружена деградация сохранённого профиля — запуск авто-синтеза...")
-					}
-					rep, err := synth.Synthesize(ctx)
-					if err != nil {
-						log.Printf("[synth] ошибка синтеза (%v) — остаёмся на текущем профиле", err)
+				syncDNSAfterSynth := func() {
+					if dnsSrv == nil {
 						return
 					}
-					if !desktopMode {
-						printSynthesisReport(rep)
-					}
-				} else {
-					log.Printf("[kordon] сохранённый профиль полностью здоров — пересинтез не требуется (0 сек простоя)")
-				}
-				startupBusy.Store(false)
-				if dnsSrv != nil {
 					p := mgr.Profile()
 					dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
 					dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
@@ -656,6 +644,90 @@ func main() {
 						}
 					}
 				}
+
+				needUpgrade := prof.SynthVersion < l3engine.CurrentSynthVersion
+				degraded := coreDown >= 1 || criticalDown >= 2 || okCnt <= len(res)-3
+				activeGame := guard.ActiveGame()
+				switch {
+				case !(needUpgrade || degraded):
+					log.Printf("[kordon] сохранённый профиль полностью здоров — пересинтез не требуется (0 сек простоя)")
+				case !prof.SynthOnStartup:
+					log.Printf("[kordon] требуется обновление/пересинтез профиля (v%d→v%d, %d/%d доступно), но авто-синтез при старте отключён в настройках",
+						prof.SynthVersion, l3engine.CurrentSynthVersion, okCnt, len(res))
+				case activeGame != "":
+					log.Printf("[kordon] требуется обновление/пересинтез профиля (v%d→v%d, %d/%d доступно), но запущена игра (%s) — отложено до выхода из игры",
+						prof.SynthVersion, l3engine.CurrentSynthVersion, okCnt, len(res), activeGame)
+					origDegraded := degraded
+					go func() {
+						ticker := time.NewTicker(5 * time.Second)
+						defer ticker.Stop()
+						idleChecks := 0
+						for {
+							select {
+							case <-ctx.Done():
+								return
+							case <-ticker.C:
+								if userStopped.Load() {
+									return
+								}
+								if guard.ActiveGame() != "" {
+									idleChecks = 0
+									continue
+								}
+								st := mgr.Status()
+								if st.PausedAntiCheat || !st.Running || synth.IsSynthesizing() {
+									idleChecks = 0
+									continue
+								}
+								idleChecks++
+								if idleChecks < 2 {
+									continue
+								}
+								curProf := mgr.Profile()
+								if !curProf.SynthOnStartup {
+									return
+								}
+								runNow := curProf.SynthVersion < l3engine.CurrentSynthVersion
+								if !runNow && origDegraded {
+									hRes := synth.CheckHealth(ctx)
+									hOK, hCore, hCrit, _ := evaluateStartupHealth(hRes)
+									runNow = hCore >= 1 || hCrit >= 2 || hOK <= len(hRes)-3
+								}
+								if !runNow {
+									return
+								}
+								log.Printf("[kordon] игра закрыта — запуск отложенного обновления/пересинтеза профиля (v%d→v%d)...",
+									curProf.SynthVersion, l3engine.CurrentSynthVersion)
+								rep, err := synth.Synthesize(ctx)
+								if err != nil {
+									log.Printf("[synth] ошибка отложенного синтеза (%v) — остаёмся на текущем профиле", err)
+									return
+								}
+								if !desktopMode {
+									printSynthesisReport(rep)
+								}
+								syncDNSAfterSynth()
+								return
+							}
+						}
+					}()
+				default:
+					if needUpgrade {
+						log.Printf("[kordon] сохранённый профиль от старой версии (%d < %d) — запуск автоматического обновления...", prof.SynthVersion, l3engine.CurrentSynthVersion)
+					} else {
+						log.Printf("[kordon] обнаружена деградация сохранённого профиля — запуск авто-синтеза...")
+					}
+					rep, err := synth.Synthesize(ctx)
+					if err != nil {
+						log.Printf("[synth] ошибка синтеза (%v) — остаёмся на текущем профиле", err)
+						return
+					}
+					if !desktopMode {
+						printSynthesisReport(rep)
+					}
+				}
+				startupBusy.Store(false)
+				syncDNSAfterSynth()
 			}()
 		}
 	} else {
@@ -699,12 +771,16 @@ func main() {
 		}
 
 		if dnsSrv != nil {
-			if mgr.Profile().AIUnlockEnabled {
+			curProf := mgr.Profile()
+			dnsSrv.SetAntiDropECH(!curProf.DisableAntiDropECH)
+			dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(curProf))
+			if curProf.AIUnlockEnabled {
 				go dnsSrv.RefreshAIUpstream(ctx)
 			}
-			if mgr.Profile().TwitchUnlockEnabled {
+			if curProf.TwitchUnlockEnabled {
 				go dnsSrv.RefreshTwitchUpstream(ctx)
 			}
+			go dnsSrv.RefreshTelegramWebFallback(ctx)
 		}
 	})
 
@@ -743,7 +819,7 @@ func evaluateStartupHealth(res []l3engine.HealthResult) (okCnt int, coreDown int
 		case "www.youtube.com", "discord.com", "cdn.discordapp.com", "media.discordapp.net", "x.com", "cdnjs.cloudflare.com":
 			coreDown++
 			criticalDown++
-		case "www.instagram.com":
+		case "www.instagram.com", "www.roblox.com", "sc0ak.rbxcdn.com":
 			criticalDown++
 		}
 	}

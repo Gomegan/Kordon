@@ -26,11 +26,14 @@ import (
 const (
 	h2MaxPacketBytes     = 4 * 1024 * 1024
 	h2MaxPlainPadding    = 256
-	h2MaxChannelRequests = 8
+	h2MaxChannelRequests = 12
 	h2MaxChannelBytes    = 8 * 1024 * 1024
 	h2MaxLaneRequests    = 64
 	h2MaxLaneBytes       = 32 * 1024 * 1024
 	h2ReplyQueueCap      = 16
+
+	h2TransportLanes    = 5
+	h2SocketBufferBytes = 1024 * 1024
 
 	h2PreflightCacheTTL = 5 * time.Minute
 	h2CooldownDuration  = 30 * time.Second
@@ -55,12 +58,12 @@ type h2TimingConfig struct {
 func defaultH2Timing() h2TimingConfig {
 	return h2TimingConfig{
 		requestTimeout:     h2RequestTimeout,
-		replayIdleWait:     1000 * time.Millisecond,
-		replayOverdue:      3000 * time.Millisecond,
+		replayIdleWait:     650 * time.Millisecond,
+		replayOverdue:      1800 * time.Millisecond,
 		replayCheckTick:    250 * time.Millisecond,
 		replayMaxAge:       30 * time.Second,
 		replaySlotRotate:   30 * time.Second,
-		replayRetryBackoff: 2000 * time.Millisecond,
+		replayRetryBackoff: 1500 * time.Millisecond,
 	}
 }
 
@@ -181,11 +184,24 @@ func (l *h2Lane) snapshotChannels() []*h2Channel {
 	return out
 }
 
-// h2MediaClient multiplexes Telegram media-DC MTProto packets over persistent HTTP/2 TLS 1.3
-// connections to https://kws{dc}.<cf-domain>/api using Flowseal/tg-ws-proxy's full MTProto-over-H2
-// replay & server-queue drain protocol (eliminating 15-30s stalls when Telegram queues media chunks).
+// h2TransportSlot wraps an independent HTTP/2 client+transport so each slot opens its own
+// TCP socket (separate ephemeral source port -> separate Rostelecom ECMP branch!).
+type h2TransportSlot struct {
+	client     *http.Client
+	inflight   atomic.Int64
+	ewmaMs     atomic.Int64
+	ewmaKBps   atomic.Int64
+	consecErrs atomic.Int32
+	lastReset  atomic.Int64 // UnixNano
+	resetSeq   atomic.Uint64
+}
+
+// h2MediaClient multiplexes Telegram media-DC MTProto packets over a multi-lane ECMP-striped
+// pool of persistent HTTP/2 TLS 1.3 connections to https://kws{dc}.<cf-domain>/api using
+// Flowseal/tg-ws-proxy's full MTProto-over-H2 replay & server-queue drain protocol.
 type h2MediaClient struct {
-	client *http.Client
+	client *http.Client // kept for backward compatibility with unit tests that replace h2.client directly
+	slots  []*h2TransportSlot
 	timing h2TimingConfig
 
 	mu        sync.RWMutex
@@ -198,12 +214,12 @@ type h2MediaClient struct {
 	errCount  atomic.Uint64
 }
 
-func newH2MediaClient(resolver *dns.Resolver) *h2MediaClient {
+func newH2Transport(resolver *dns.Resolver, slotIdx int, resetSeq *atomic.Uint64) *http.Transport {
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
+	return &http.Transport{
 		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 8,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     50 * time.Second, // strictly below Cloudflare's 100s idle drop
 		TLSHandshakeTimeout: 5 * time.Second,
 		TLSClientConfig:     tgBridgeTLSConfig("", []string{"h2", "http/1.1"}),
@@ -215,11 +231,19 @@ func newH2MediaClient(resolver *dns.Resolver) *h2MediaClient {
 			dialTarget := addr
 			if resolver != nil && net.ParseIP(host) == nil {
 				if res, rerr := resolver.Resolve(ctx, host, false); rerr == nil && len(res.IPs) > 0 {
+					var v4s []net.IP
 					for _, ip := range res.IPs {
 						if v4 := ip.To4(); v4 != nil {
-							dialTarget = net.JoinHostPort(v4.String(), port)
-							break
+							v4s = append(v4s, v4)
 						}
+					}
+					if len(v4s) > 0 {
+						seq := uint64(0)
+						if resetSeq != nil {
+							seq = resetSeq.Load()
+						}
+						idx := (slotIdx + int(seq)) % len(v4s)
+						dialTarget = net.JoinHostPort(v4s[idx].String(), port)
 					}
 				}
 			}
@@ -227,18 +251,132 @@ func newH2MediaClient(resolver *dns.Resolver) *h2MediaClient {
 			if err == nil {
 				if tc, ok := conn.(*net.TCPConn); ok {
 					_ = tc.SetNoDelay(true)
-					_ = tc.SetReadBuffer(256 * 1024)
-					_ = tc.SetWriteBuffer(256 * 1024)
+					_ = tc.SetReadBuffer(h2SocketBufferBytes)
+					_ = tc.SetWriteBuffer(h2SocketBufferBytes)
 				}
 			}
 			return conn, err
 		},
 	}
+}
+
+func newH2MediaClient(resolver *dns.Resolver) *h2MediaClient {
+	slots := make([]*h2TransportSlot, h2TransportLanes)
+	for i := range slots {
+		slot := &h2TransportSlot{}
+		slot.client = &http.Client{Transport: newH2Transport(resolver, i, &slot.resetSeq)}
+		slots[i] = slot
+	}
 	return &h2MediaClient{
-		client:    &http.Client{Transport: tr},
+		client:    slots[0].client,
+		slots:     slots,
 		timing:    defaultH2Timing(),
 		preflight: make(map[string]h2PreflightState, 16),
 		lanes:     make(map[string]*h2Lane, 8),
+	}
+}
+
+// useLegacyClient reports whether a test replaced h.client directly (bypassing the multi-lane slot pool).
+func (h *h2MediaClient) useLegacyClient() bool {
+	return h.client != nil && (len(h.slots) == 0 || h.slots[0] == nil || h.slots[0].client != h.client)
+}
+
+func (h *h2MediaClient) pickSlot(avoidIdx int) (int, *h2TransportSlot) {
+	if len(h.slots) == 0 || h.useLegacyClient() {
+		return -1, nil
+	}
+	bestIdx := -1
+	var bestScore int64
+	// First pass tries to honor avoidIdx (used for replay hedging and stale-conn retries).
+	for pass := 0; pass < 2; pass++ {
+		for i, s := range h.slots {
+			if s == nil || s.client == nil {
+				continue
+			}
+			if pass == 0 && avoidIdx >= 0 && i == avoidIdx {
+				continue
+			}
+			baseMs := s.ewmaMs.Load()
+			if baseMs <= 0 {
+				baseMs = 80
+			}
+			score := baseMs + s.inflight.Load()*35 + int64(s.consecErrs.Load())*500
+			if kbps := s.ewmaKBps.Load(); kbps > 0 {
+				if kbps < 800 {
+					score += 800 - kbps
+				} else if kbps > 1500 {
+					bonus := (kbps - 1500) / 25
+					if bonus > 120 {
+						bonus = 120
+					}
+					score -= bonus
+				}
+			}
+			if bestIdx == -1 || score < bestScore {
+				bestIdx = i
+				bestScore = score
+			}
+		}
+		if bestIdx != -1 {
+			return bestIdx, h.slots[bestIdx]
+		}
+	}
+	return -1, nil
+}
+
+func (h *h2MediaClient) maybeRotateSlowSlot(idx int, slot *h2TransportSlot) {
+	if slot == nil || slot.inflight.Load() > 1 {
+		return
+	}
+	needRotate := false
+	cooldown := 15 * time.Second
+
+	if slot.ewmaMs.Load() > 1400 {
+		for i, other := range h.slots {
+			if i == idx || other == nil {
+				continue
+			}
+			if ewma := other.ewmaMs.Load(); ewma > 0 && ewma < 400 {
+				needRotate = true
+				break
+			}
+		}
+	}
+	if !needRotate {
+		if kbps := slot.ewmaKBps.Load(); kbps > 0 && kbps < 600 {
+			hasFastSibling := false
+			for i, other := range h.slots {
+				if i == idx || other == nil {
+					continue
+				}
+				if okbps := other.ewmaKBps.Load(); okbps >= 1200 || (okbps > 0 && okbps >= kbps*2) {
+					hasFastSibling = true
+					break
+				}
+			}
+			if hasFastSibling {
+				needRotate = true
+				cooldown = 15 * time.Second
+			} else if kbps < 450 {
+				needRotate = true
+				cooldown = 30 * time.Second
+			}
+		}
+	}
+	if !needRotate {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	prev := slot.lastReset.Load()
+	if nowNs-prev <= int64(cooldown) {
+		return
+	}
+	if slot.lastReset.CompareAndSwap(prev, nowNs) {
+		slot.ewmaMs.Store(0)
+		slot.ewmaKBps.Store(0)
+		slot.resetSeq.Add(1)
+		slot.client.CloseIdleConnections()
+		h.rotations.Add(1)
 	}
 }
 
@@ -259,20 +397,52 @@ func (h *h2MediaClient) laneFor(host string) *h2Lane {
 }
 
 func (h *h2MediaClient) CloseIdle() {
-	if h != nil && h.client != nil {
+	if h == nil {
+		return
+	}
+	for _, s := range h.slots {
+		if s != nil && s.client != nil {
+			s.client.CloseIdleConnections()
+		}
+	}
+	if h.client != nil && (len(h.slots) == 0 || h.slots[0] == nil || h.slots[0].client != h.client) {
 		h.client.CloseIdleConnections()
 	}
 }
 
-// selectHost picks a live HTTP/2-capable Cloudflare media endpoint (kws{dc}.<domain>/api).
+// selectHost picks the fastest live HTTP/2-capable Cloudflare media endpoint (kws{dc}.<domain>/api)
+// by serving fresh cached hits immediately and racing up to 6 uncached candidates (including strided
+// deeper domains so 172.67.x subnets race alongside 188.114.x entries).
 func (h *h2MediaClient) selectHost(ctx context.Context, pool *domainPool, dc int) (host, base string, ok bool) {
 	cands := pool.CandidatesForDC(dc)
-	limit := 4
-	if len(cands) < limit {
-		limit = len(cands)
+	var pickedIdx []int
+	seenIdx := make(map[int]bool, 6)
+	addIdx := func(i int) {
+		if i >= 0 && i < len(cands) && !seenIdx[i] && len(pickedIdx) < 6 {
+			seenIdx[i] = true
+			pickedIdx = append(pickedIdx, i)
+		}
 	}
+	front := 4
+	if len(cands) < front {
+		front = len(cands)
+	}
+	for i := 0; i < front; i++ {
+		addIdx(i)
+	}
+	if len(cands) > 4 {
+		addIdx(len(cands) / 2)
+		addIdx((len(cands) * 3) / 4)
+	}
+
 	now := time.Now()
-	for i := 0; i < limit; i++ {
+	type probeCand struct {
+		idx      int
+		base     string
+		candHost string
+	}
+	var toProbe []probeCand
+	for _, i := range pickedIdx {
 		if ctx.Err() != nil {
 			return "", "", false
 		}
@@ -290,31 +460,97 @@ func (h *h2MediaClient) selectHost(ctx context.Context, pool *domainPool, dc int
 				continue
 			}
 		}
+		toProbe = append(toProbe, probeCand{idx: i, base: d, candHost: candHost})
+	}
+	if len(toProbe) == 0 {
+		return "", "", false
+	}
 
-		// Fast HEAD preflight verifying HTTP/2 negotiation on /api
-		pCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		req, err := http.NewRequestWithContext(pCtx, http.MethodHead, "https://"+candHost+"/api", nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
-		resp, err := h.client.Do(req)
-		cancel()
-		if err != nil {
-			h.markPreflight(candHost, false)
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
+	raceCtx, cancelRace := context.WithCancel(ctx)
+	defer cancelRace()
 
-		validStatus := (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented
-		if resp.ProtoMajor == 2 && validStatus {
-			h.markPreflight(candHost, true)
-			pool.MarkGood(dc, d)
-			return candHost, d, true
+	type probeOut struct {
+		cand  probeCand
+		ok    bool
+		latMs int64
+	}
+	resCh := make(chan probeOut, len(toProbe))
+	legacy := h.useLegacyClient()
+
+	for _, c := range toProbe {
+		go func(pc probeCand) {
+			pCtx, cancel := context.WithTimeout(raceCtx, 2500*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			req, err := http.NewRequestWithContext(pCtx, http.MethodHead, "https://"+pc.candHost+"/api", nil)
+			if err != nil {
+				resCh <- probeOut{cand: pc}
+				return
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+			cl := h.client
+			if !legacy && len(h.slots) > 0 {
+				if s := h.slots[pc.idx%len(h.slots)]; s != nil && s.client != nil {
+					cl = s.client
+				}
+			}
+			resp, err := cl.Do(req)
+			if err != nil {
+				resCh <- probeOut{cand: pc}
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+
+			validStatus := (resp.StatusCode >= 200 && resp.StatusCode < 300) || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented
+			latMs := time.Since(start).Milliseconds()
+			resCh <- probeOut{
+				cand:  pc,
+				ok:    resp.ProtoMajor == 2 && validStatus,
+				latMs: latMs,
+			}
+		}(c)
+	}
+
+	var best probeOut
+	hasWinner := false
+	var graceTimer *time.Timer
+	var graceCh <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
 		}
-		h.markPreflight(candHost, false)
+	}()
+
+	for received := 0; received < len(toProbe); {
+		select {
+		case <-ctx.Done():
+			return "", "", false
+		case out := <-resCh:
+			received++
+			h.markPreflight(out.cand.candHost, out.ok)
+			if out.ok {
+				if !hasWinner || out.latMs < best.latMs {
+					best = out
+					hasWinner = true
+				}
+				if best.latMs <= 180 {
+					received = len(toProbe)
+					break
+				}
+				if graceTimer == nil {
+					graceTimer = time.NewTimer(180 * time.Millisecond)
+					graceCh = graceTimer.C
+				}
+			}
+		case <-graceCh:
+			received = len(toProbe)
+		}
+	}
+
+	if hasWinner {
+		pool.MarkGood(dc, best.cand.base)
+		return best.cand.candHost, best.cand.base, true
 	}
 	return "", "", false
 }
@@ -333,7 +569,7 @@ func (e h2TransportError) Error() string {
 	return fmt.Sprintf("mtproto HTTP transport error %d", e.code)
 }
 
-func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte, onSent func(), onReceiving func()) ([]byte, error) {
+func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte, avoidSlot int, onSent func(), onReceiving func()) ([]byte, int, error) {
 	timeout := h.timing.requestTimeout
 	if timeout <= 0 {
 		timeout = h2RequestTimeout
@@ -341,10 +577,24 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	slotIdx, slot := h.pickSlot(avoidSlot)
+	cl := h.client
+	if slot != nil {
+		cl = slot.client
+		slot.inflight.Add(1)
+	}
+	defer func() {
+		if slot != nil {
+			slot.inflight.Add(-1)
+		}
+	}()
+
 	var sentOnce sync.Once
 	var recvOnce sync.Once
-	doAttempt := func() (*http.Response, bool, error) {
+	doAttempt := func(useClient *http.Client) (*http.Response, bool, int64, error) {
 		var reused atomic.Bool
+		start := time.Now()
+		var ttfbMs atomic.Int64
 		trace := &httptrace.ClientTrace{
 			GotConn: func(info httptrace.GotConnInfo) {
 				if info.Reused {
@@ -357,6 +607,7 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 				}
 			},
 			GotFirstResponseByte: func() {
+				ttfbMs.CompareAndSwap(0, max(1, time.Since(start).Milliseconds()))
 				if onReceiving != nil {
 					recvOnce.Do(onReceiving)
 				}
@@ -365,60 +616,108 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 		attemptCtx := httptrace.WithClientTrace(reqCtx, trace)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, "https://"+host+"/api", bytes.NewReader(body))
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		req.Header.Set("Content-Type", "application/octet-stream")
 		req.Header.Set("Accept-Encoding", "identity")
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
-		resp, err := h.client.Do(req)
-		return resp, reused.Load(), err
+		resp, err := useClient.Do(req)
+		dur := ttfbMs.Load()
+		if dur <= 0 {
+			dur = max(1, time.Since(start).Milliseconds())
+		}
+		return resp, reused.Load(), dur, err
 	}
 
-	resp, reused, err := doAttempt()
+	resp, reused, durMs, err := doAttempt(cl)
 	if err != nil && reused && ctx.Err() == nil && reqCtx.Err() == nil {
-		// Stale idle HTTP/2 TCP socket dropped by Cloudflare/ISP NAT (wsarecv); evict pool & retry once cleanly.
-		h.client.CloseIdleConnections()
-		resp, _, err = doAttempt()
+		// Stale idle HTTP/2 TCP socket dropped by Cloudflare/ISP NAT (wsarecv); evict failed slot & retry once on a DIFFERENT slot!
+		cl.CloseIdleConnections()
+		if slot != nil {
+			slot.consecErrs.Add(1)
+			slot.inflight.Add(-1)
+			nextIdx, nextSlot := h.pickSlot(slotIdx)
+			slotIdx, slot = nextIdx, nextSlot
+			if slot != nil {
+				cl = slot.client
+				slot.inflight.Add(1)
+			} else {
+				cl = h.client
+			}
+		}
+		resp, _, durMs, err = doAttempt(cl)
 	}
 	if err != nil {
-		return nil, err
+		if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+			slot.consecErrs.Add(1)
+		}
+		return nil, slotIdx, err
 	}
-	defer resp.Body.Close()
+	bodyClosed := false
+	defer func() {
+		if !bodyClosed {
+			_ = resp.Body.Close()
+		}
+	}()
 
 	if onReceiving != nil {
 		recvOnce.Do(onReceiving)
 	}
 
 	if resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 429 || resp.StatusCode == 444 {
-		return nil, h2TransportError{code: -int32(resp.StatusCode)}
+		return nil, slotIdx, h2TransportError{code: -int32(resp.StatusCode)}
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("CF /api HTTP %d (ray=%s)", resp.StatusCode, resp.Header.Get("cf-ray"))
+		return nil, slotIdx, fmt.Errorf("CF /api HTTP %d (ray=%s)", resp.StatusCode, resp.Header.Get("cf-ray"))
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
-		return nil, errors.New("CF /api returned HTML instead of MTProto")
+		return nil, slotIdx, errors.New("CF /api returned HTML instead of MTProto")
 	}
 
+	bodyReadStart := time.Now()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, h2MaxPacketBytes+1))
 	if err != nil {
-		return nil, err
+		if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+			slot.consecErrs.Add(1)
+		}
+		return nil, slotIdx, err
 	}
+	_ = resp.Body.Close()
+	bodyClosed = true
 	if len(raw) > h2MaxPacketBytes {
-		return nil, errors.New("CF /api response exceeded max packet size")
+		return nil, slotIdx, errors.New("CF /api response exceeded max packet size")
 	}
 	if resp.ContentLength >= 0 && int64(len(raw)) != resp.ContentLength {
-		return nil, fmt.Errorf("incomplete H2 response body (%d != %d)", len(raw), resp.ContentLength)
+		return nil, slotIdx, fmt.Errorf("incomplete H2 response body (%d != %d)", len(raw), resp.ContentLength)
 	}
 	if len(raw)%4 != 0 {
-		return nil, fmt.Errorf("CF /api response unaligned (%d bytes)", len(raw))
+		return nil, slotIdx, fmt.Errorf("CF /api response unaligned (%d bytes)", len(raw))
 	}
 	if len(raw) == 4 {
 		code := int32(binary.LittleEndian.Uint32(raw))
 		if code < 0 {
-			return nil, h2TransportError{code: code}
+			return nil, slotIdx, h2TransportError{code: code}
 		}
 	}
-	return raw, nil
+	if slot != nil {
+		slot.consecErrs.Store(0)
+		if len(raw) >= 48*1024 {
+			bodyMs := max(int64(1), time.Since(bodyReadStart).Milliseconds())
+			kbps := min(int64(100000), int64(len(raw))/bodyMs)
+			if old := slot.ewmaKBps.Load(); old <= 0 {
+				slot.ewmaKBps.Store(kbps)
+			} else {
+				slot.ewmaKBps.Store((old*3 + kbps) / 4)
+			}
+		}
+		if old := slot.ewmaMs.Load(); old <= 0 {
+			slot.ewmaMs.Store(durMs)
+		} else {
+			slot.ewmaMs.Store((old*3 + durMs) / 4)
+		}
+		h.maybeRotateSlowSlot(slotIdx, slot)
+	}
+	return raw, slotIdx, nil
 }
 
 // readMTProtoPacket reads and decrypts one complete framed MTProto packet from client,
@@ -545,6 +844,7 @@ type h2ReplayPacket struct {
 	lastAttemptAt time.Time
 	pendingReplay *h2InFlight
 	originals     map[*h2InFlight]struct{}
+	lastSlot      int
 	retired       bool
 	replyID       [24]byte
 	hasReplyID    bool
@@ -558,6 +858,7 @@ type h2InFlight struct {
 	bodyLen   int
 	isReplay  bool
 	packet    *h2ReplayPacket
+	slotIdx   atomic.Int32
 	startedAt time.Time
 	sentAt    time.Time
 	receiving bool
@@ -696,6 +997,7 @@ func (ch *h2Channel) rememberPacketLocked(body []byte, now time.Time) *h2ReplayP
 		sentAt:    now,
 		body:      body,
 		originals: make(map[*h2InFlight]struct{}, 2),
+		lastSlot:  -1,
 	}
 	ch.replayHistory = append(ch.replayHistory, pkt)
 	return pkt
@@ -928,6 +1230,19 @@ func (ch *h2Channel) sendPacket(body []byte, isReplay bool, replayEntry *h2Repla
 		pkt = ch.rememberPacketLocked(body, now)
 	}
 
+	avoidSlot := -1
+	if isReplay && replayEntry != nil {
+		for orig := range replayEntry.originals {
+			if s := int(orig.slotIdx.Load()); s >= 0 {
+				avoidSlot = s
+				break
+			}
+		}
+		if avoidSlot < 0 && replayEntry.lastSlot >= 0 {
+			avoidSlot = replayEntry.lastSlot
+		}
+	}
+
 	reqCtx, reqCancel := context.WithCancel(ch.ctx)
 	inf := &h2InFlight{
 		bodyLen:   n,
@@ -936,6 +1251,7 @@ func (ch *h2Channel) sendPacket(body []byte, isReplay bool, replayEntry *h2Repla
 		startedAt: now,
 		cancel:    reqCancel,
 	}
+	inf.slotIdx.Store(-1)
 	ch.pending[inf] = struct{}{}
 	ch.pendingBytes += n
 	if isReplay {
@@ -952,11 +1268,11 @@ func (ch *h2Channel) sendPacket(body []byte, isReplay bool, replayEntry *h2Repla
 	ch.wg.Add(1)
 	ch.mu.Unlock()
 
-	go ch.runRequest(reqCtx, inf, body)
+	go ch.runRequest(reqCtx, inf, body, avoidSlot)
 	return true
 }
 
-func (ch *h2Channel) runRequest(reqCtx context.Context, inf *h2InFlight, body []byte) {
+func (ch *h2Channel) runRequest(reqCtx context.Context, inf *h2InFlight, body []byte, avoidSlot int) {
 	defer ch.wg.Done()
 	defer inf.cancel()
 	defer ch.finishRequest(inf)
@@ -975,7 +1291,13 @@ func (ch *h2Channel) runRequest(reqCtx context.Context, inf *h2InFlight, body []
 		ch.mu.Unlock()
 	}
 
-	respBody, err := ch.h2.postPacket(reqCtx, ch.host, body, onSent, onReceiving)
+	respBody, usedSlot, err := ch.h2.postPacket(reqCtx, ch.host, body, avoidSlot, onSent, onReceiving)
+	inf.slotIdx.Store(int32(usedSlot))
+	if inf.packet != nil && usedSlot >= 0 {
+		ch.mu.Lock()
+		inf.packet.lastSlot = usedSlot
+		ch.mu.Unlock()
+	}
 	if err != nil {
 		ch.mu.Lock()
 		rotated := inf.rotated

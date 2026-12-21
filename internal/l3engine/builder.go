@@ -14,7 +14,7 @@ import (
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
 // meaningfully changes so saved profiles created by older versions automatically re-synthesize once.
-const CurrentSynthVersion = 7
+const CurrentSynthVersion = 10
 
 // Ephemeral source-port band reserved for Kordon's parallel zero-restart synthesis probe process.
 // Strictly below Windows' default dynamic ephemeral range (49152..65535).
@@ -65,6 +65,8 @@ var baseQUICDropDomains = []string{
 	"x.com", "twitter.com", "twimg.com", "vidiq.com",
 	// Twitch web/JS/thumbnails (Fastly & CloudFront UDP 443 routinely blackhole in RF, stalling page loads)
 	"twitch.tv", "twitchcdn.net", "jtvnw.net",
+	// Telegram Mini-Apps/Web (ensure HTTP/1.1 or HTTP/2 over rescued TCP 443 edge without QUIC stalls)
+	"telegram.org", "t.me", "web.telegram.org",
 }
 
 var aiQUICDropDomains = []string{
@@ -94,6 +96,7 @@ type Profile struct {
 	YouTubeQUICDrop     bool     `json:"youtube_quic_drop"`  // drop UDP 443 QUIC for YouTube/GoogleVideo to force fast TCP+wssize
 	DiscordVoiceMode    string   `json:"discord_voice_mode"` // "zero_ping" (0ms 5-tuple kernel cutoff + ECMP Smart-Port), "boost" (winws2 + udplen), "standard"
 	DiscordECMPDisabled bool     `json:"discord_ecmp_disabled,omitempty"`
+	GameECMPDisabled    bool     `json:"game_ecmp_disabled,omitempty"`
 	GameFilterMode      string   `json:"game_filter_mode"`           // "handshake" (default: Kordon 0ms dynamic cutoff), "off", "smart", "all"
 	CoverageMode        string   `json:"coverage_mode"`              // "all_foreign" (default, no manual lists!), "autohostlist", "lists_only"
 	CustomDomains       []string          `json:"custom_domains"`                  // extra user-added blocked domains
@@ -334,6 +337,11 @@ func EffectiveQUICDropDomains(p Profile) []string {
 			add(d)
 		}
 	}
+	if p.GamesStrategy != "direct_none" {
+		// When Roblox requires DPI bypass, force browsers off UDP 443 QUIC onto our Akamai-safe TCP strategy.
+		add("roblox.com")
+		add("rbxcdn.com")
+	}
 	for _, d := range p.QUICDropDomains {
 		add(d)
 	}
@@ -439,6 +447,9 @@ func EnsureUserLists(engineDir string, p Profile) error {
 			"epicgames.dev",
 			"unrealengine.com",
 			"fortnite.com",
+			"roblox.com",
+			"rbxcdn.com",
+			"roblox-poc.global.ssl.fastly.net",
 		)
 	}
 	if p.TwitchUnlockEnabled {
@@ -501,6 +512,52 @@ func appendTaggedDesync(dst []string, items []string, suffix string) []string {
 		}
 	}
 	return dst
+}
+
+// isAkamaiSafeStrategy reports whether strategy ID is empirically verified NOT to trigger
+// silent TLS blackholing (~29.5s timeout) or stalls on strict Akamai CDN edges (e.g. *.rbxcdn.com).
+func isAkamaiSafeStrategy(id string) bool {
+	switch id {
+	case "direct_none",
+		"fake_tcpseg_md5",
+		"fake_badsum_disorder",
+		"fake_ts_up",
+		"fake_clone_autottl":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildRobloxCDNChain returns up to 3 strictly Akamai-safe non-direct strategies for *.rbxcdn.com
+// when GamesStrategy != "direct_none", prioritizing already-synthesized Akamai-safe winners from p
+// before falling back to empirically verified Akamai-safe defaults.
+func buildRobloxCDNChain(p Profile) []string {
+	seen := make(map[string]bool, 3)
+	out := make([]string, 0, 3)
+	add := func(id string) {
+		if id == "" || id == "direct_none" || !isAkamaiSafeStrategy(id) || seen[id] || len(out) >= 3 {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	add(p.GamesStrategy)
+	for _, id := range p.FallbackStrategies[ClassGames] {
+		add(id)
+	}
+	for _, id := range []string{p.GeneralStrategy, p.CloudflareStrategy, p.YouTubeStrategy, p.DiscordStrategy} {
+		add(id)
+	}
+	for _, cls := range []ServiceClass{ClassGeneral, ClassCloudflare, ClassYouTube, ClassDiscord} {
+		for _, id := range p.FallbackStrategies[cls] {
+			add(id)
+		}
+	}
+	for _, defID := range []string{"fake_tcpseg_md5", "fake_badsum_disorder", "fake_ts_up"} {
+		add(defID)
+	}
+	return out
 }
 
 func buildStrategyChain(primaryID string, fallbacks []string) []string {
@@ -824,12 +881,26 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 	args = appendClassChain(args, "youtube", p.YouTubeStrategy, p.FallbackStrategies[ClassYouTube], true, false, enableBrain)
 	args = append(args, "--new")
 
-	// 5. Games Signaling TCP
+	// 5a. Roblox CDN TCP (Akamai-safe guard: strict Akamai edges on *.rbxcdn.com silently drop
+	// seqovl / fakedsplit / fakeddisorder / syndata / high-repeat fake_seqack and stall 2.3s on fake_ts_up).
+	if p.GamesStrategy != "direct_none" {
+		rbxChain := buildRobloxCDNChain(p)
+		args = append(args,
+			"--name=RobloxCDN",
+			"--filter-tcp=80,443,8443",
+			"--hostlist-domains=rbxcdn.com",
+			"--import=h",
+		)
+		args = appendClassChain(args, "robloxcdn", rbxChain[0], rbxChain[1:], false, true, enableBrain)
+		args = append(args, "--new")
+	}
+
+	// 5b. Games Signaling TCP
 	if p.GamesStrategy != "direct_none" && len(gmSpec.TLSArgs) > 0 {
 		args = append(args,
 			"--name=GamesSignalingTCP",
 			"--filter-tcp=80,443,5222,5223,8443",
-			"--hostlist-domains=epicgames.com,ol.epicgames.com,epicgames.dev,unrealengine.com,fortnite.com,easyanticheat.net,steamcommunity.com,roblox.com,rbxcdn.com",
+			"--hostlist-domains=epicgames.com,ol.epicgames.com,epicgames.dev,unrealengine.com,fortnite.com,easyanticheat.net,steamcommunity.com,roblox.com",
 			"--import=h",
 			"--hostlist-exclude-domains=cdn1.epicgames.com,cdn2.epicgames.com,static-assets-prod.epicgames.com,download.epicgames.com,ak.epicgames.com,distro.on.epicgames.com,store.epicgames.com,www.epicgames.com",
 		)

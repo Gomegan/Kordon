@@ -77,6 +77,8 @@ var DefaultHealthTargets = []HealthTarget{
 	{Class: ClassGames, Name: "Epic Games Store (>24KB)", Host: "store.epicgames.com", Port: 443, Path: "/", Check32K: true},
 	{Class: ClassGames, Name: "Epic Store Covers (CDN)", Host: "cdn1.epicgames.com", Port: 443, Path: "/"},
 	{Class: ClassGames, Name: "Fortnite Matchmaking", Host: "account-public-service-prod.ol.epicgames.com", Port: 443, Path: "/"},
+	{Class: ClassGames, Name: "Roblox Web (>36KB)", Host: "www.roblox.com", Port: 443, Path: "/", Check32K: true},
+	{Class: ClassGames, Name: "Roblox CDN / Images (>36KB)", Host: "sc0ak.rbxcdn.com", Port: 443, Path: "/test-50kb.png", Check32K: true},
 
 	{Class: ClassGeneral, Name: "Instagram (>36KB)", Host: "www.instagram.com", Port: 443, Path: "/", Check32K: true},
 	{Class: ClassGeneral, Name: "Wintun.net (16KB block)", Host: "www.wintun.net", Port: 443, Path: "/builds/wintun-0.14.1.zip", Check32K: true},
@@ -88,10 +90,11 @@ var allSynthClasses = []ServiceClass{ClassYouTube, ClassDiscord, ClassCloudflare
 // (preferring zero-restart parallel source-port multiplexing with automatic sequential fallback),
 // picks the Top-3 winners per service/CDN class, persists them, and activates the unified profile.
 type Synthesizer struct {
-	Manager       *Manager
-	Resolver      *dns.Resolver
-	ISPStore      *ISPProfileStore
-	IsGameRunning func() string // optional callback returning active game name so Watchdog stays silent mid-match
+	Manager          *Manager
+	Resolver         *dns.Resolver
+	ISPStore         *ISPProfileStore
+	IsGameRunning    func() string   // optional callback returning active game name so Watchdog stays silent mid-match
+	OnProfileApplied func(Profile)   // optional callback fired after Synthesize persists/applies a new best profile
 
 	running atomic.Bool
 
@@ -271,6 +274,9 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 			_ = s.ISPStore.Save(sig, best)
 		}
 	}
+	if s.OnProfileApplied != nil {
+		s.OnProfileApplied(best.Clone())
+	}
 
 	finalHealth := s.CheckHealth(ctx)
 	passedTotal := 0
@@ -356,7 +362,7 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 					return true
 				}
 				// Skip slow retries once a strategy already failed 4+ probes; keep retry accuracy on healthy ones.
-				return jobFails.Add(1) <= 3 && (cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare)
+				return jobFails.Add(1) <= 3 && (cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare || cls == ClassGames)
 			}
 			for tIdx, tgt := range j.targets {
 				twg.Add(2)
@@ -414,8 +420,8 @@ func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Prof
 			s.setProgressStep(len(Catalog)-1, len(Catalog), "Проверка прямого доступа для игр...")
 			s.Manager.StopWinwsOnly()
 			gameTargets := filterTargets(DefaultHealthTargets, ClassGames)
-			r1 := s.probeTargetsWithRetry(ctx, gameTargets, true)
-			r2 := s.probeTargetsWithRetry(ctx, gameTargets, true)
+			r1 := s.probeTargetsWithAttempts(ctx, gameTargets, 3, true)
+			r2 := s.probeTargetsWithAttempts(ctx, gameTargets, 3, true)
 			matrix[ClassGames] = append(matrix[ClassGames], scoreClassPair(ClassGames, spec.ID, r1, r2, true))
 			continue
 		}
@@ -592,6 +598,12 @@ func isFakeStrategy(id string) bool {
 	return id != "seqovl_clean" && id != "hostfakesplit_ts" && id != "direct_none"
 }
 
+// isCleanCFStrategy penalizes fake_rst_disorder on Cloudflare ties because fake RST eviction
+// adds 1.3s stalls on Telegram CF domains and throttles 188.114.96.1 from ~23.8 Mbps down to ~2.8 Mbps.
+func isCleanCFStrategy(id string) bool {
+	return id != "fake_rst_disorder"
+}
+
 func pickWinnerForClass(cls ServiceClass, scores []ClassScore, fallback string) string {
 	return pickTopForClass(cls, scores, fallback, 1)[0]
 }
@@ -624,11 +636,21 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 			if ad != bd {
 				return ad
 			}
+			as, bs := isAkamaiSafeStrategy(a.StrategyID), isAkamaiSafeStrategy(b.StrategyID)
+			if as != bs {
+				return as
+			}
 		}
 		if a.Passed > 0 && preferFake {
 			af, bf := isFakeStrategy(a.StrategyID), isFakeStrategy(b.StrategyID)
 			if af != bf {
 				return af
+			}
+			if cls == ClassCloudflare || cls == ClassDiscord {
+				ac, bc := isCleanCFStrategy(a.StrategyID), isCleanCFStrategy(b.StrategyID)
+				if ac != bc {
+					return ac
+				}
 			}
 		}
 		aLat, bLat := a.AvgLatencyMs, b.AvgLatencyMs
@@ -675,9 +697,13 @@ func (s *Synthesizer) probeTargets(ctx context.Context, targets []HealthTarget) 
 }
 
 func (s *Synthesizer) probeTargetsWithRetry(ctx context.Context, targets []HealthTarget, forceRetry bool) []HealthResult {
+	return s.probeTargetsWithAttempts(ctx, targets, 2, forceRetry)
+}
+
+func (s *Synthesizer) probeTargetsWithAttempts(ctx context.Context, targets []HealthTarget, maxAttempts int, forceRetry bool) []HealthResult {
 	out := make([]HealthResult, len(targets))
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 15)
+	sem := make(chan struct{}, 20)
 
 	for i, t := range targets {
 		wg.Add(1)
@@ -685,7 +711,9 @@ func (s *Synthesizer) probeTargetsWithRetry(ctx context.Context, targets []Healt
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			out[idx] = s.probeOneFromSlotWithRetry(ctx, tgt, -1, nil, forceRetry)
+			out[idx] = s.probeOneFromSlotAttempts(ctx, tgt, -1, nil, maxAttempts, func(cls ServiceClass) bool {
+				return forceRetry || cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare
+			})
 		}(i, t)
 	}
 	wg.Wait()
@@ -707,13 +735,26 @@ func (s *Synthesizer) probeOneFromSlotWithRetry(ctx context.Context, t HealthTar
 }
 
 func (s *Synthesizer) probeOneFromSlotCond(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32, shouldRetry func(ServiceClass) bool) HealthResult {
+	maxAttempts := 2
+	// Give direct_none (slot 0 in parallel synth) 3 attempts so one unlucky congested Rostelecom
+	// ECMP TCP port does not falsely disqualify direct_none for ClassGames.
+	if slot == 0 {
+		maxAttempts = 3
+	}
+	return s.probeOneFromSlotAttempts(ctx, t, slot, slotCounter, maxAttempts, shouldRetry)
+}
+
+func (s *Synthesizer) probeOneFromSlotAttempts(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32, maxAttempts int, shouldRetry func(ServiceClass) bool) HealthResult {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
 	var last HealthResult
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		last = s.probeAttempt(ctx, t, slot, slotCounter)
 		if last.OK {
 			return last
 		}
-		if attempt == 0 && shouldRetry != nil && shouldRetry(t.Class) {
+		if attempt+1 < maxAttempts && shouldRetry != nil && shouldRetry(t.Class) {
 			time.Sleep(220 * time.Millisecond)
 			continue
 		}
@@ -879,6 +920,11 @@ func classifyHostForStrategy(host string, ip net.IP) ServiceClass {
 			return ClassDiscord
 		}
 	}
+	for _, dom := range []string{"roblox.com", "rbxcdn.com", "epicgames.com", "epicgames.dev", "fortnite.com"} {
+		if h == dom || strings.HasSuffix(h, "."+dom) {
+			return ClassGames
+		}
+	}
 	if IsCloudflareIP(ip) {
 		return ClassCloudflare
 	}
@@ -916,12 +962,19 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 	}
 	defer stopProbe()
 
+	probePath := "/"
+	for _, ht := range DefaultHealthTargets {
+		if strings.EqualFold(ht.Host, host) && ht.Path != "" {
+			probePath = ht.Path
+			break
+		}
+	}
 	tgt := HealthTarget{
 		Class:    targetClass,
 		Name:     host,
 		Host:     host,
 		Port:     443,
-		Path:     "/",
+		Path:     probePath,
 		Check32K: true,
 	}
 
@@ -968,6 +1021,7 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 		ranked = append(ranked, r)
 	}
 	preferFake := targetClass == ClassCloudflare || targetClass == ClassDiscord
+	preferAkamaiSafe := targetClass == ClassGames
 	sort.SliceStable(ranked, func(i, j int) bool {
 		a, b := ranked[i], ranked[j]
 		if a.OK != b.OK {
@@ -975,6 +1029,12 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 		}
 		if !a.OK {
 			return a.BytesRead > b.BytesRead
+		}
+		if preferAkamaiSafe {
+			as, bs := isAkamaiSafeStrategy(a.StrategyID), isAkamaiSafeStrategy(b.StrategyID)
+			if as != bs {
+				return as
+			}
 		}
 		if preferFake {
 			af, bf := isFakeStrategy(a.StrategyID), isFakeStrategy(b.StrategyID)

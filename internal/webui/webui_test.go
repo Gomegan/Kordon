@@ -206,4 +206,30 @@ func TestV110APIEndpointsTGBridgePinningAppsAndYTClusters(t *testing.T) {
 	if rec.Code != http.StatusOK || br.Status().Running {
 		t.Fatalf("expected tgbridge stopped, code=%d running=%v", rec.Code, br.Status().Running)
 	}
+
+	// 5. Site Doctor apply_strategy for ClassGames updates GamesStrategy (never overwrites GeneralStrategy!)
+	origGen := mgr.Profile().GeneralStrategy
+	rec = httptest.NewRecorder()
+	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"sc0ak.rbxcdn.com","action":"apply_strategy","class":"games","strategy_id":"fake_clone_autottl"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply_strategy(games) HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	if savedProf.GamesStrategy != "fake_clone_autottl" {
+		t.Fatalf("expected GamesStrategy=fake_clone_autottl, got %q", savedProf.GamesStrategy)
+	}
+	if savedProf.GeneralStrategy != origGen {
+		t.Fatalf("apply_strategy(games) must NOT overwrite GeneralStrategy (want %q, got %q)", origGen, savedProf.GeneralStrategy)
+	}
+
+	// 5b. direct_none is allowed for ClassGames, but still rejected for non-games classes
+	rec = httptest.NewRecorder()
+	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"www.roblox.com","action":"apply_strategy","class":"games","strategy_id":"direct_none"}`)))
+	if rec.Code != http.StatusOK || savedProf.GamesStrategy != "direct_none" {
+		t.Fatalf("expected direct_none accepted for ClassGames, code=%d games=%q", rec.Code, savedProf.GamesStrategy)
+	}
+	rec = httptest.NewRecorder()
+	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"instagram.com","action":"apply_strategy","class":"general","strategy_id":"direct_none"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected direct_none rejected for ClassGeneral, got HTTP %d", rec.Code)
+	}
 }

@@ -196,13 +196,13 @@ type flowState struct {
 }
 
 // Engine runs Kordon's 5-Tuple Handshake-Only Dynamic GameFilter:
-// - Tracks every unique outgoing UDP (srcPort, dstIP, dstPort) 5-tuple independently.
-// - On packets #1..#4 of any new 5-tuple, injects 6 ACTIVE_GAME_UDP desync fakes STRICTLY BEFORE
-//   re-injecting the real packet (matching winws2's proven Fortnite/AWS TSPU punch strength!).
-// - Passes packets #5..#19 straight through with zero fakes.
-// - Once packet #20 arrives on that 5-tuple (~0.3s into a confirmed live match stream — never
-//   triggered by 3-packet lobby pings!), performs a Zero-Drop Handle Swap excluding that exact
-//   5-tuple right in the Windows kernel (+0.0ms ping, 0% upload loss for the entire match!).
+//   - Tracks every unique outgoing UDP (srcPort, dstIP, dstPort) 5-tuple independently.
+//   - On packets #1..#4 of any new 5-tuple, injects 6 ACTIVE_GAME_UDP desync fakes STRICTLY BEFORE
+//     re-injecting the real packet (matching winws2's proven Fortnite/AWS TSPU punch strength!).
+//   - Passes packets #5..#19 straight through with zero fakes.
+//   - Once packet #20 arrives on that 5-tuple (~0.3s into a confirmed live match stream — never
+//     triggered by 3-packet lobby pings!), performs a Zero-Drop Handle Swap excluding that exact
+//     5-tuple right in the Windows kernel (+0.0ms ping, 0% upload loss for the entire match!).
 type Engine struct {
 	mu          sync.Mutex
 	handleRW    sync.RWMutex
@@ -265,8 +265,8 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	}
 
 	var ecmpMgr *ecmpManager
-	if opts.IncludeDiscordVoice && opts.DiscordECMPPinning {
-		ecmpMgr = newECMPManager(api)
+	if (opts.IncludeDiscordVoice && opts.DiscordECMPPinning) || (opts.IncludeGames && opts.GameECMPPinning) {
+		ecmpMgr = newECMPManager(api, opts)
 	}
 
 	e.mu.Lock()
@@ -283,8 +283,8 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	e.loopDone = done
 	e.mu.Unlock()
 
-	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_smart=%v | cutoff в ядре после %d пакетов)",
-		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil, CutoffAfterPackets)
+	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_discord=%v | ecmp_game=%v | cutoff в ядре после %d пакетов)",
+		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning, ecmpMgr != nil && opts.IncludeGames && opts.GameECMPPinning, CutoffAfterPackets)
 	go e.runLoop(api, h, ecmpMgr, opts, gameBlob, discordBlob, quicBlob, done)
 	return nil
 }
@@ -340,20 +340,22 @@ func (e *Engine) Stats() Stats {
 	for _, entry := range e.established {
 		recent = append(recent, entry.flow.String())
 	}
-	var ecmpMapped int
-	var ecmpBestRTT int64
+	var ecmpMapped, gameECMPMapped int
+	var ecmpBestRTT, gameECMPBestRTT int64
 	if e.ecmp != nil {
-		ecmpMapped, ecmpBestRTT = e.ecmp.Stats()
+		ecmpMapped, ecmpBestRTT, gameECMPMapped, gameECMPBestRTT = e.ecmp.Stats()
 	}
 	return Stats{
-		Running:         e.running,
-		BypassedServers: len(e.established),
-		RecentServers:   recent,
-		FakesSent:       e.fakesSent.Load(),
-		HandshakesDone:  e.handshakes.Load(),
-		ECMPMappedFlows: ecmpMapped,
-		ECMPBestRTTMs:   ecmpBestRTT,
-		LastError:       e.lastError,
+		Running:             e.running,
+		BypassedServers:     len(e.established),
+		RecentServers:       recent,
+		FakesSent:           e.fakesSent.Load(),
+		HandshakesDone:      e.handshakes.Load(),
+		ECMPMappedFlows:     ecmpMapped,
+		ECMPBestRTTMs:       ecmpBestRTT,
+		GameECMPMappedFlows: gameECMPMapped,
+		GameECMPBestRTTMs:   gameECMPBestRTT,
+		LastError:           e.lastError,
 	}
 }
 
@@ -392,15 +394,29 @@ func (e *Engine) injectDiscordFakes(api *wdAPI, h syscall.Handle, pkt []byte, ad
 	}
 }
 
-func (e *Engine) sendFromAsyncProbe(api *wdAPI, pkt []byte, addr wdAddress, discordBlob, quicBlob []byte, withTSPUFakes bool) {
+func (e *Engine) injectGameFakes(api *wdAPI, h syscall.Handle, pkt []byte, addr wdAddress, gameBlob []byte, repeats int) {
+	fakeAddr := addr
+	fakeAddr.Flags |= wdFlagImpostor | wdFlagIPChecksum | wdFlagUDPChecksum
+	for r := 0; r < repeats; r++ {
+		if fp, _, _, fok := BuildFakeUDPPacket(pkt, gameBlob, e.nextIPID()); fok && api.sendPacket(h, fp, &fakeAddr) {
+			e.fakesSent.Add(1)
+		}
+	}
+}
+
+func (e *Engine) sendFromAsyncProbe(api *wdAPI, pkt []byte, addr wdAddress, gameBlob, discordBlob, quicBlob []byte, isGame bool, fakeRepeats int) {
 	if e.stopping.Load() {
 		return
 	}
 	e.handleRW.RLock()
 	h := e.handle
 	if h != 0 && h != syscall.InvalidHandle {
-		if withTSPUFakes {
-			e.injectDiscordFakes(api, h, pkt, addr, discordBlob, quicBlob, 3)
+		if fakeRepeats > 0 {
+			if isGame {
+				e.injectGameFakes(api, h, pkt, addr, gameBlob, fakeRepeats)
+			} else {
+				e.injectDiscordFakes(api, h, pkt, addr, discordBlob, quicBlob, fakeRepeats)
+			}
 		}
 		api.sendPacket(h, pkt, &addr)
 	}
@@ -426,12 +442,13 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 	loggedDiscordDst := make(map[string]time.Time)
 	ownerRes := newPortOwnerResolver()
 	var curPrio int16 = -100
+	engineStartedAt := time.Now()
 	lastPrune := time.Now()
 	var swapBackoffUntil time.Time
 	var lastSwapWarnAt time.Time
 
-	asyncSender := func(pkt []byte, addr wdAddress, withTSPUFakes bool) {
-		e.sendFromAsyncProbe(api, pkt, addr, discordBlob, quicBlob, withTSPUFakes)
+	asyncSender := func(pkt []byte, addr wdAddress, isGame bool, fakeRepeats int) {
+		e.sendFromAsyncProbe(api, pkt, addr, gameBlob, discordBlob, quicBlob, isGame, fakeRepeats)
 	}
 
 	for !e.stopping.Load() {
@@ -451,16 +468,22 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			continue
 		}
 
-		// 1. Kordon's own ECMP Smart-Port probes: inject lightweight TSPU fakes on packet #1
-		// (using a 2s window per port so OS ephemeral port reuse always gets fresh fakes).
-		if ecmpMgr != nil && ecmpMgr.IsProbePort(srcPort) {
-			nowProbe := time.Now()
-			if nowProbe.Sub(probeLastFake[srcPort]) > 2*time.Second {
-				probeLastFake[srcPort] = nowProbe
-				e.injectDiscordFakes(api, curH, pkt, addr, discordBlob, quicBlob, 2)
+		// 1. Kordon's own ECMP Smart-Port probes: inject TSPU fakes on packet #1
+		// (using a 2s window per port so Probe #2 measures pure wire RTT with zero fakes).
+		if ecmpMgr != nil {
+			if pKind := ecmpMgr.ProbePortKind(srcPort); pKind != probeKindNone {
+				nowProbe := time.Now()
+				if nowProbe.Sub(probeLastFake[srcPort]) > 2*time.Second {
+					probeLastFake[srcPort] = nowProbe
+					if pKind == probeKindGame {
+						e.injectGameFakes(api, curH, pkt, addr, gameBlob, FakesPerHandshakePacket)
+					} else {
+						e.injectDiscordFakes(api, curH, pkt, addr, discordBlob, quicBlob, 2)
+					}
+				}
+				api.sendPacket(curH, pkt, &addr)
+				continue
 			}
-			api.sendPacket(curH, pkt, &addr)
-			continue
 		}
 
 		dstIPStr := dstIP.String()
@@ -491,7 +514,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// pin to a pre-warmed (0 ms) or freshly probed (~110 ms) clean ECMP local port!
 		// Mid-call RTP streams (already connected before Kordon started) are intentionally NOT
 		// remapped so existing calls experience zero audio interruption.
-		if ecmpMgr != nil && ecmpMgr.Available() && isDiscord && IsDiscordVoicePort(dstPort) && IsDiscordDiscoveryPacket(pkt) && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
+		if ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning && ecmpMgr.Available() && isDiscord && IsDiscordVoicePort(dstPort) && IsDiscordDiscoveryPacket(pkt) && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
 			if entry, ok := ecmpMgr.TryAssignStandby(key, ownerExe); ok {
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
 				api.calcPacketChecksums(pkt, &addr)
@@ -514,7 +537,36 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			continue
 		}
 
+		// 4. Tier-1 stateless game handshakes (RakNet/Roblox, Unreal/Fortnite, DTLS-HVR):
+		// race Packet #1 across 8 clean local ports in 43000..43127 BEFORE a server session exists!
+		// In-match Fortnite/Unreal UDPQoS (:22222) timestamped ping packets are NEVER buffered:
+		// Packet #1 passes immediately (0 ms) while a cached clean port warms once in background.
+		// Skips the first 3s after GameFilter startup so mid-match sockets live before restart are untouched.
 		now := time.Now()
+		if !isDiscord && opts.IncludeGames && opts.GameECMPPinning && ecmpMgr != nil && ecmpMgr.Available() &&
+			flows[key] == nil && now.Sub(engineStartedAt) > 3*time.Second && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
+			if proto, payload := DetectGameStatelessHandshake(pkt, ownerExe); proto != ProtoNone {
+				if ecmpMgr.StartGameProbeAndBind(key, ownerExe, proto, payload, pkt, addr, asyncSender) {
+					e.handshakes.Add(1)
+					continue
+				}
+			} else if proto, rnaPayload := DetectRobloxRnaHandshake(pkt, ownerExe); proto != ProtoNone {
+				if ecmpMgr.StartFirstReplyRaceAndBind(key, ownerExe, proto, rnaPayload, pkt, addr, asyncSender) {
+					e.handshakes.Add(1)
+					continue
+				}
+			} else if ecmpMgr.HasActiveGameServer(dstIPStr) {
+				if _, qosPayload := DetectActiveMatchQoSHandshake(pkt, ownerExe); len(qosPayload) > 0 {
+					if entry, ok := ecmpMgr.TryAssignOrWarmGameQoS(key, ownerExe, qosPayload); ok {
+						RewriteUDPSrcPort(pkt, entry.mappedPort)
+						api.calcPacketChecksums(pkt, &addr)
+						api.sendPacket(curH, pkt, &addr)
+						continue
+					}
+				}
+			}
+		}
+
 		st := flows[key]
 		if st == nil || now.Sub(st.lastSeen) > 30*time.Second {
 			st = &flowState{}
@@ -523,14 +575,16 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		st.lastSeen = now
 		st.count++
 
-		if st.count <= HandshakePacketsPerFlow {
-			if isDiscord && opts.IncludeDiscordVoice {
+		if isDiscord && opts.IncludeDiscordVoice {
+			if st.count <= HandshakePacketsPerFlow {
 				e.injectDiscordFakes(api, curH, pkt, addr, discordBlob, quicBlob, 4)
-			} else if !isDiscord && opts.IncludeGames {
-				// Inject 6 ACTIVE_GAME_UDP fakes STRICTLY BEFORE re-injecting the real game packet!
+			}
+		} else if !isDiscord && opts.IncludeGames {
+			if fakeRepeats := GameHandshakeFakeCount(dstPort, st.count); fakeRepeats > 0 {
+				// Inject ACTIVE_GAME_UDP fakes STRICTLY BEFORE re-injecting the real game packet!
 				fakeAddr := addr
 				fakeAddr.Flags |= wdFlagImpostor | wdFlagIPChecksum | wdFlagUDPChecksum
-				for r := 0; r < FakesPerHandshakePacket; r++ {
+				for r := 0; r < fakeRepeats; r++ {
 					if fakePkt, _, _, fok := BuildFakeUDPPacket(pkt, gameBlob, e.nextIPID()); fok {
 						if api.sendPacket(curH, fakePkt, &fakeAddr) {
 							e.fakesSent.Add(1)
@@ -543,7 +597,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// Always re-inject the real packet immediately!
 		api.sendPacket(curH, pkt, &addr)
 
-		if st.count == HandshakePacketsPerFlow && (!isDiscord || opts.IncludeDiscordVoice) {
+		handshakeDoneAt := HandshakePacketsPerFlow
+		if !isDiscord {
+			handshakeDoneAt = GameHandshakePackets(dstPort)
+		}
+		if st.count == handshakeDoneAt && (!isDiscord || opts.IncludeDiscordVoice) {
 			e.handshakes.Add(1)
 		}
 

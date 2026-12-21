@@ -847,3 +847,209 @@ func TestEpicGamesAndP0P1ProfileRouterISPExcludes(t *testing.T) {
 		}
 	}
 }
+
+func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
+	if CurrentSynthVersion != 10 {
+		t.Fatalf("expected CurrentSynthVersion == 10 to auto-upgrade old profiles with tightened Akamai-safe Roblox guard & clean Discord/CF tie-break, got %d", CurrentSynthVersion)
+	}
+
+	// 1. Default GamesStrategy=direct_none: roblox.com & rbxcdn.com MUST be in kordon-ru-exclude.txt
+	// so they never fall through to GeneralDomainTLS (Akamai-hostile fake_ts_sferum/fakedsplit).
+	dir := t.TempDir()
+	pDirect := DefaultProfile()
+	if err := EnsureUserLists(dir, pDirect); err != nil {
+		t.Fatalf("EnsureUserLists(direct_none): %v", err)
+	}
+	exclRaw, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	excl := string(exclRaw)
+	for _, dom := range []string{"roblox.com", "rbxcdn.com", "epicgames.com", "fortnite.com"} {
+		if !strings.Contains(excl, "\n"+dom+"\n") {
+			t.Errorf("direct_none kordon-ru-exclude.txt missing %q", dom)
+		}
+	}
+	directJoined := strings.Join(BuildWinwsArgs(dir, pDirect), " ")
+	if strings.Contains(directJoined, "--name=RobloxCDN") || strings.Contains(directJoined, "--name=GamesSignalingTCP") {
+		t.Errorf("direct_none must not emit RobloxCDN or GamesSignalingTCP")
+	}
+	for _, qd := range EffectiveQUICDropDomains(pDirect) {
+		if qd == "roblox.com" || qd == "rbxcdn.com" {
+			t.Errorf("direct_none must not drop QUIC for %q", qd)
+		}
+	}
+	routerDirect := BuildRouterExport(pDirect)
+	if !strings.Contains(routerDirect.Config, "roblox.com,rbxcdn.com") {
+		t.Errorf("direct_none router export must exclude roblox.com,rbxcdn.com: %s", routerDirect.Config)
+	}
+
+	// 2. When GamesStrategy is Akamai-hostile (e.g. fake_ts_sferum, fake_sochi_disorder, hostfakesplit_ts,
+	// fake_autottl_disorder, fake_clone_md5, fakedsplit_clean, fakeddisorder_ts, fake_seqack_disorder, syndata, seqovl_clean),
+	// RobloxCDN MUST be emitted BEFORE GamesSignalingTCP/GeneralDomainTLS using strictly Akamai-safe strategies!
+	hostileStrategies := []string{
+		"fake_ts_sferum",
+		"fake_sochi_disorder",
+		"fake_autottl_disorder",
+		"fake_clone_md5",
+		"hostfakesplit_ts",
+		"fakedsplit_clean",
+		"fakeddisorder_ts",
+		"fake_seqack_disorder",
+		"fake_syndata_disorder",
+		"seqovl_clean",
+	}
+	for _, hostile := range hostileStrategies {
+		if isAkamaiSafeStrategy(hostile) {
+			t.Errorf("strategy %q must NOT be marked Akamai-safe", hostile)
+		}
+		p := DefaultProfile()
+		p.GamesStrategy = hostile
+		p.GeneralStrategy = hostile
+		p.CloudflareStrategy = hostile
+		p.YouTubeStrategy = hostile
+		p.DiscordStrategy = hostile
+		p.FallbackStrategies = map[ServiceClass][]string{
+			ClassGames:      {hostile},
+			ClassGeneral:    {hostile},
+			ClassCloudflare: {hostile},
+			ClassYouTube:    {hostile},
+			ClassDiscord:    {hostile},
+		}
+		chain := buildRobloxCDNChain(p)
+		if len(chain) != 3 {
+			t.Fatalf("buildRobloxCDNChain(%s) len=%d, want 3 (%v)", hostile, len(chain), chain)
+		}
+		for _, id := range chain {
+			if !isAkamaiSafeStrategy(id) || id == "direct_none" {
+				t.Errorf("buildRobloxCDNChain(%s) emitted unsafe/direct strategy %q (%v)", hostile, id, chain)
+			}
+		}
+
+		dirH := t.TempDir()
+		if err := EnsureUserLists(dirH, p); err != nil {
+			t.Fatalf("EnsureUserLists(%s): %v", hostile, err)
+		}
+		exclH, _ := os.ReadFile(filepath.Join(dirH, "lists", "kordon-ru-exclude.txt"))
+		if strings.Contains(string(exclH), "rbxcdn.com") || strings.Contains(string(exclH), "roblox.com") {
+			t.Errorf("non-direct GamesStrategy=%s must not exclude roblox.com/rbxcdn.com from bypass", hostile)
+		}
+
+		joined := strings.Join(BuildWinwsArgs(dirH, p), " ")
+		rbxIdx := strings.Index(joined, "--name=RobloxCDN")
+		gmIdx := strings.Index(joined, "--name=GamesSignalingTCP")
+		cfIdx := strings.Index(joined, "--name=CloudflareCDN")
+		genIdx := strings.Index(joined, "--name=GeneralDomainTLS")
+		if rbxIdx < 0 || cfIdx < 0 || genIdx < 0 || !(rbxIdx < cfIdx && cfIdx < genIdx) {
+			t.Fatalf("%s: invalid block ordering rbx=%d gm=%d cf=%d gen=%d", hostile, rbxIdx, gmIdx, cfIdx, genIdx)
+		}
+		if gmIdx >= 0 && rbxIdx >= gmIdx {
+			t.Fatalf("%s: RobloxCDN must precede GamesSignalingTCP (rbx=%d gm=%d)", hostile, rbxIdx, gmIdx)
+		}
+		rbxEnd := strings.Index(joined[rbxIdx:], "--new")
+		rbxBlock := joined[rbxIdx : rbxIdx+rbxEnd]
+		if !strings.Contains(rbxBlock, "--hostlist-domains=rbxcdn.com") || !strings.Contains(rbxBlock, "--import=h") {
+			t.Errorf("%s: RobloxCDN missing hostlist/import=h: %s", hostile, rbxBlock)
+		}
+		if !strings.Contains(rbxBlock, "--payload=http_req") {
+			t.Errorf("%s: RobloxCDN filters port 80 and must emit --payload=http_req: %s", hostile, rbxBlock)
+		}
+		for _, badTok := range []string{"seqovl=661", "fakedsplit:", "fakeddisorder:", "syndata:", "tls_sochi_park", "hostfakesplit:", "ip_autottl=-2,3-20"} {
+			if strings.Contains(rbxBlock, badTok) && badTok != "ip_autottl=-2,3-20" {
+				t.Errorf("%s: RobloxCDN leaked Akamai-hostile token %q: %s", hostile, badTok, rbxBlock)
+			}
+			if badTok == "ip_autottl=-2,3-20" && strings.Contains(rbxBlock, "blob=stun2:ip_autottl=-2,3-20") {
+				t.Errorf("%s: RobloxCDN leaked fake_autottl_disorder token %q: %s", hostile, badTok, rbxBlock)
+			}
+		}
+		if gmIdx >= 0 {
+			gmEnd := strings.Index(joined[gmIdx:], "--new")
+			gmBlock := joined[gmIdx : gmIdx+gmEnd]
+			if strings.Contains(gmBlock, "rbxcdn.com") {
+				t.Errorf("%s: GamesSignalingTCP must not duplicate rbxcdn.com: %s", hostile, gmBlock)
+			}
+		}
+
+		// Router export for non-direct GamesStrategy must ALSO emit Akamai-safe rbxcdn.com rule BEFORE General!
+		routerHostile := BuildRouterExport(p)
+		rRbxIdx := strings.Index(routerHostile.Config, "--hostlist-domains=rbxcdn.com")
+		rGenIdx := strings.Index(routerHostile.Config, "# 6. Остальные заблокированные сайты")
+		if rRbxIdx < 0 || rGenIdx < 0 || rRbxIdx >= rGenIdx {
+			t.Errorf("%s: BuildRouterExport missing Akamai-safe rbxcdn.com block before General: %s", hostile, routerHostile.Config)
+		} else {
+			rRbxEnd := strings.Index(routerHostile.Config[rRbxIdx:], "--new")
+			rRbxBlock := routerHostile.Config[rRbxIdx : rRbxIdx+rRbxEnd]
+			for _, badTok := range []string{"seqovl=661", "fakedsplit:", "fakeddisorder:", "syndata:", "tls_sochi_park", "hostfakesplit:"} {
+				if strings.Contains(rRbxBlock, badTok) {
+					t.Errorf("%s: BuildRouterExport rbxcdn.com block leaked Akamai-hostile token %q: %s", hostile, badTok, rRbxBlock)
+				}
+			}
+		}
+		if !strings.Contains(routerHostile.Config, ",roblox.com,rbxcdn.com\n--payload=quic_initial") {
+			t.Errorf("%s: BuildRouterExport missing QUIC drop for roblox.com,rbxcdn.com", hostile)
+		}
+	}
+
+	// 3. When GamesStrategy IS Akamai-safe, buildRobloxCDNChain prioritizes it and skips unsafe fallbacks
+	pSafe := DefaultProfile()
+	pSafe.GamesStrategy = "fake_tcpseg_md5"
+	pSafe.FallbackStrategies = map[ServiceClass][]string{
+		ClassGames: {"fake_tcpseg_md5", "fake_sochi_disorder", "fake_badsum_disorder"},
+	}
+	safeChain := buildRobloxCDNChain(pSafe)
+	if len(safeChain) < 2 || safeChain[0] != "fake_tcpseg_md5" || safeChain[1] != "fake_badsum_disorder" {
+		t.Fatalf("unexpected Akamai-safe chain prioritization: %v", safeChain)
+	}
+	qDoms := EffectiveQUICDropDomains(pSafe)
+	if !isHostInDomainList("tr.rbxcdn.com", qDoms) || !isHostInDomainList("www.roblox.com", qDoms) {
+		t.Errorf("non-direct GamesStrategy should drop QUIC for roblox.com and rbxcdn.com (got: %v)", qDoms)
+	}
+
+	// 4. DefaultHealthTargets includes sc0ak.rbxcdn.com/test-50kb.png & www.roblox.com under ClassGames with Check32K=true
+	var foundRobloxCDN, foundRobloxWeb bool
+	for _, tgt := range DefaultHealthTargets {
+		if tgt.Class == ClassGames && tgt.Host == "sc0ak.rbxcdn.com" && tgt.Path == "/test-50kb.png" && tgt.Check32K {
+			foundRobloxCDN = true
+		}
+		if tgt.Class == ClassGames && tgt.Host == "www.roblox.com" && tgt.Check32K {
+			foundRobloxWeb = true
+		}
+	}
+	if !foundRobloxCDN || !foundRobloxWeb {
+		t.Fatalf("DefaultHealthTargets missing Roblox ClassGames targets (cdn=%v web=%v)", foundRobloxCDN, foundRobloxWeb)
+	}
+
+	// 5. pickTopForClass(ClassGames) prefers Akamai-safe over Akamai-hostile on Passed ties (when direct_none loses)
+	tiedBlockedGames := []ClassScore{
+		{StrategyID: "direct_none", Passed: 6, Total: 10, AvgLatencyMs: 90},
+		{StrategyID: "fake_sochi_disorder", Passed: 10, Total: 10, AvgLatencyMs: 180},
+		{StrategyID: "fake_tcpseg_md5", Passed: 10, Total: 10, AvgLatencyMs: 220},
+		{StrategyID: "fake_badsum_disorder", Passed: 10, Total: 10, AvgLatencyMs: 250},
+	}
+	topGames := pickTopForClass(ClassGames, tiedBlockedGames, "direct_none", 3)
+	if len(topGames) != 3 || topGames[0] != "fake_tcpseg_md5" || topGames[1] != "fake_badsum_disorder" || topGames[2] != "fake_sochi_disorder" {
+		t.Fatalf("expected ClassGames tie-break to rank Akamai-safe strategies ahead of fake_sochi_disorder, got %v", topGames)
+	}
+
+	// 5b. pickTopForClass(ClassCloudflare / ClassDiscord) prefers clean strategies over fake_rst_disorder on Passed ties
+	cfRstTie := []ClassScore{
+		{StrategyID: "fake_rst_disorder", Passed: 6, Total: 6, AvgLatencyMs: 90},
+		{StrategyID: "fake_ts_up", Passed: 6, Total: 6, AvgLatencyMs: 210},
+		{StrategyID: "seqovl_clean", Passed: 6, Total: 6, AvgLatencyMs: 80},
+	}
+	cfRstTop := pickTopForClass(ClassCloudflare, cfRstTie, "fake_ts_up", 3)
+	if len(cfRstTop) != 3 || cfRstTop[0] != "fake_ts_up" || cfRstTop[1] != "fake_rst_disorder" || cfRstTop[2] != "seqovl_clean" {
+		t.Fatalf("expected ClassCloudflare to rank clean fake_ts_up ahead of fake_rst_disorder on tie, got %v", cfRstTop)
+	}
+	dcRstTop := pickTopForClass(ClassDiscord, cfRstTie, "fake_ts_up", 3)
+	if len(dcRstTop) != 3 || dcRstTop[0] != "fake_ts_up" || dcRstTop[1] != "fake_rst_disorder" || dcRstTop[2] != "seqovl_clean" {
+		t.Fatalf("expected ClassDiscord to rank clean fake_ts_up ahead of fake_rst_disorder on tie, got %v", dcRstTop)
+	}
+
+	// 6. classifyHostForStrategy recognizes Roblox & Epic hosts as ClassGames
+	for _, h := range []string{"tr.rbxcdn.com", "sc0ak.rbxcdn.com", "www.roblox.com", "store.epicgames.com", "fortnite.com"} {
+		if got := classifyHostForStrategy(h, net.ParseIP("84.53.172.225")); got != ClassGames {
+			t.Errorf("classifyHostForStrategy(%q) = %q, want %q", h, got, ClassGames)
+		}
+	}
+}

@@ -7,8 +7,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -817,5 +819,523 @@ func TestResolverCacheAndBadIPsBounded(t *testing.T) {
 	}
 	if expiredCachePresent {
 		t.Fatalf("expected expired Resolver.cache entry to be pruned when cap hit")
+	}
+}
+
+func buildCNAMEOnlyResponse(query []byte, target string) []byte {
+	resp := buildEmptyNOERROR(query)
+	if resp == nil {
+		return nil
+	}
+	var cname []byte
+	for _, label := range strings.Split(target, ".") {
+		cname = append(cname, byte(len(label)))
+		cname = append(cname, label...)
+	}
+	cname = append(cname, 0)
+	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT = 1 (CNAME only, 0 A records)
+	resp = append(resp, 0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, byte(len(cname)>>8), byte(len(cname)))
+	resp = append(resp, cname...)
+	return resp
+}
+
+func TestRobloxCDNDNSUpstreamsEmptyAFailoverAndTrawsFallback(t *testing.T) {
+	// 1. Domain matching & Quad9 -> ControlD p0 upstream routing for *.rbxcdn.com
+	r := NewResolver()
+	for _, host := range []string{"rbxcdn.com", "tr.rbxcdn.com", "sc0ak.rbxcdn.com", "TR.RBXCDN.COM."} {
+		if !isRobloxCDNDomain(host) {
+			t.Errorf("expected isRobloxCDNDomain(%q)=true", host)
+		}
+		ups := r.upstreamsForHost(host)
+		if len(ups) < 5 ||
+			ups[0].url != "https://9.9.9.9/dns-query" ||
+			ups[1].url != "https://76.76.2.11/p0" ||
+			ups[2].url != "https://76.76.10.11/p0" ||
+			ups[3].url != "https://1.1.1.1/dns-query" ||
+			ups[4].url != "https://8.8.8.8/dns-query" {
+			t.Errorf("unexpected Roblox CDN upstreams for %q: %+v", host, ups)
+		}
+	}
+	for _, host := range []string{"www.roblox.com", "notrbxcdn.com", "fortnite.com"} {
+		if isRobloxCDNDomain(host) {
+			t.Errorf("expected isRobloxCDNDomain(%q)=false", host)
+		}
+		ups := r.upstreamsForHost(host)
+		if len(ups) == 0 || ups[0].url != "https://8.8.8.8/dns-query" {
+			t.Errorf("expected Google ECS first for %q, got %+v", host, ups)
+		}
+	}
+
+	// 2. LocalServer empty-A NODATA (CNAME-only trns1.rbxcdn.com) & SERVFAIL failover to next upstream
+	dohHandler := func(fn func(qname string, qtype uint16, query []byte) ([]byte, int)) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			qn, qt, ok := parseQuestion(body)
+			if !ok {
+				http.Error(w, "bad dns", http.StatusBadRequest)
+				return
+			}
+			wire, status := fn(qn, qt, body)
+			if status == 0 {
+				status = http.StatusOK
+			}
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.WriteHeader(status)
+			_, _ = w.Write(wire)
+		}))
+	}
+
+	// Upstream 1: mimics Google 8.8.8.8 / Cloudflare DME returning CNAME trns1.rbxcdn.com with 0 A records!
+	upEmptyA := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qtype == TypeA && qname == "tr.rbxcdn.com" {
+			return buildCNAMEOnlyResponse(query, "trns1.rbxcdn.com"), http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upEmptyA.Close()
+
+	// Upstream 2: returns SERVFAIL for everything
+	upServFail := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		resp := buildEmptyNOERROR(query)
+		resp[3] = 0x82 // RA=1, RCODE=2 (SERVFAIL)
+		return resp, http.StatusOK
+	})
+	defer upServFail.Close()
+
+	// Upstream 3: mimics Quad9 returning valid CloudFront A record for tr.rbxcdn.com
+	upGood := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qtype == TypeA && qname == "tr.rbxcdn.com" {
+			return buildAResponse(query, []net.IP{net.IPv4(13, 249, 8, 90), net.IPv4(13, 249, 8, 91)}, 60), http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upGood.Close()
+
+	res1 := NewResolver()
+	res1.robloxUpstreams = []dohUpstream{
+		{name: "empty_a", url: upEmptyA.URL},
+		{name: "servfail", url: upServFail.URL},
+		{name: "good_q9", url: upGood.URL},
+	}
+	srv1 := NewLocalServer("127.0.0.1:0", res1)
+	qTR, err := encodeDNSQuery("tr.rbxcdn.com", TypeA)
+	if err != nil {
+		t.Fatalf("encodeDNSQuery: %v", err)
+	}
+	qTR[0], qTR[1] = 0xCA, 0xFE
+	resp1, ok := srv1.resolveWireQuery(context.Background(), qTR)
+	if !ok {
+		t.Fatalf("expected LocalServer to fail over past empty-A and SERVFAIL to upGood")
+	}
+	if resp1[0] != 0xCA || resp1[1] != 0xFE {
+		t.Fatalf("expected txID 0xCAFE preserved, got %x%x", resp1[0], resp1[1])
+	}
+	ips1, _, err := decodeDNSResponse(resp1)
+	if err != nil || len(ips1) != 2 || !ips1[0].Equal(net.IPv4(13, 249, 8, 90)) || !ips1[1].Equal(net.IPv4(13, 249, 8, 91)) {
+		t.Fatalf("expected CloudFront A records [13.249.8.90, 13.249.8.91], got ips=%v err=%v", ips1, err)
+	}
+
+	// 3. Last-resort tr.rbxcdn.com -> traws.rbxcdn.com fallback when ALL upstreams return 0 A records for tr.rbxcdn.com
+	upTrawsOnly := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qtype == TypeA && qname == "tr.rbxcdn.com" {
+			return buildCNAMEOnlyResponse(query, "trns1.rbxcdn.com"), http.StatusOK
+		}
+		if qtype == TypeA && qname == "traws.rbxcdn.com" {
+			return buildAResponse(query, []net.IP{net.IPv4(13, 249, 8, 10), net.IPv4(13, 249, 8, 11)}, 120), http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upTrawsOnly.Close()
+
+	upDead := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		return nil, http.StatusInternalServerError
+	})
+	defer upDead.Close()
+
+	res2 := NewResolver()
+	res2.robloxUpstreams = []dohUpstream{
+		{name: "dead_q9", url: upDead.URL},
+		{name: "ru_ecs_cf", url: upTrawsOnly.URL},
+	}
+	srv2 := NewLocalServer("127.0.0.1:0", res2)
+	qTR2 := append([]byte(nil), qTR...)
+	qTR2[0], qTR2[1] = 0xBE, 0xEF
+	resp2, ok2 := srv2.resolveWireQuery(context.Background(), qTR2)
+	if !ok2 {
+		t.Fatalf("expected LocalServer traws.rbxcdn.com fallback to succeed")
+	}
+	if resp2[0] != 0xBE || resp2[1] != 0xEF {
+		t.Fatalf("expected txID 0xBEEF preserved, got %x%x", resp2[0], resp2[1])
+	}
+	ips2, _, err := decodeDNSResponse(resp2)
+	if err != nil || len(ips2) != 2 || !ips2[0].Equal(net.IPv4(13, 249, 8, 10)) || !ips2[1].Equal(net.IPv4(13, 249, 8, 11)) {
+		t.Fatalf("expected synthesized traws A records [13.249.8.10, 13.249.8.11], got ips=%v err=%v", ips2, err)
+	}
+	// Verify Resolver.Resolve also uses traws.rbxcdn.com fallback cleanly
+	rRes, rErr := res2.Resolve(context.Background(), "tr.rbxcdn.com", false)
+	if rErr != nil || rRes == nil || len(rRes.IPs) != 2 || !strings.Contains(rRes.Source, "+traws") {
+		t.Fatalf("expected Resolver.Resolve traws fallback to succeed with +traws source, got res=%+v err=%v", rRes, rErr)
+	}
+
+	// 4. Genuine IPv6-only domain (0 A records on ALL upstreams) returns clean empty NOERROR with short <=15s TTL
+	res3 := NewResolver()
+	res3.upstreams = []dohUpstream{{name: "empty", url: upEmptyA.URL}}
+	srv3 := NewLocalServer("127.0.0.1:0", res3)
+	qV6Only, _ := encodeDNSQuery("ipv6only.example", TypeA)
+	qV6Only[0], qV6Only[1] = 0x77, 0x99
+	resp3, ok3 := srv3.resolveWireQuery(context.Background(), qV6Only)
+	if !ok3 || len(resp3) < 12 {
+		t.Fatalf("expected last-resort empty NOERROR for IPv6-only host, got ok=%v", ok3)
+	}
+	if resp3[0] != 0x77 || resp3[1] != 0x99 || (resp3[3]&0x0F) != 0 || binary.BigEndian.Uint16(resp3[6:8]) != 0 {
+		t.Fatalf("unexpected last-resort empty-A response header: %x", resp3[:12])
+	}
+	srv3.cacheMu.RLock()
+	ent3 := srv3.cache[dnsCacheKey{qname: "ipv6only.example", qtype: TypeA}]
+	srv3.cacheMu.RUnlock()
+	if rem := time.Until(ent3.expiresAt); rem <= 0 || rem > 16*time.Second {
+		t.Fatalf("expected last-resort empty-A cache TTL <= 15s, got %v", rem)
+	}
+
+	// 5. buildAResponse filters nil / IPv6 / 0.0.0.0, deduplicates IPv4, and caps at 8 A records
+	mixedIPs := []net.IP{
+		nil,
+		net.IPv4zero,
+		net.ParseIP("2001:db8::1"),
+		net.IPv4(13, 249, 8, 1),
+		net.IPv4(13, 249, 8, 1), // duplicate should be skipped
+		net.IPv4(13, 249, 8, 2),
+		net.IPv4(13, 249, 8, 3),
+		net.IPv4(13, 249, 8, 4),
+		net.IPv4(13, 249, 8, 5),
+		net.IPv4(13, 249, 8, 6),
+		net.IPv4(13, 249, 8, 7),
+		net.IPv4(13, 249, 8, 8),
+		net.IPv4(13, 249, 8, 9),
+	}
+	multiResp := buildAResponse(qTR, mixedIPs, 90)
+	if multiResp == nil {
+		t.Fatalf("buildAResponse returned nil for valid IPv4 list")
+	}
+	mIPs, mTTL, mErr := decodeDNSResponse(multiResp)
+	if mErr != nil || len(mIPs) != 8 || mTTL != 90 || !mIPs[0].Equal(net.IPv4(13, 249, 8, 1)) || !mIPs[1].Equal(net.IPv4(13, 249, 8, 2)) || !mIPs[7].Equal(net.IPv4(13, 249, 8, 8)) {
+		t.Fatalf("unexpected buildAResponse decoded output: ips=%v ttl=%d err=%v", mIPs, mTTL, mErr)
+	}
+	if buildAResponse(qTR, []net.IP{net.IPv4zero, net.ParseIP("2001:db8::1")}, 60) != nil {
+		t.Fatalf("expected buildAResponse to return nil when no valid non-zero IPv4 exists")
+	}
+
+	// 6. Sinkholed 0.0.0.0 failover, direct trns1.rbxcdn.com fallback, and zero wasted TypeHTTPS queries
+	var httpsCallsForTraws int
+	var httpsCallsAfterServFail int
+	upSinkhole := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qtype == TypeA {
+			// Build a raw 0.0.0.0 sinkhole A record response
+			resp := buildEmptyNOERROR(query)
+			binary.BigEndian.PutUint16(resp[6:8], 1)
+			resp = append(resp, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 0, 0, 0, 0)
+			return resp, http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upSinkhole.Close()
+
+	upServFailCount := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qtype == TypeHTTPS {
+			httpsCallsAfterServFail++
+		}
+		resp := buildEmptyNOERROR(query)
+		resp[3] = 0x82 // SERVFAIL
+		return resp, http.StatusOK
+	})
+	defer upServFailCount.Close()
+
+	upTrawsCount := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qname == "traws.rbxcdn.com" && qtype == TypeHTTPS {
+			httpsCallsForTraws++
+		}
+		if qtype == TypeA && qname == "traws.rbxcdn.com" {
+			return buildAResponse(query, []net.IP{net.IPv4(13, 249, 8, 55)}, 120), http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upTrawsCount.Close()
+
+	// 6a. Sinkhole 0.0.0.0 on upstream 1 fails over to upGood in both LocalServer and Resolver
+	resSink := NewResolver()
+	resSink.robloxUpstreams = []dohUpstream{
+		{name: "sinkhole", url: upSinkhole.URL},
+		{name: "servfail", url: upServFailCount.URL},
+		{name: "good", url: upGood.URL},
+	}
+	srvSink := NewLocalServer("127.0.0.1:0", resSink)
+	qSink, _ := encodeDNSQuery("tr.rbxcdn.com", TypeA)
+	qSink[0], qSink[1] = 0x11, 0x22
+	respSink, okSink := srvSink.resolveWireQuery(context.Background(), qSink)
+	if !okSink {
+		t.Fatalf("expected LocalServer to fail over past 0.0.0.0 sinkhole")
+	}
+	sinkIPs, _, sinkErr := decodeDNSResponse(respSink)
+	if sinkErr != nil || len(sinkIPs) != 2 || !sinkIPs[0].Equal(net.IPv4(13, 249, 8, 90)) {
+		t.Fatalf("expected clean IPs after 0.0.0.0 sinkhole failover, got ips=%v err=%v", sinkIPs, sinkErr)
+	}
+	rSinkRes, rSinkErr := resSink.Resolve(context.Background(), "tr.rbxcdn.com", false)
+	if rSinkErr != nil || rSinkRes == nil || len(rSinkRes.IPs) != 2 || !rSinkRes.IPs[0].Equal(net.IPv4(13, 249, 8, 90)) {
+		t.Fatalf("expected Resolver to fail over past 0.0.0.0 & SERVFAIL, got res=%+v err=%v", rSinkRes, rSinkErr)
+	}
+	if httpsCallsAfterServFail != 0 {
+		t.Fatalf("expected 0 wasted TypeHTTPS DoH queries after SERVFAIL, got %d", httpsCallsAfterServFail)
+	}
+
+	// 6b. Direct trns1.rbxcdn.com query triggers A-only traws.rbxcdn.com fallback with 0 TypeHTTPS queries
+	resTrns1 := NewResolver()
+	resTrns1.robloxUpstreams = []dohUpstream{
+		{name: "traws_only", url: upTrawsCount.URL},
+	}
+	srvTrns1 := NewLocalServer("127.0.0.1:0", resTrns1)
+	qTrns1, _ := encodeDNSQuery("trns1.rbxcdn.com", TypeA)
+	qTrns1[0], qTrns1[1] = 0x33, 0x44
+	respTrns1, okTrns1 := srvTrns1.resolveWireQuery(context.Background(), qTrns1)
+	if !okTrns1 {
+		t.Fatalf("expected LocalServer trns1.rbxcdn.com -> traws.rbxcdn.com fallback to succeed")
+	}
+	trnsIPs, _, trnsErr := decodeDNSResponse(respTrns1)
+	if trnsErr != nil || len(trnsIPs) != 1 || !trnsIPs[0].Equal(net.IPv4(13, 249, 8, 55)) {
+		t.Fatalf("expected [13.249.8.55] for trns1.rbxcdn.com fallback, got ips=%v err=%v", trnsIPs, trnsErr)
+	}
+	if httpsCallsForTraws != 0 {
+		t.Fatalf("expected LocalServer traws fallback to use A-only DoH (0 TypeHTTPS queries), got %d", httpsCallsForTraws)
+	}
+	rTrnsRes, rTrnsErr := resTrns1.Resolve(context.Background(), "trns1.rbxcdn.com", false)
+	if rTrnsErr != nil || rTrnsRes == nil || len(rTrnsRes.IPs) != 1 || !strings.Contains(rTrnsRes.Source, "+traws") {
+		t.Fatalf("expected Resolver.Resolve(trns1.rbxcdn.com) to fall back to traws, got res=%+v err=%v", rTrnsRes, rTrnsErr)
+	}
+
+	// 7. tr.rbxcdn.com prefers Akamai alias trak.rbxcdn.com in BOTH Resolver and LocalServer,
+	// and suppresses TypeHTTPS so clients cannot bypass Akamai A records via CloudFront ipv4hint/h3.
+	var trakHTTPSCalls int
+	upTrakAndTR := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qname == "trak.rbxcdn.com" && qtype == TypeHTTPS {
+			trakHTTPSCalls++
+		}
+		if qtype == TypeA && qname == "trak.rbxcdn.com" {
+			return buildAResponse(query, []net.IP{net.IPv4(2, 19, 11, 104), net.IPv4(2, 19, 11, 110)}, 120), http.StatusOK
+		}
+		if qtype == TypeA && qname == "tr.rbxcdn.com" {
+			return buildAResponse(query, []net.IP{net.IPv4(13, 249, 8, 90)}, 60), http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upTrakAndTR.Close()
+
+	resTrak := NewResolver()
+	resTrak.robloxUpstreams = []dohUpstream{{name: "trak_up", url: upTrakAndTR.URL}}
+	srvTrak := NewLocalServer("127.0.0.1:0", resTrak)
+	qTrak, _ := encodeDNSQuery("tr.rbxcdn.com", TypeA)
+	qTrak[0], qTrak[1] = 0xAA, 0xBB
+	respTrak, okTrak := srvTrak.resolveWireQuery(context.Background(), qTrak)
+	if !okTrak {
+		t.Fatalf("expected LocalServer tr.rbxcdn.com -> trak.rbxcdn.com Akamai resolution to succeed")
+	}
+	if respTrak[0] != 0xAA || respTrak[1] != 0xBB {
+		t.Fatalf("expected txID 0xAABB preserved, got %x%x", respTrak[0], respTrak[1])
+	}
+	trakIPs, _, trakErr := decodeDNSResponse(respTrak)
+	if trakErr != nil || len(trakIPs) != 2 || !trakIPs[0].Equal(net.IPv4(2, 19, 11, 104)) {
+		t.Fatalf("expected Akamai trak IPs [2.19.11.104, 2.19.11.110], got ips=%v err=%v", trakIPs, trakErr)
+	}
+	if trakHTTPSCalls != 0 {
+		t.Fatalf("expected A-only DoH query for trak.rbxcdn.com (0 TypeHTTPS), got %d", trakHTTPSCalls)
+	}
+	qTrakHTTPS, _ := encodeDNSQuery("tr.rbxcdn.com", TypeHTTPS)
+	qTrakHTTPS[0], qTrakHTTPS[1] = 0xCC, 0xDD
+	respH, okH := srvTrak.resolveWireQuery(context.Background(), qTrakHTTPS)
+	if !okH || respH[0] != 0xCC || respH[1] != 0xDD || (respH[3]&0x0F) != 0 || binary.BigEndian.Uint16(respH[6:8]) != 0 {
+		t.Fatalf("expected empty NOERROR for tr.rbxcdn.com TypeHTTPS, got ok=%v hdr=%x", okH, respH)
+	}
+	rTrakRes, rTrakErr := resTrak.Resolve(context.Background(), "tr.rbxcdn.com", false)
+	if rTrakErr != nil || rTrakRes == nil || len(rTrakRes.IPs) != 2 || !rTrakRes.IPs[0].Equal(net.IPv4(2, 19, 11, 104)) || !strings.Contains(rTrakRes.Source, "+trak") {
+		t.Fatalf("expected Resolver.Resolve(tr.rbxcdn.com) to prefer trak (+trak), got res=%+v err=%v", rTrakRes, rTrakErr)
+	}
+
+	// 8. When trak.rbxcdn.com returns empty, LocalServer and Resolver fall back cleanly trak -> tr -> traws
+	upTrakEmptyThenTR := dohHandler(func(qname string, qtype uint16, query []byte) ([]byte, int) {
+		if qname == "trak.rbxcdn.com" {
+			return buildEmptyNOERROR(query), http.StatusOK
+		}
+		if qtype == TypeA && qname == "tr.rbxcdn.com" {
+			return buildAResponse(query, []net.IP{net.IPv4(13, 249, 8, 77)}, 60), http.StatusOK
+		}
+		return buildEmptyNOERROR(query), http.StatusOK
+	})
+	defer upTrakEmptyThenTR.Close()
+
+	resTrakEmpty := NewResolver()
+	resTrakEmpty.robloxUpstreams = []dohUpstream{{name: "tr_after_trak", url: upTrakEmptyThenTR.URL}}
+	srvTrakEmpty := NewLocalServer("127.0.0.1:0", resTrakEmpty)
+	respAfterTrak, okAfterTrak := srvTrakEmpty.resolveWireQuery(context.Background(), qTrak)
+	if !okAfterTrak {
+		t.Fatalf("expected fallback from empty trak to tr to succeed")
+	}
+	afterIPs, _, afterErr := decodeDNSResponse(respAfterTrak)
+	if afterErr != nil || len(afterIPs) != 1 || !afterIPs[0].Equal(net.IPv4(13, 249, 8, 77)) {
+		t.Fatalf("expected [13.249.8.77] after empty trak fallback, got ips=%v err=%v", afterIPs, afterErr)
+	}
+}
+
+func TestLiveRobloxDNSResolutionOptional(t *testing.T) {
+	if os.Getenv("KORDON_LIVE_ROBLOX_DNS") != "1" {
+		t.Skip("set KORDON_LIVE_ROBLOX_DNS=1 to run live Roblox CDN DoH verification")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. Default NewResolver() -> Quad9 -> ControlD p0 resolves tr.rbxcdn.com & sc0ak.rbxcdn.com live
+	r := NewResolver()
+	for _, host := range []string{"tr.rbxcdn.com", "sc0ak.rbxcdn.com", "trak.rbxcdn.com", "setup.rbxcdn.com"} {
+		res, err := r.Resolve(ctx, host, false)
+		if err != nil || res == nil || len(res.IPs) == 0 {
+			t.Fatalf("live Resolver.Resolve(%s) failed: res=%+v err=%v", host, res, err)
+		}
+		t.Logf("LIVE Resolver(%s) -> source=%s ips=%v", host, res.Source, res.IPs)
+	}
+
+	// 2. LocalServer wire resolution for tr.rbxcdn.com via live Quad9/ControlD
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	qTR, _ := encodeDNSQuery("tr.rbxcdn.com", TypeA)
+	qTR[0], qTR[1] = 0x42, 0x24
+	resp, ok := srv.resolveWireQuery(ctx, qTR)
+	if !ok {
+		t.Fatalf("live LocalServer.resolveWireQuery(tr.rbxcdn.com) failed")
+	}
+	ips, ttl, err := decodeDNSResponse(resp)
+	if err != nil || len(ips) == 0 {
+		t.Fatalf("live LocalServer(tr.rbxcdn.com) returned 0 IPs: err=%v", err)
+	}
+	t.Logf("LIVE LocalServer(tr.rbxcdn.com) -> ips=%v ttl=%d", ips, ttl)
+
+	// 3. Simulate Quad9 + ControlD completely blocked (only Google 8.8.8.8 + Cloudflare 1.1.1.1 available):
+	// both return 0 A records for tr.rbxcdn.com under RU ECS -> traws.rbxcdn.com fallback MUST recover live!
+	rOnlyRU := NewResolver()
+	rOnlyRU.robloxUpstreams = []dohUpstream{
+		{name: "google", url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
+		{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+	}
+	srvOnlyRU := NewLocalServer("127.0.0.1:0", rOnlyRU)
+	respFB, okFB := srvOnlyRU.resolveWireQuery(ctx, qTR)
+	if !okFB {
+		t.Fatalf("live traws fallback in LocalServer failed when only Google/Cloudflare enabled")
+	}
+	fbIPs, _, fbErr := decodeDNSResponse(respFB)
+	if fbErr != nil || len(fbIPs) == 0 {
+		t.Fatalf("live traws fallback returned 0 IPs: err=%v", fbErr)
+	}
+	t.Logf("LIVE LocalServer(tr.rbxcdn.com Google+CF-only traws fallback) -> ips=%v", fbIPs)
+}
+
+func TestTelegramWebFallbackRescue(t *testing.T) {
+	shouldMatch := []string{
+		"telegram.org",
+		"TELEGRAM.ORG.",
+		"t.me",
+		"web.telegram.org",
+		"desktop.telegram.org",
+		"core.telegram.org",
+	}
+	for _, h := range shouldMatch {
+		if !isTelegramWebDomain(h) {
+			t.Errorf("expected isTelegramWebDomain(%q) == true", h)
+		}
+	}
+	shouldNotMatch := []string{
+		"www.telegram.org",
+		"kws4.web.telegram.org",
+		"telegram.me",
+		"api.telegram.org",
+		"example.com",
+	}
+	for _, h := range shouldNotMatch {
+		if isTelegramWebDomain(h) {
+			t.Errorf("expected isTelegramWebDomain(%q) == false", h)
+		}
+	}
+
+	srv := NewLocalServer("127.0.0.1:0", nil)
+	flushed := make(chan struct{}, 4)
+	srv.OnCacheFlushed = func() {
+		flushed <- struct{}{}
+	}
+
+	var primaryWorks bool
+	srv.probeTGWebHook = func(ctx context.Context, ipStr string) (int64, bool) {
+		if ipStr == "149.154.167.99" {
+			return 45, primaryWorks
+		}
+		if ipStr == "149.154.167.220" {
+			return 180, true
+		}
+		return 0, false
+	}
+
+	srv.RefreshTelegramWebFallback(context.Background())
+	if got := srv.ActiveTelegramWebFallbackIP(); got != "149.154.167.220" {
+		t.Fatalf("expected fallback IP 149.154.167.220, got %q", got)
+	}
+	select {
+	case <-flushed:
+	case <-time.After(time.Second):
+		t.Fatalf("expected OnCacheFlushed when activating fallback IP")
+	}
+
+	// Verify TypeA returns 149.154.167.220 for telegram.org and t.me
+	for _, host := range []string{"telegram.org", "t.me"} {
+		qA, err := encodeDNSQuery(host, TypeA)
+		if err != nil {
+			t.Fatalf("encodeDNSQuery(%s, A): %v", host, err)
+		}
+		qA[0], qA[1] = 0x31, 0x42
+		respA, ok := srv.resolveWireQuery(context.Background(), qA)
+		if !ok {
+			t.Fatalf("expected resolveWireQuery(%s, A) ok", host)
+		}
+		ips, ttl, derr := decodeDNSResponse(respA)
+		if derr != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(149, 154, 167, 220)) || ttl != 120 {
+			t.Fatalf("unexpected A answer for %s: ips=%v ttl=%d err=%v", host, ips, ttl, derr)
+		}
+	}
+
+	// Verify TypeAAAA and TypeHTTPS return empty NOERROR (ANCOUNT=0)
+	for _, qtype := range []uint16{TypeAAAA, TypeHTTPS} {
+		q, err := encodeDNSQuery("telegram.org", qtype)
+		if err != nil {
+			t.Fatalf("encodeDNSQuery(telegram.org, %d): %v", qtype, err)
+		}
+		q[0], q[1] = 0x55, 0x66
+		resp, ok := srv.resolveWireQuery(context.Background(), q)
+		if !ok {
+			t.Fatalf("expected resolveWireQuery(telegram.org, %d) ok", qtype)
+		}
+		if resp[0] != 0x55 || resp[1] != 0x66 || resp[2] != 0x81 || resp[3] != 0x80 {
+			t.Fatalf("unexpected header for qtype %d: %x", qtype, resp[:4])
+		}
+		if an := binary.BigEndian.Uint16(resp[6:8]); an != 0 {
+			t.Fatalf("expected ANCOUNT=0 for qtype %d, got %d", qtype, an)
+		}
+	}
+
+	// Flip primary IP to healthy -> fallback must clear and flush cache
+	primaryWorks = true
+	srv.RefreshTelegramWebFallback(context.Background())
+	if got := srv.ActiveTelegramWebFallbackIP(); got != "" {
+		t.Fatalf("expected fallback IP cleared when primary recovers, got %q", got)
+	}
+	select {
+	case <-flushed:
+	case <-time.After(time.Second):
+		t.Fatalf("expected OnCacheFlushed when clearing fallback IP")
 	}
 }

@@ -87,8 +87,8 @@ func dialWebSocketTarget(ctx context.Context, resolver *dns.Resolver, forceIP, h
 	}
 	if tc, ok := raw.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(256 * 1024)
-		_ = tc.SetWriteBuffer(256 * 1024)
+		_ = tc.SetReadBuffer(1024 * 1024)
+		_ = tc.SetWriteBuffer(1024 * 1024)
 	}
 
 	var conn net.Conn = raw

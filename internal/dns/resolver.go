@@ -40,8 +40,9 @@ type ResolveResult struct {
 // Resolver is a built-in DoH + ECH (Type 65) + IP-rotation resolver.
 // It avoids ISP DNS poisoning by connecting directly to bootstrap DoH IPs.
 type Resolver struct {
-	client    *http.Client
-	upstreams []dohUpstream
+	client          *http.Client
+	upstreams       []dohUpstream
+	robloxUpstreams []dohUpstream
 
 	mu          sync.RWMutex
 	cache       map[string]*ResolveResult
@@ -83,7 +84,8 @@ func NewResolver() *Resolver {
 			{name: "quad9", url: "https://9.9.9.9/dns-query", serverName: "dns.quad9.net"},
 			{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
 		},
-		cache:       make(map[string]*ResolveResult),
+		robloxUpstreams: append([]dohUpstream(nil), robloxNoECSUpstreams...),
+		cache:           make(map[string]*ResolveResult),
 		badIPs:      make(map[string]time.Time),
 		sysResolver: net.DefaultResolver,
 	}
@@ -287,49 +289,172 @@ func allBlackholedMetaIPs(ips []net.IP) bool {
 	return true
 }
 
-// upstreamsForHost returns clean No-ECS DoH upstreams (ControlD p0 -> Cloudflare -> Quad9 -> Google)
-// for Meta properties so they resolve to reachable 57.144.x/157.240.0.x POPs instead of blackholed
-// 31.13.x / 157.240.205.x ranges, while keeping Google ECS first for games and YouTube lowest-ping GeoDNS.
+var robloxNoECSUpstreams = []dohUpstream{
+	// Quad9 & ControlD unfiltered (p0) avoid RU ECS / Moscow POP GeoDNS on rbxcdn.com
+	// where Google 8.8.8.8 and Cloudflare DME return tr.rbxcdn.com -> trns1.rbxcdn.com with 0 A records.
+	{name: "quad9", url: "https://9.9.9.9/dns-query", serverName: "dns.quad9.net"},
+	{name: "controld", url: "https://76.76.2.11/p0", serverName: "freedns.controld.com"},
+	{name: "controld2", url: "https://76.76.10.11/p0", serverName: "freedns.controld.com"},
+	{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+	{name: "google", url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
+}
+
+func isRobloxCDNDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "rbxcdn.com" || strings.HasSuffix(h, ".rbxcdn.com")
+}
+
+// isRobloxThumbnailAlias matches tr.rbxcdn.com and its direct CNAME target trns1.rbxcdn.com,
+// which return empty A records under RU ECS on Google/Cloudflare and can safely fall back to traws.rbxcdn.com.
+func isRobloxThumbnailAlias(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "tr.rbxcdn.com" || h == "trns1.rbxcdn.com"
+}
+
+func allUnspecifiedIPs(ips []net.IP) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if ip != nil && !ip.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+func filterNonUnspecifiedIPs(ips []net.IP) []net.IP {
+	if len(ips) == 0 {
+		return nil
+	}
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip != nil && !ip.IsUnspecified() {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// upstreamsForHost returns clean No-ECS DoH upstreams for Meta (ControlD p0 -> Cloudflare -> Quad9 -> Google)
+// and Roblox CDN (Quad9 -> ControlD p0 -> Cloudflare -> Google) so they avoid blackholed Meta POPs and
+// empty-A rbxcdn.com RU-ECS responses, while keeping Google ECS first for games and YouTube GeoDNS.
 func (r *Resolver) upstreamsForHost(host string) []dohUpstream {
 	if isMetaDomain(host) {
 		return metaNoECSUpstreams
 	}
+	if isRobloxCDNDomain(host) {
+		if len(r.robloxUpstreams) > 0 {
+			return r.robloxUpstreams
+		}
+		return robloxNoECSUpstreams
+	}
 	return r.upstreams
 }
 
+// trawsFallbackUpstreams returns Roblox CDN upstreams in reverse order so Google/Cloudflare
+// (which resolve traws.rbxcdn.com cleanly even if Quad9/ControlD are unreachable) are tried first.
+func (r *Resolver) trawsFallbackUpstreams() []dohUpstream {
+	src := r.upstreamsForHost("traws.rbxcdn.com")
+	out := make([]dohUpstream, len(src))
+	for i := range src {
+		out[i] = src[len(src)-1-i]
+	}
+	return out
+}
+
+const (
+	robloxThumbnailAkamaiHost      = "trak.rbxcdn.com"
+	robloxThumbnailAWSFallbackHost = "traws.rbxcdn.com"
+)
+
 func (r *Resolver) resolveDoH(ctx context.Context, host string) (*ResolveResult, error) {
+	if isRobloxThumbnailAlias(host) {
+		if akRes, akErr := r.resolveDoHWithUpstreams(ctx, robloxThumbnailAkamaiHost, r.upstreamsForHost(robloxThumbnailAkamaiHost)); akErr == nil && akRes != nil && len(akRes.IPs) > 0 {
+			akRes.Source += "+trak"
+			return akRes, nil
+		}
+	}
+	res, err := r.resolveDoHWithUpstreams(ctx, host, r.upstreamsForHost(host))
+	if (err != nil || res == nil || len(res.IPs) == 0) && isRobloxThumbnailAlias(host) {
+		if fbRes, fbErr := r.resolveDoHWithUpstreams(ctx, robloxThumbnailAWSFallbackHost, r.trawsFallbackUpstreams()); fbErr == nil && fbRes != nil && len(fbRes.IPs) > 0 {
+			fbRes.Source += "+traws"
+			return fbRes, nil
+		}
+	}
+	return res, err
+}
+
+func (r *Resolver) resolveDoHWithUpstreams(ctx context.Context, host string, upstreams []dohUpstream) (*ResolveResult, error) {
+	return r.resolveDoHCore(ctx, host, upstreams, true)
+}
+
+func (r *Resolver) resolveDoHAOnly(ctx context.Context, host string, upstreams []dohUpstream) (*ResolveResult, error) {
+	return r.resolveDoHCore(ctx, host, upstreams, false)
+}
+
+func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []dohUpstream, fetchHTTPS bool) (*ResolveResult, error) {
+	if len(upstreams) == 0 {
+		return nil, errors.New("no doh upstreams configured")
+	}
 	qA, err := encodeDNSQuery(host, TypeA)
 	if err != nil {
 		return nil, err
 	}
-	qHTTPS, err := encodeDNSQuery(host, TypeHTTPS)
-	if err != nil {
-		return nil, err
+	var qHTTPS []byte
+	if fetchHTTPS {
+		qHTTPS, err = encodeDNSQuery(host, TypeHTTPS)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	metaHost := isMetaDomain(host)
 	var fallbackRes *ResolveResult
 	var lastErr error
-	for _, up := range r.upstreamsForHost(host) {
-		respA, errA := r.doDoHPost(ctx, up.url, qA)
+	for _, up := range upstreams {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		upCtx, upCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		respA, errA := r.doDoHPost(upCtx, up.url, qA)
 		if errA != nil {
+			upCancel()
 			lastErr = errA
+			continue
+		}
+		if len(respA) < 12 {
+			upCancel()
+			lastErr = errors.New("truncated doh response")
+			continue
+		}
+		if rcode := respA[3] & 0x0F; rcode != 0 {
+			upCancel()
+			lastErr = fmt.Errorf("doh rcode %d from %s for %s", rcode, up.name, host)
 			continue
 		}
 		ips, ttl, errParse := decodeDNSResponse(respA)
 		if errParse != nil {
+			upCancel()
 			lastErr = errParse
 			continue
 		}
+		ips = filterNonUnspecifiedIPs(ips)
 
 		var ech []byte
-		if respHTTPS, errH := r.doDoHPost(ctx, up.url, qHTTPS); errH == nil {
-			hintIPs, echCfg, _ := decodeHTTPSResponse(respHTTPS)
-			ech = echCfg
-			if len(ips) == 0 && len(hintIPs) > 0 {
-				ips = hintIPs
+		if fetchHTTPS {
+			if respHTTPS, errH := r.doDoHPost(upCtx, up.url, qHTTPS); errH == nil {
+				hintIPs, echCfg, _ := decodeHTTPSResponse(respHTTPS)
+				ech = echCfg
+				if len(ips) == 0 {
+					ips = filterNonUnspecifiedIPs(hintIPs)
+				}
 			}
 		}
+		upCancel()
 
 		if len(ips) == 0 {
 			lastErr = fmt.Errorf("empty A record from %s for %s", up.name, host)

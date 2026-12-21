@@ -97,6 +97,7 @@ func gameFilterOptionsForProfile(p Profile) gamefilter.Options {
 		IncludeGames:        p.GameFilterMode == "handshake",
 		IncludeDiscordVoice: p.DiscordVoiceMode == "zero_ping",
 		DiscordECMPPinning:  p.DiscordVoiceMode == "zero_ping" && !p.DiscordECMPDisabled,
+		GameECMPPinning:     p.GameFilterMode == "handshake" && !p.GameECMPDisabled,
 	}
 }
 

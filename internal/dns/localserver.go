@@ -48,6 +48,12 @@ var twitchUDPFallbacks = []string{
 	"111.88.96.55:53",
 }
 
+// Verified official Telegram edge IPs serving valid TLS certs and HTTP 200 for telegram.org, t.me,
+// web.telegram.org, desktop.telegram.org, and core.telegram.org when default 149.154.167.99 is IP-blackholed.
+var telegramWebFallbackIPs = []string{
+	"149.154.167.220",
+}
+
 // AIProviderStatus describes the currently selected live AI or Twitch Smart-DoH provider for Web UI.
 type AIProviderStatus struct {
 	Enabled  bool   `json:"enabled"`
@@ -259,6 +265,12 @@ type LocalServer struct {
 	twitchStatus      AIProviderStatus
 	twitchConsecFails int
 	twitchRefreshing  atomic.Bool
+
+	tgWebMu         sync.RWMutex
+	tgWebFallbackIP string
+	tgWebChecked    bool
+	tgWebRefreshing atomic.Bool
+	probeTGWebHook  func(ctx context.Context, ipStr string) (int64, bool)
 
 	cacheMu sync.RWMutex
 	cache   map[dnsCacheKey]dnsCacheEntry
@@ -825,6 +837,133 @@ func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (strin
 		return ip.String(), time.Since(start).Milliseconds(), "", true
 	}
 	return "", 0, fmt.Sprintf("HTTP %d от %s", resp.StatusCode, ip), false
+}
+
+// ActiveTelegramWebFallbackIP returns the active verified official Telegram edge IP rescue override, or "".
+func (s *LocalServer) ActiveTelegramWebFallbackIP() string {
+	if s == nil {
+		return ""
+	}
+	s.tgWebMu.RLock()
+	defer s.tgWebMu.RUnlock()
+	return s.tgWebFallbackIP
+}
+
+func (s *LocalServer) flushTelegramWebCache() {
+	s.cacheMu.Lock()
+	for k := range s.cache {
+		if isTelegramWebDomain(k.qname) {
+			delete(s.cache, k)
+		}
+	}
+	s.cacheMu.Unlock()
+	if s.OnCacheFlushed != nil {
+		go s.OnCacheFlushed()
+	}
+}
+
+func (s *LocalServer) probeTelegramWebIP(ctx context.Context, ipStr string) (int64, bool) {
+	if s.probeTGWebHook != nil {
+		return s.probeTGWebHook(ctx, ipStr)
+	}
+	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
+	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+		return 0, false
+	}
+	start := time.Now()
+	tr := &http.Transport{
+		ForceAttemptHTTP2: false,
+		DisableKeepAlives: true,
+		IdleConnTimeout:   5 * time.Second,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "telegram.org"},
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dctx, "tcp4", net.JoinHostPort(ip.String(), "443"))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   3500 * time.Millisecond,
+		Transport: tr,
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://telegram.org/js/telegram-web-app.js", nil)
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+		return time.Since(start).Milliseconds(), true
+	}
+	return 0, false
+}
+
+// RefreshTelegramWebFallback checks whether normal DNS IP for telegram.org works directly; only if it is
+// unreachable (e.g. ISP TCP-SYN blackhole on 149.154.167.99) does it activate a verified official Telegram edge IP.
+func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
+	if s == nil || !s.tgWebRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.tgWebRefreshing.Store(false)
+
+	primaryIP := "149.154.167.99"
+	if s.Resolver != nil {
+		pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		if res, err := s.Resolver.Resolve(pCtx, "telegram.org", false); err == nil && res != nil {
+			for _, rip := range res.IPs {
+				if v4 := rip.To4(); v4 != nil && !v4.IsUnspecified() && !v4.IsLoopback() && !v4.IsPrivate() {
+					primaryIP = v4.String()
+					break
+				}
+			}
+		}
+		cancel()
+	}
+
+	if _, ok := s.probeTelegramWebIP(ctx, primaryIP); ok {
+		s.tgWebMu.Lock()
+		changed := s.tgWebFallbackIP != ""
+		s.tgWebFallbackIP = ""
+		s.tgWebChecked = true
+		s.tgWebMu.Unlock()
+		if changed {
+			s.flushTelegramWebCache()
+		}
+		return
+	}
+
+	for _, candIP := range telegramWebFallbackIPs {
+		if candIP == primaryIP {
+			continue
+		}
+		for attempt := 0; attempt < 2 && ctx.Err() == nil; attempt++ {
+			if latMs, ok := s.probeTelegramWebIP(ctx, candIP); ok {
+				s.tgWebMu.Lock()
+				changed := s.tgWebFallbackIP != candIP
+				s.tgWebFallbackIP = candIP
+				s.tgWebChecked = true
+				s.tgWebMu.Unlock()
+				if changed {
+					s.flushTelegramWebCache()
+				}
+				log.Printf("[dns] Telegram Mini-Apps/Web: основной IP %s недоступен — активирован официальный узел %s (%d ms) для telegram.org / t.me / web.telegram.org", primaryIP, candIP, latMs)
+				return
+			}
+		}
+	}
+
+	s.tgWebMu.Lock()
+	changed := s.tgWebFallbackIP != ""
+	s.tgWebFallbackIP = ""
+	s.tgWebChecked = true
+	s.tgWebMu.Unlock()
+	if changed {
+		s.flushTelegramWebCache()
+	}
 }
 
 // ActiveAIStatus returns the currently selected live AI Smart-DoH SNI-proxy status.
@@ -1399,6 +1538,7 @@ func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 				if s.twitchUnlock.Load() {
 					s.RefreshTwitchUpstreamPeriodic(ctx)
 				}
+				s.RefreshTelegramWebFallback(ctx)
 			} else if s.aiUnlock.Load() && s.isAIDegraded() {
 				s.RefreshAIUpstreamPeriodic(ctx)
 			}
@@ -1957,6 +2097,28 @@ aiFallbackDoH:
 		}
 	}
 
+	// Telegram Mini-Apps/Web rescue: when default telegram.org IP (e.g. 149.154.167.99) is TCP-SYN blackholed,
+	// steer only the 5 verified official Telegram web hosts to the probed live official edge (e.g. 149.154.167.220).
+	if isTelegramWebDomain(qname) {
+		s.tgWebMu.RLock()
+		fbIPStr := s.tgWebFallbackIP
+		s.tgWebMu.RUnlock()
+		if fbIP := net.ParseIP(strings.TrimSpace(fbIPStr)).To4(); fbIP != nil {
+			if qtype == TypeHTTPS || qtype == TypeAAAA {
+				if empty := buildEmptyNOERROR(query); empty != nil {
+					s.putCachedTTL(qname, qtype, empty, false, 120)
+					return empty, true
+				}
+			}
+			if qtype == TypeA {
+				if pinnedResp := buildSingleAResponse(query, fbIP, 120); pinnedResp != nil {
+					s.putCachedTTL(qname, qtype, pinnedResp, false, 120)
+					return pinnedResp, true
+				}
+			}
+		}
+	}
+
 	// Foreign IPv6-Guard: if startup probe confirmed ISP's foreign IPv6 is broken/blocked while IPv4 works,
 	// return clean NODATA for foreign AAAA so browsers skip 3-second Happy Eyeballs stalls (.ru keeps IPv6!).
 	if qtype == TypeAAAA && s.antiDropECH.Load() && s.ipv6SuppressForeign.Load() {
@@ -1965,19 +2127,68 @@ aiFallbackDoH:
 		}
 	}
 
+	// Roblox thumbnails (tr.rbxcdn.com / trns1.rbxcdn.com): Quad9/ControlD resolve tr.rbxcdn.com to
+	// AWS CloudFront (traws.rbxcdn.com -> 13.249.8.x), which Rostelecom throttles to ~0.26 Mbps (~21s for
+	// 20 thumbnails, causing 38x 60s timeouts). Roblox's official Akamai alias trak.rbxcdn.com serves the
+	// exact same URLs and *.rbxcdn.com TLS cert at ~2.8 Mbps (11x faster).
+	if isRobloxThumbnailAlias(qname) {
+		if qtype == TypeHTTPS {
+			if empty := buildEmptyNOERROR(query); empty != nil {
+				s.putCachedTTL(qname, qtype, empty, false, 120)
+				return empty, true
+			}
+		}
+		if qtype == TypeA {
+			akCtx, akCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			akRes, akErr := s.Resolver.resolveDoHAOnly(akCtx, robloxThumbnailAkamaiHost, s.Resolver.upstreamsForHost(robloxThumbnailAkamaiHost))
+			akCancel()
+			if akErr == nil && akRes != nil && len(akRes.IPs) > 0 {
+				if synthResp := buildAResponse(query, akRes.IPs, 120); synthResp != nil {
+					s.putCachedTTL(qname, qtype, synthResp, false, 120)
+					return synthResp, true
+				}
+			}
+		}
+	}
+
 	// Independent per-upstream timeout (1.8s each) so a hung upstream fails over cleanly;
-	// Meta domains try ControlD p0 -> Cloudflare -> Quad9 first and skip RKN-blackholed 31.13.x / 157.240.205.x POPs.
+	// Meta domains try ControlD p0 -> Cloudflare -> Quad9 first and skip RKN-blackholed 31.13.x / 157.240.205.x POPs;
+	// Roblox CDN domains try Quad9 -> ControlD p0 first, and ANY TypeA NOERROR reply with 0 A records (e.g.
+	// tr.rbxcdn.com -> trns1.rbxcdn.com NODATA under RU ECS) fails over to the next upstream instead of caching empty!
 	isSpecial := isAIDomain(qname) || isTwitchManifestDomain(qname)
 	metaHost := isMetaDomain(qname)
 	var metaFallbackResp []byte
+	var emptyAFallbackResp []byte
+	var errStatusFallbackResp []byte
 	for _, up := range s.Resolver.upstreamsForHost(qname) {
 		upCtx, upCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 		resp, err := s.Resolver.doDoHPost(upCtx, up.url, dohQuery)
 		upCancel()
 		if err == nil && len(resp) >= 12 {
+			rcode := resp[3] & 0x0F
+			if rcode == 2 || rcode == 5 { // SERVFAIL or REFUSED -> try next upstream
+				if errStatusFallbackResp == nil {
+					errStatusFallbackResp = resp
+				}
+				continue
+			}
+			var decodedIPs []net.IP
+			if qtype == TypeA && rcode == 0 {
+				ips, _, derr := decodeDNSResponse(resp)
+				if derr != nil {
+					continue
+				}
+				if len(ips) == 0 || allUnspecifiedIPs(ips) {
+					if emptyAFallbackResp == nil {
+						emptyAFallbackResp = resp
+					}
+					continue
+				}
+				decodedIPs = ips
+			}
 			if metaHost {
 				if qtype == TypeA {
-					if ips, _, derr := decodeDNSResponse(resp); derr == nil && allBlackholedMetaIPs(ips) {
+					if allBlackholedMetaIPs(decodedIPs) {
 						if metaFallbackResp == nil {
 							metaFallbackResp = resp
 						}
@@ -2003,10 +2214,18 @@ aiFallbackDoH:
 					}
 				}
 			}
+			tgWebUnchecked := false
+			if isTelegramWebDomain(qname) {
+				s.tgWebMu.RLock()
+				tgWebUnchecked = !s.tgWebChecked
+				s.tgWebMu.RUnlock()
+			}
 			// If an AI or Twitch manifest domain briefly fell back to regular DoH (e.g. SNI-proxy hiccup),
 			// tag it isAI=true and cap TTL to 15s so a direct RU IP never sticks for 5 minutes!
 			if isSpecial {
 				s.putCachedTTL(qname, qtype, resp, true, 15)
+			} else if tgWebUnchecked {
+				s.putCachedTTL(qname, qtype, resp, false, 15)
 			} else {
 				s.putCached(qname, qtype, resp, false)
 			}
@@ -2026,6 +2245,32 @@ aiFallbackDoH:
 			}
 		}
 		s.putCachedTTL(qname, qtype, resp, false, 30)
+		resp[0], resp[1] = txID0, txID1
+		return resp, true
+	}
+	// Last-resort Roblox thumbnail CDN resilience: if EVERY upstream returned 0 A records for tr.rbxcdn.com
+	// (or its direct CNAME target trns1.rbxcdn.com) — e.g. Quad9/ControlD unreachable while Google/Cloudflare
+	// return RU-ECS trns1 NODATA — resolve its official AWS CloudFront alias traws.rbxcdn.com directly over DoH
+	// (TypeA-only, never system DNS to avoid loopback recursion).
+	if qtype == TypeA && isRobloxThumbnailAlias(qname) {
+		fbCtx, fbCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+		fbRes, fbErr := s.Resolver.resolveDoHAOnly(fbCtx, "traws.rbxcdn.com", s.Resolver.trawsFallbackUpstreams())
+		fbCancel()
+		if fbErr == nil && fbRes != nil && len(fbRes.IPs) > 0 {
+			if synthResp := buildAResponse(query, fbRes.IPs, 120); synthResp != nil {
+				s.putCachedTTL(qname, qtype, synthResp, false, 120)
+				return synthResp, true
+			}
+		}
+	}
+	if emptyAFallbackResp != nil {
+		resp := emptyAFallbackResp
+		s.putCachedTTL(qname, qtype, resp, false, 15)
+		resp[0], resp[1] = txID0, txID1
+		return resp, true
+	}
+	if errStatusFallbackResp != nil {
+		resp := errStatusFallbackResp
 		resp[0], resp[1] = txID0, txID1
 		return resp, true
 	}
@@ -2165,6 +2410,18 @@ func isTwitchManifestDomain(host string) bool {
 	return host == "usher.ttvnw.net" || host == "gql.twitch.tv"
 }
 
+// isTelegramWebDomain matches ONLY the 5 empirically verified official Telegram web hosts
+// supported on the fallback edge IP 149.154.167.220 (never kws*.web.telegram.org or www.telegram.org).
+func isTelegramWebDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	switch h {
+	case "telegram.org", "t.me", "web.telegram.org", "desktop.telegram.org", "core.telegram.org":
+		return true
+	default:
+		return false
+	}
+}
+
 // isDirectMajorCDNOrGoogleIP detects direct Google / Cloudflare edge IPs (not SNI-proxy exit nodes).
 func isDirectMajorCDNOrGoogleIP(ip net.IP) bool {
 	if ip == nil {
@@ -2183,10 +2440,40 @@ func isDirectMajorCDNOrGoogleIP(ip net.IP) bool {
 		(v4[0] == 188 && v4[1] == 114)
 }
 
-// buildSingleAResponse synthesizes a valid RFC 1035 single-A-record reply pointing at ip.
-func buildSingleAResponse(query []byte, ip net.IP, ttlSec uint32) []byte {
-	v4 := ip.To4()
-	if v4 == nil || len(query) < 12 {
+// buildAResponse synthesizes a valid RFC 1035 A-record reply containing up to 8 valid IPv4 addresses.
+func buildAResponse(query []byte, ips []net.IP, ttlSec uint32) []byte {
+	if len(query) < 12 || len(ips) == 0 {
+		return nil
+	}
+	v4s := make([]net.IP, 0, len(ips))
+	var seen [8][4]byte
+	for _, ip := range ips {
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsUnspecified() {
+			continue
+		}
+		var key [4]byte
+		copy(key[:], v4)
+		dup := false
+		for i := 0; i < len(v4s); i++ {
+			if seen[i] == key {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[len(v4s)] = key
+		v4s = append(v4s, v4)
+		if len(v4s) >= 8 {
+			break
+		}
+	}
+	if len(v4s) == 0 {
 		return nil
 	}
 	qd := binary.BigEndian.Uint16(query[4:6])
@@ -2202,24 +2489,33 @@ func buildSingleAResponse(query []byte, ip net.IP, ttlSec uint32) []byte {
 		}
 		pos += 4
 	}
-	resp := make([]byte, pos+16)
+	resp := make([]byte, pos+16*len(v4s))
 	copy(resp, query[:pos])
 	resp[2] = 0x81 // QR=1, RD=1
 	resp[3] = 0x80 // RA=1, RCODE=0 (NOERROR)
 	binary.BigEndian.PutUint16(resp[4:6], qd)
-	binary.BigEndian.PutUint16(resp[6:8], 1) // ANCOUNT = 1
+	binary.BigEndian.PutUint16(resp[6:8], uint16(len(v4s)))
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
 
-	// Answer RR: pointer 0xC00C -> question name at offset 12
-	resp[pos] = 0xC0
-	resp[pos+1] = 0x0C
-	binary.BigEndian.PutUint16(resp[pos+2:pos+4], TypeA)
-	binary.BigEndian.PutUint16(resp[pos+4:pos+6], 1) // Class IN
-	binary.BigEndian.PutUint32(resp[pos+6:pos+10], ttlSec)
-	binary.BigEndian.PutUint16(resp[pos+10:pos+12], 4)
-	copy(resp[pos+12:pos+16], v4)
+	off := pos
+	for _, v4 := range v4s {
+		// Answer RR: pointer 0xC00C -> question name at offset 12
+		resp[off] = 0xC0
+		resp[off+1] = 0x0C
+		binary.BigEndian.PutUint16(resp[off+2:off+4], TypeA)
+		binary.BigEndian.PutUint16(resp[off+4:off+6], 1) // Class IN
+		binary.BigEndian.PutUint32(resp[off+6:off+10], ttlSec)
+		binary.BigEndian.PutUint16(resp[off+10:off+12], 4)
+		copy(resp[off+12:off+16], v4)
+		off += 16
+	}
 	return resp
+}
+
+// buildSingleAResponse synthesizes a valid RFC 1035 single-A-record reply pointing at ip.
+func buildSingleAResponse(query []byte, ip net.IP, ttlSec uint32) []byte {
+	return buildAResponse(query, []net.IP{ip}, ttlSec)
 }
 
 // buildEmptyNOERROR constructs a valid RFC 1035 NODATA (NOERROR, 0 answers) response matching query's question

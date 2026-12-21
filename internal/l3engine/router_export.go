@@ -128,9 +128,13 @@ func BuildRouterExport(p Profile) RouterExport {
 	writeRouterSpecArgs(&b, ytSpec.PreArgs, ytSpec.HTTPArgs, ytSpec.YTArgs)
 	b.WriteString("--new\n")
 
-	// 4. QUIC -> TCP instant fallback for Instagram / X / Discord / AI
+	// 4. QUIC -> TCP instant fallback for Instagram / X / Discord / AI (and Roblox when Games bypass is active)
 	b.WriteString("# 4. Отключение медленного QUIC (принудительный быстрый TCP)\n")
-	b.WriteString("--filter-udp=443 --hostlist-domains=instagram.com,cdninstagram.com,fbcdn.net,facebook.com,x.com,twitter.com,discord.com\n")
+	quicDoms := "instagram.com,cdninstagram.com,fbcdn.net,facebook.com,x.com,twitter.com,discord.com"
+	if p.GamesStrategy != "direct_none" {
+		quicDoms += ",roblox.com,rbxcdn.com"
+	}
+	b.WriteString("--filter-udp=443 --hostlist-domains=" + quicDoms + "\n")
 	b.WriteString("--payload=quic_initial --lua-desync=drop\n")
 	b.WriteString("--new\n")
 
@@ -140,9 +144,31 @@ func BuildRouterExport(p Profile) RouterExport {
 	writeRouterSpecArgs(&b, cfSpec.PreArgs, cfSpec.HTTPArgs, cfSpec.TLSArgs)
 	b.WriteString("--new\n")
 
+	// 5b. Roblox CDN (Akamai-safe guard) & Games Signaling when Games bypass is active
+	if p.GamesStrategy != "direct_none" {
+		rbxChain := buildRobloxCDNChain(p)
+		rbxSpec := FindStrategy(rbxChain[0])
+		b.WriteString("# 5b. Roblox CDN / Картинки (строго Akamai-безопасная стратегия)\n")
+		b.WriteString("--filter-tcp=80,443,8443 --hostlist-domains=rbxcdn.com\n")
+		writeRouterSpecArgs(&b, rbxSpec.PreArgs, rbxSpec.HTTPArgs, rbxSpec.TLSArgs)
+		b.WriteString("--new\n")
+
+		gmSpec := FindStrategy(p.GamesStrategy)
+		if len(gmSpec.TLSArgs) > 0 {
+			b.WriteString("# 5c. Игры (Roblox / Epic / Fortnite)\n")
+			b.WriteString("--filter-tcp=80,443,8443 --hostlist-domains=roblox.com,epicgames.com,epicgames.dev,fortnite.com\n")
+			writeRouterSpecArgs(&b, gmSpec.PreArgs, gmSpec.HTTPArgs, gmSpec.TLSArgs)
+			b.WriteString("--new\n")
+		}
+	}
+
 	// 6. General foreign HTTPS
 	b.WriteString("# 6. Остальные заблокированные сайты (Instagram, Wintun и др.)\n")
-	b.WriteString("--filter-tcp=80,443,8443 --hostlist-exclude-domains=ru,su,xn--p1ai,vk.com,yandex.net,yastatic.net,steamcontent.com,steampipe.akamaized.net\n")
+	generalExcl := "ru,su,xn--p1ai,vk.com,yandex.net,yastatic.net,steamcontent.com,steampipe.akamaized.net"
+	if p.GamesStrategy == "direct_none" {
+		generalExcl += ",roblox.com,rbxcdn.com"
+	}
+	b.WriteString("--filter-tcp=80,443,8443 --hostlist-exclude-domains=" + generalExcl + "\n")
 	writeRouterSpecArgs(&b, genSpec.PreArgs, genSpec.HTTPArgs, genSpec.TLSArgs)
 	b.WriteString("\"\n")
 

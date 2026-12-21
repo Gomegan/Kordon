@@ -273,3 +273,294 @@ func TestDiscordDiscoveryAndECMPNATPackets(t *testing.T) {
 		}
 	}
 }
+
+func TestFortniteQoSPortLightFakes(t *testing.T) {
+	if FortniteQoSPort != 22222 {
+		t.Fatalf("expected FortniteQoSPort=22222, got %d", FortniteQoSPort)
+	}
+	if QoSHandshakePacketsPerFlow != 1 || QoSFakesPerHandshakePacket != 2 {
+		t.Fatalf("unexpected QoS fake parameters: pkts=%d fakes=%d", QoSHandshakePacketsPerFlow, QoSFakesPerHandshakePacket)
+	}
+	if got := GameHandshakePackets(FortniteQoSPort); got != QoSHandshakePacketsPerFlow {
+		t.Errorf("GameHandshakePackets(%d) = %d, want %d", FortniteQoSPort, got, QoSHandshakePacketsPerFlow)
+	}
+	if got := GameHandshakePackets(9026); got != HandshakePacketsPerFlow {
+		t.Errorf("GameHandshakePackets(9026) = %d, want %d", got, HandshakePacketsPerFlow)
+	}
+
+	// UDP :22222 QoS probing must inject lightweight fakes strictly on packet #1 only
+	if got := GameHandshakeFakeCount(FortniteQoSPort, 0); got != 0 {
+		t.Errorf("QoS pkt 0: got %d, want 0", got)
+	}
+	if got := GameHandshakeFakeCount(FortniteQoSPort, -1); got != 0 {
+		t.Errorf("QoS pkt -1: got %d, want 0", got)
+	}
+	if got := GameHandshakeFakeCount(FortniteQoSPort, 1); got != QoSFakesPerHandshakePacket {
+		t.Errorf("QoS pkt 1: got %d, want %d", got, QoSFakesPerHandshakePacket)
+	}
+	for pkt := 2; pkt <= CutoffAfterPackets; pkt++ {
+		if got := GameHandshakeFakeCount(FortniteQoSPort, pkt); got != 0 {
+			t.Errorf("QoS pkt %d: got %d, want 0 (zero serialization inflation on RTT samples)", pkt, got)
+		}
+	}
+
+	// Real Fortnite AWS GameLift & Roblox match UDP ports MUST retain full 4x6 punch strength!
+	for _, port := range []uint16{9026, 9095, 15032, 15063, 50500} {
+		if got := GameHandshakeFakeCount(port, 0); got != 0 {
+			t.Errorf("port %d pkt 0: got %d, want 0", port, got)
+		}
+		for pkt := 1; pkt <= HandshakePacketsPerFlow; pkt++ {
+			if got := GameHandshakeFakeCount(port, pkt); got != FakesPerHandshakePacket {
+				t.Errorf("port %d pkt %d: got %d, want %d", port, pkt, got, FakesPerHandshakePacket)
+			}
+		}
+		for pkt := HandshakePacketsPerFlow + 1; pkt <= CutoffAfterPackets; pkt++ {
+			if got := GameHandshakeFakeCount(port, pkt); got != 0 {
+				t.Errorf("port %d pkt %d: got %d, want 0", port, pkt, got)
+			}
+		}
+	}
+}
+
+func TestTier1GameStatelessHandshakeDetectionAndFilters(t *testing.T) {
+	buildPkt := func(dstPort uint16, payload []byte) []byte {
+		pkt := make([]byte, 20+8+len(payload))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 128
+		pkt[9] = 17
+		copy(pkt[12:16], net.IPv4(192, 168, 0, 100).To4())
+		copy(pkt[16:20], net.IPv4(52, 59, 186, 8).To4())
+		binary.BigEndian.PutUint16(pkt[20:22], 54123)
+		binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
+		copy(pkt[28:], payload)
+		binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
+		binary.BigEndian.PutUint16(pkt[26:28], udpChecksum(pkt[12:16], pkt[16:20], pkt[20:]))
+		return pkt
+	}
+
+	// 1. RakNet OpenConnectionRequest1 (Roblox)
+	rakReq := make([]byte, 64)
+	rakReq[0] = 0x05
+	copy(rakReq[1:17], rakNetMagic)
+	rakReq[17] = 0x05
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(53640, rakReq), "RobloxPlayerBeta.exe"); proto != ProtoRakNet {
+		t.Fatalf("expected ProtoRakNet for Roblox 0x05 magic, got %v", proto)
+	}
+	rakReply := make([]byte, 28)
+	rakReply[0] = 0x06
+	copy(rakReply[1:17], rakNetMagic)
+	if !ValidateGameStatelessReply(ProtoRakNet, rakReq, rakReply) {
+		t.Fatalf("expected RakNet OpenConnectionReply1 (0x06 + magic) valid")
+	}
+	rakBad := append([]byte(nil), rakReply...)
+	rakBad[0] = 0x08
+	if ValidateGameStatelessReply(ProtoRakNet, rakReq, rakBad) {
+		t.Fatalf("expected non-0x06 RakNet reply rejected")
+	}
+
+	// 2. STUN Binding Request MUST be rejected by DetectGameStatelessHandshake (prevents Roblox 25-server STUN storm)
+	// while ValidateGameStatelessReply(ProtoSTUN, ...) remains exact.
+	stunReq := make([]byte, 20)
+	stunReq[0], stunReq[1] = 0x00, 0x01
+	binary.BigEndian.PutUint32(stunReq[4:8], stunMagicCookie)
+	copy(stunReq[8:20], []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(3478, stunReq), "RobloxPlayerBeta.exe"); proto != ProtoNone {
+		t.Fatalf("expected STUN :3478 rejected from Game ECMP (no STUN storm), got %v", proto)
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(19302, stunReq), "game.exe"); proto != ProtoNone {
+		t.Fatalf("expected STUN :19302 rejected from Game ECMP, got %v", proto)
+	}
+	stunReply := make([]byte, 20)
+	stunReply[0], stunReply[1] = 0x01, 0x01
+	binary.BigEndian.PutUint32(stunReply[4:8], stunMagicCookie)
+	copy(stunReply[8:20], stunReq[8:20])
+	if !ValidateGameStatelessReply(ProtoSTUN, stunReq, stunReply) {
+		t.Fatalf("expected matching STUN Binding Success Response valid")
+	}
+	stunMismatch := append([]byte(nil), stunReply...)
+	stunMismatch[19] ^= 0xFF
+	if ValidateGameStatelessReply(ProtoSTUN, stunReq, stunMismatch) {
+		t.Fatalf("expected mismatched STUN transaction ID rejected")
+	}
+
+	// 3. DTLS ClientHello (cookie_len==0) accepts ONLY stateless HelloVerifyRequest (0x03), never ServerHello (0x02)
+	dtlsReq := make([]byte, 72)
+	dtlsReq[0], dtlsReq[1], dtlsReq[2] = 0x16, 0xFE, 0xFD
+	dtlsReq[13] = 0x01 // ClientHello
+	dtlsReq[59] = 0x00 // session_id len = 0
+	dtlsReq[60] = 0x00 // cookie len = 0 (stateless phase!)
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(15000, dtlsReq), "game.exe"); proto != ProtoDTLS {
+		t.Fatalf("expected ProtoDTLS for cookie_len==0 ClientHello, got %v", proto)
+	}
+	dtlsWithCookie := append([]byte(nil), dtlsReq...)
+	dtlsWithCookie[60] = 0x08
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(15000, dtlsWithCookie), "game.exe"); proto != ProtoNone {
+		t.Fatalf("expected DTLS ClientHello with cookie_len>0 rejected (stateful phase), got %v", proto)
+	}
+	dtlsHVR := make([]byte, 32)
+	dtlsHVR[0], dtlsHVR[1], dtlsHVR[13] = 0x16, 0xFE, 0x03
+	if !ValidateGameStatelessReply(ProtoDTLS, dtlsReq, dtlsHVR) {
+		t.Fatalf("expected DTLS HelloVerifyRequest (0x03) accepted")
+	}
+	dtlsSH := append([]byte(nil), dtlsHVR...)
+	dtlsSH[13] = 0x02 // stateful ServerHello
+	if ValidateGameStatelessReply(ProtoDTLS, dtlsReq, dtlsSH) {
+		t.Fatalf("expected stateful DTLS ServerHello (0x02) strictly rejected")
+	}
+
+	// 4. Unreal Engine StatelessConnectHandlerComponent (Fortnite allowed; QoS :22222, Valorant, Chrome, unknown games rejected)
+	uePayload := bytes.Repeat([]byte{0x41}, 32)
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(9026, uePayload), "FortniteClient-Win64-Shipping.exe"); proto != ProtoUnreal {
+		t.Fatalf("expected ProtoUnreal for Fortnite match port, got %v", proto)
+	}
+	if !ValidateGameStatelessReply(ProtoUnreal, uePayload, bytes.Repeat([]byte{0x42}, 48)) {
+		t.Fatalf("expected 48-byte Unreal challenge reply valid")
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(FortniteQoSPort, uePayload), "FortniteClient-Win64-Shipping.exe"); proto != ProtoNone {
+		t.Fatalf("Fortnite QoS :22222 must never trigger ECMP probe, got %v", proto)
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(9026, uePayload), "valorant-win64-shipping.exe"); proto != ProtoNone {
+		t.Fatalf("Riot Valorant must be strictly excluded from Game ECMP, got %v", proto)
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(9026, uePayload), "chrome.exe"); proto != ProtoNone {
+		t.Fatalf("chrome.exe must be excluded from Game ECMP, got %v", proto)
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(9026, uePayload), "unknown_stateful_game.exe"); proto != ProtoNone {
+		t.Fatalf("unknown non-stateless game must NOT trigger Packet #1 cloning, got %v", proto)
+	}
+
+	// 4b. DetectActiveMatchQoSHandshake matches Fortnite :22222 ONLY (never other ports or non-Unreal exes)
+	qosPayload := bytes.Repeat([]byte{0x55}, 16)
+	if proto, _ := DetectActiveMatchQoSHandshake(buildPkt(FortniteQoSPort, qosPayload), "FortniteClient-Win64-Shipping.exe"); proto != ProtoUnreal {
+		t.Fatalf("expected ProtoUnreal for in-match Fortnite :22222 QoS probe, got %v", proto)
+	}
+	if !ValidateGameStatelessReply(ProtoUnreal, qosPayload, bytes.Repeat([]byte{0x66}, 12)) {
+		t.Fatalf("expected 12-byte Unreal UDPQoS reply accepted")
+	}
+	if proto, _ := DetectActiveMatchQoSHandshake(buildPkt(9026, qosPayload), "FortniteClient-Win64-Shipping.exe"); proto != ProtoNone {
+		t.Fatalf("non-22222 port must not match DetectActiveMatchQoSHandshake, got %v", proto)
+	}
+	if proto, _ := DetectActiveMatchQoSHandshake(buildPkt(FortniteQoSPort, qosPayload), "chrome.exe"); proto != ProtoNone {
+		t.Fatalf("non-Unreal exe must not match DetectActiveMatchQoSHandshake, got %v", proto)
+	}
+	if proto, _ := DetectActiveMatchQoSHandshake(buildPkt(FortniteQoSPort, qosPayload), "unknown_game.exe"); proto != ProtoNone {
+		t.Fatalf("unknown exe must not match DetectActiveMatchQoSHandshake, got %v", proto)
+	}
+
+	// 4c. IsInboundQUICLongHeader detects QUIC v1 Long Headers (1200B & 40B) while sparing RTP/DTLS/Discovery
+	for _, firstByte := range []byte{0xC0, 0xC5, 0xC8, 0xCF} {
+		for _, sz := range []int{40, 1200} {
+			q := make([]byte, sz)
+			q[0], q[1], q[2], q[3], q[4] = firstByte, 0x00, 0x00, 0x00, 0x01
+			if !IsInboundQUICLongHeader(buildPkt(19330, q)) {
+				t.Fatalf("expected IsInboundQUICLongHeader=true for firstByte=0x%02x len=%d", firstByte, sz)
+			}
+		}
+	}
+	for name, payload := range map[string][]byte{
+		"rtp_v2":    append([]byte{0x80, 0x78, 0x00, 0x01, 0x00, 0x01}, make([]byte, 68)...),
+		"rtcp_sr":   append([]byte{0x80, 0xC8, 0x00, 0x06, 0x00, 0x01}, make([]byte, 28)...),
+		"dtls":      append([]byte{0x16, 0xFE, 0xFD, 0x00, 0x00, 0x00}, make([]byte, 40)...),
+		"discovery": BuildDiscordDiscoveryRequest(0x4B4F5201),
+		"quic_badv": {0xC0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00},
+	} {
+		if IsInboundQUICLongHeader(buildPkt(19330, payload)) {
+			t.Fatalf("IsInboundQUICLongHeader falsely matched %s", name)
+		}
+	}
+
+	// 5. Static ECMP inbound filters (Discord-only, Games-only, Both) must compile cleanly in WinDivert.dll
+	if runtime.GOOS == "windows" {
+		dllPath := filepath.Join("..", "..", "engine", "bin", "WinDivert.dll")
+		if _, err := os.Stat(dllPath); err == nil {
+			cases := []Options{
+				{IncludeDiscordVoice: true, DiscordECMPPinning: true},
+				{IncludeGames: true, GameECMPPinning: true},
+				{IncludeGames: true, IncludeDiscordVoice: true, DiscordECMPPinning: true, GameECMPPinning: true},
+			}
+			for _, opts := range cases {
+				f := BuildStaticECMPInboundFilter(opts)
+				if f == "" {
+					t.Fatalf("expected non-empty static filter for opts=%+v", opts)
+				}
+				if err := CompileFilter(dllPath, f); err != nil {
+					t.Fatalf("WinDivert rejected BuildStaticECMPInboundFilter(%+v):\n%s\nerr: %v", opts, f, err)
+				}
+			}
+			if empty := BuildStaticECMPInboundFilter(Options{}); empty != "" {
+				t.Fatalf("expected empty static filter when ECMP disabled, got %q", empty)
+			}
+		}
+	}
+}
+
+func TestSTUNQoSFakesAndDetectRobloxRnaHandshake(t *testing.T) {
+	if got := GameHandshakePackets(STUNQoSPort); got != 1 {
+		t.Fatalf("expected GameHandshakePackets(STUNQoSPort)=1, got %d", got)
+	}
+	if got := GameHandshakeFakeCount(STUNQoSPort, 1); got != 2 {
+		t.Fatalf("expected GameHandshakeFakeCount(STUNQoSPort, 1)=2, got %d", got)
+	}
+	if got := GameHandshakeFakeCount(STUNQoSPort, 2); got != 0 {
+		t.Fatalf("expected GameHandshakeFakeCount(STUNQoSPort, 2)=0, got %d", got)
+	}
+	if ProtoRobloxRna.String() != "Roblox-Rna" {
+		t.Fatalf("unexpected ProtoRobloxRna.String(): %q", ProtoRobloxRna.String())
+	}
+
+	buildUDPPkt := func(dstIP [4]byte, srcPort, dstPort uint16, payload []byte) []byte {
+		udpLen := 8 + len(payload)
+		totLen := 20 + udpLen
+		pkt := make([]byte, totLen)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(totLen))
+		pkt[8] = 64
+		pkt[9] = 17
+		copy(pkt[12:16], []byte{192, 168, 0, 10})
+		copy(pkt[16:20], dstIP[:])
+		binary.BigEndian.PutUint16(pkt[20:22], srcPort)
+		binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(udpLen))
+		copy(pkt[28:], payload)
+		binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
+		binary.BigEndian.PutUint16(pkt[26:28], udpChecksum(pkt[12:16], pkt[16:20], pkt[20:]))
+		return pkt
+	}
+
+	rnaPayload := make([]byte, 1200)
+	rnaPayload[0] = 0xC3 // QUIC-like long header
+	rnaPayload[1] = 0xDE
+	rnaPayload[2] = 0xAD
+
+	pkt := buildUDPPkt([4]byte{128, 116, 5, 33}, 55891, 53132, rnaPayload)
+	proto, gotPayload := DetectRobloxRnaHandshake(pkt, "RobloxPlayerBeta.exe")
+	if proto != ProtoRobloxRna || len(gotPayload) != len(rnaPayload) {
+		t.Fatalf("expected ProtoRobloxRna (%dB), got proto=%v len=%d", len(rnaPayload), proto, len(gotPayload))
+	}
+	if p2, _ := DetectRobloxRnaHandshake(pkt, "windows10universal.exe"); p2 != ProtoRobloxRna {
+		t.Fatalf("expected UWP Roblox to match ProtoRobloxRna, got %v", p2)
+	}
+
+	// Rejections: STUN :3478, port < 49152, non-128.116/16 IP, non-Roblox exe, legacy RakNet
+	if p, _ := DetectRobloxRnaHandshake(buildUDPPkt([4]byte{128, 116, 5, 33}, 55891, STUNQoSPort, rnaPayload), "RobloxPlayerBeta.exe"); p != ProtoNone {
+		t.Fatalf("STUN :3478 must not match ProtoRobloxRna, got %v", p)
+	}
+	if p, _ := DetectRobloxRnaHandshake(buildUDPPkt([4]byte{128, 116, 5, 33}, 55891, 49151, rnaPayload), "RobloxPlayerBeta.exe"); p != ProtoNone {
+		t.Fatalf("dstPort < 49152 must not match ProtoRobloxRna, got %v", p)
+	}
+	if p, _ := DetectRobloxRnaHandshake(buildUDPPkt([4]byte{18, 156, 241, 26}, 55891, 53132, rnaPayload), "RobloxPlayerBeta.exe"); p != ProtoNone {
+		t.Fatalf("non-128.116/16 IP must not match ProtoRobloxRna, got %v", p)
+	}
+	for _, exe := range []string{"chrome.exe", "FortniteClient-Win64-Shipping.exe", ""} {
+		if p, _ := DetectRobloxRnaHandshake(pkt, exe); p != ProtoNone {
+			t.Fatalf("non-Roblox exe %q must not match ProtoRobloxRna, got %v", exe, p)
+		}
+	}
+	rakPayload := append([]byte{0x05}, rakNetMagic...)
+	rakPayload = append(rakPayload, 0x06, 0x00, 0x00)
+	if p, _ := DetectRobloxRnaHandshake(buildUDPPkt([4]byte{128, 116, 5, 33}, 55891, 53132, rakPayload), "RobloxPlayerBeta.exe"); p != ProtoNone {
+		t.Fatalf("legacy RakNet packet must not match ProtoRobloxRna, got %v", p)
+	}
+}

@@ -1,6 +1,7 @@
 package gamefilter
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -24,7 +25,52 @@ const (
 	// the match stream is genuinely live (~0.3s at 60pps, never triggered by 3-packet lobby pings!)
 	// and excludes that exact 5-tuple right in the Windows kernel (+0.0ms ping, 0% loss!).
 	CutoffAfterPackets = 20
+
+	// FortniteQoSPort is Epic Games / Fortnite's UDP region QoS ping reflector port.
+	// Parallel QoS probing across EU regions (DE/FR/GB) is sensitive to serialization jitter from
+	// 6x1250B fakes on packets #1..#4 (+4..+12ms), so UDP :22222 gets a lightweight burst on pkt #1 only.
+	FortniteQoSPort uint16 = 22222
+
+	// STUNQoSPort is the standard STUN/TURN PoP latency probe port (used e.g. by Roblox's
+	// 27-PoP region sweeps). Lightweight packet #1 fakes avoid +10..+15ms fake-burst inflation
+	// so Roblox picks the genuinely closest EU datacenter (Frankfurt/Amsterdam).
+	STUNQoSPort uint16 = 3478
+
+	// QoSHandshakePacketsPerFlow limits UDP QoS fake injection strictly to packet #1 so follow-up
+	// RTT samples measure pure wire latency with zero serialization inflation.
+	QoSHandshakePacketsPerFlow = 1
+
+	// QoSFakesPerHandshakePacket injects 2 lightweight fakes on packet #1 of a UDP QoS flow
+	// instead of 6x4=24 fakes across packets #1..#4.
+	QoSFakesPerHandshakePacket = 2
+
+	// GameECMPPortMin..GameECMPPortMax reserves a dedicated local UDP port band for universal
+	// Tier-1 Game ECMP Smart-Port NAT (strictly below Windows ephemeral 49152..65535 and disjoint
+	// from parallel synthesis ports 41000..42999).
+	GameECMPPortMin uint16 = 43000
+	GameECMPPortMax uint16 = 43127
 )
+
+// GameHandshakePackets returns how many initial outgoing UDP packets on a game flow to dstPort
+// receive ACTIVE_GAME_UDP desync fakes before the handshake phase is counted as done.
+func GameHandshakePackets(dstPort uint16) int {
+	if dstPort == FortniteQoSPort || dstPort == STUNQoSPort {
+		return QoSHandshakePacketsPerFlow
+	}
+	return HandshakePacketsPerFlow
+}
+
+// GameHandshakeFakeCount returns how many ACTIVE_GAME_UDP fake packets to inject before outgoing
+// packet pktCount (1-based) on a game UDP flow to dstPort.
+func GameHandshakeFakeCount(dstPort uint16, pktCount int) int {
+	if pktCount <= 0 || pktCount > GameHandshakePackets(dstPort) {
+		return 0
+	}
+	if dstPort == FortniteQoSPort || dstPort == STUNQoSPort {
+		return QoSFakesPerHandshakePacket
+	}
+	return FakesPerHandshakePacket
+}
 
 // nonGameExcludedProcesses lists browsers, torrent clients, messengers/calls, VPNs, and system services
 // whose UDP traffic on 1024-65535 must NEVER be injected with ACTIVE_GAME_UDP fakes or trigger handle swaps.
@@ -60,59 +106,59 @@ var nonGameExcludedProcesses = map[string]struct{}{
 	"discorddevelopment.exe":  {},
 	"discordsystemhelper.exe": {},
 	// Valve SDR games (Dota 2, CS2): Steam Datagram Relay uses dynamic encrypted relays — never inject UDP fakes!
-	"dota2.exe": {},
-	"cs2.exe":   {},
-	"telegram.exe":      {},
-	"ayugram.exe":       {},
-	"kotatogram.exe":    {},
-	"zoom.exe":          {},
-	"teams.exe":         {},
-	"ms-teams.exe":      {},
-	"skype.exe":         {},
-	"viber.exe":         {},
-	"whatsapp.exe":      {},
-	"vkcalls.exe":       {},
-	"telemost.exe":      {},
-	"obs64.exe":         {},
-	"obs32.exe":         {},
+	"dota2.exe":      {},
+	"cs2.exe":        {},
+	"telegram.exe":   {},
+	"ayugram.exe":    {},
+	"kotatogram.exe": {},
+	"zoom.exe":       {},
+	"teams.exe":      {},
+	"ms-teams.exe":   {},
+	"skype.exe":      {},
+	"viber.exe":      {},
+	"whatsapp.exe":   {},
+	"vkcalls.exe":    {},
+	"telemost.exe":   {},
+	"obs64.exe":      {},
+	"obs32.exe":      {},
 	// System, VPNs, Tunnels & Kordon itself
-	"kordon.exe":          {},
-	"winws2.exe":          {},
-	"svchost.exe":         {},
-	"system":              {},
-	"lsass.exe":           {},
-	"services.exe":        {},
-	"dns.exe":             {},
-	"ambi.exe":            {},
-	"sing-box.exe":        {},
-	"xray.exe":            {},
-	"v2ray.exe":           {},
-	"v2rayn.exe":          {},
-	"hiddify.exe":         {},
-	"hiddifycli.exe":      {},
-	"nekobox.exe":         {},
-	"nekoray.exe":         {},
-	"clash-verge.exe":     {},
-	"mihomo.exe":          {},
-	"tun2socks.exe":       {},
-	"shadowsocks.exe":     {},
-	"wireguard.exe":       {},
-	"wg.exe":              {},
-	"amneziawg.exe":       {},
-	"amneziavpn.exe":      {},
-	"openvpn.exe":         {},
-	"openvpnserv.exe":     {},
-	"warp-svc.exe":        {},
-	"vpnclient_x64.exe":   {}, // SoftEther VPN / VPN Gate
-	"vpnclient_x86.exe":   {},
-	"vpncmgr_x64.exe":     {},
-	"outline.exe":         {},
-	"outlineclient.exe":   {},
-	"radminvpn.exe":       {},
+	"kordon.exe":           {},
+	"winws2.exe":           {},
+	"svchost.exe":          {},
+	"system":               {},
+	"lsass.exe":            {},
+	"services.exe":         {},
+	"dns.exe":              {},
+	"ambi.exe":             {},
+	"sing-box.exe":         {},
+	"xray.exe":             {},
+	"v2ray.exe":            {},
+	"v2rayn.exe":           {},
+	"hiddify.exe":          {},
+	"hiddifycli.exe":       {},
+	"nekobox.exe":          {},
+	"nekoray.exe":          {},
+	"clash-verge.exe":      {},
+	"mihomo.exe":           {},
+	"tun2socks.exe":        {},
+	"shadowsocks.exe":      {},
+	"wireguard.exe":        {},
+	"wg.exe":               {},
+	"amneziawg.exe":        {},
+	"amneziavpn.exe":       {},
+	"openvpn.exe":          {},
+	"openvpnserv.exe":      {},
+	"warp-svc.exe":         {},
+	"vpnclient_x64.exe":    {}, // SoftEther VPN / VPN Gate
+	"vpnclient_x86.exe":    {},
+	"vpncmgr_x64.exe":      {},
+	"outline.exe":          {},
+	"outlineclient.exe":    {},
+	"radminvpn.exe":        {},
 	"zerotier-one_x64.exe": {},
-	"tailscaled.exe":      {},
-	"mullvad-daemon.exe":  {},
-	"nordvpn-service.exe": {},
+	"tailscaled.exe":       {},
+	"mullvad-daemon.exe":   {},
+	"nordvpn-service.exe":  {},
 	"protonvpnservice.exe": {},
 	"exitlag.exe":          {},
 	"gearup.exe":           {},
@@ -155,6 +201,7 @@ type Options struct {
 	IncludeGames        bool // intercept & punch game UDP flows (1024-65535) with ACTIVE_GAME_UDP
 	IncludeDiscordVoice bool // take over Discord Voice/Stream UDP (19294-19344, 50000-50100) with 0ms kernel cutoff
 	DiscordECMPPinning  bool // probe & pin Discord Voice/Stream flows to lowest-RTT, 0%-loss ECMP local UDP ports
+	GameECMPPinning     bool // probe & pin Tier-1 stateless game handshakes (RakNet/Unreal/STUN/DTLS-HVR) to fast ECMP ports
 }
 
 // NATMapping describes one active Discord ECMP Smart-Port SNAT/DNAT binding.
@@ -179,14 +226,16 @@ func (f FlowTuple) String() string {
 
 // Stats describes the live status of Kordon's Handshake-Only Dynamic GameFilter.
 type Stats struct {
-	Running         bool     `json:"running"`
-	BypassedServers int      `json:"bypassed_servers"`
-	RecentServers   []string `json:"recent_servers,omitempty"`
-	FakesSent       uint64   `json:"fakes_sent"`
-	HandshakesDone  uint64   `json:"handshakes_done"`
-	ECMPMappedFlows int      `json:"ecmp_mapped_flows"`
-	ECMPBestRTTMs   int64    `json:"ecmp_best_rtt_ms,omitempty"`
-	LastError       string   `json:"last_error,omitempty"`
+	Running             bool     `json:"running"`
+	BypassedServers     int      `json:"bypassed_servers"`
+	RecentServers       []string `json:"recent_servers,omitempty"`
+	FakesSent           uint64   `json:"fakes_sent"`
+	HandshakesDone      uint64   `json:"handshakes_done"`
+	ECMPMappedFlows     int      `json:"ecmp_mapped_flows"`
+	ECMPBestRTTMs       int64    `json:"ecmp_best_rtt_ms,omitempty"`
+	GameECMPMappedFlows int      `json:"game_ecmp_mapped_flows,omitempty"`
+	GameECMPBestRTTMs   int64    `json:"game_ecmp_best_rtt_ms,omitempty"`
+	LastError           string   `json:"last_error,omitempty"`
 }
 
 // BuildFilter constructs the default WinDivert 2.2 kernel filter expression for game UDP ports
@@ -363,6 +412,249 @@ func IsDiscordVoicePort(port uint16) bool {
 // and prevents FWP_E_IN_USE (0x8032000A) errors while touching 0 game traffic.
 func BuildDiscordNATStaticInboundFilter() string {
 	return "inbound and ip and udp and not loopback and not impostor and ((udp.SrcPort >= 19200 and udp.SrcPort <= 19400) or (udp.SrcPort >= 50000 and udp.SrcPort <= 50500))"
+}
+
+// BuildStaticECMPInboundFilter constructs a single persistent WinDivert 2.2 inbound filter
+// covering enabled Discord Voice source-port bands and/or Kordon's reserved Game ECMP local
+// port band (43000..43127). Opened ONCE at GameFilter startup, it eliminates ALL runtime
+// WFP transactions across Discord rotations and game matches.
+func BuildStaticECMPInboundFilter(opts Options) string {
+	var clauses []string
+	if opts.IncludeDiscordVoice && opts.DiscordECMPPinning {
+		clauses = append(clauses, "((udp.SrcPort >= 19200 and udp.SrcPort <= 19400) or (udp.SrcPort >= 50000 and udp.SrcPort <= 50500))")
+	}
+	if opts.IncludeGames && opts.GameECMPPinning {
+		clauses = append(clauses, fmt.Sprintf("(udp.DstPort >= %d and udp.DstPort <= %d)", GameECMPPortMin, GameECMPPortMax))
+	}
+	if len(clauses) == 0 {
+		return ""
+	}
+	return "inbound and ip and udp and not loopback and not impostor and (" + strings.Join(clauses, " or ") + ")"
+}
+
+// GameHandshakeProto identifies cryptographically stateless Tier-1 UDP game handshakes that are
+// safe to race across multiple local ECMP candidate ports on Packet #1 before a session exists.
+type GameHandshakeProto uint8
+
+const (
+	ProtoNone GameHandshakeProto = iota
+	ProtoRakNet
+	ProtoSTUN
+	ProtoDTLS
+	ProtoUnreal
+	ProtoRobloxRna
+)
+
+func (p GameHandshakeProto) String() string {
+	switch p {
+	case ProtoRakNet:
+		return "RakNet"
+	case ProtoSTUN:
+		return "STUN"
+	case ProtoDTLS:
+		return "DTLS"
+	case ProtoUnreal:
+		return "Unreal"
+	case ProtoRobloxRna:
+		return "Roblox-Rna"
+	default:
+		return "none"
+	}
+}
+
+var (
+	rakNetMagic     = []byte{0x00, 0xFF, 0xFF, 0x00, 0xFE, 0xFE, 0xFE, 0xFE, 0xFD, 0xFD, 0xFD, 0xFD, 0x12, 0x34, 0x56, 0x78}
+	stunMagicCookie = uint32(0x2112A442)
+)
+
+// IsUnrealGameExe reports whether exeName belongs to a known Unreal Engine game using
+// StatelessConnectHandlerComponent (excluding any anti-cheat/non-game process).
+func IsUnrealGameExe(exeName string) bool {
+	low := strings.ToLower(strings.TrimSpace(exeName))
+	if low == "" || IsExcludedNonGameProcess(low) {
+		return false
+	}
+	switch low {
+	case "fortniteclient-win64-shipping.exe",
+		"tslgame.exe",
+		"rocketleague.exe",
+		"discovery.exe",
+		"arkascended.exe",
+		"shootergame.exe":
+		return true
+	}
+	return strings.HasSuffix(low, "-win64-shipping.exe")
+}
+
+// DetectGameStatelessHandshake inspects a raw outgoing IPv4+UDP Packet #1 and classifies whether
+// it is a Tier-1 stateless handshake safe for parallel ECMP Smart-Port probing.
+// STUN (:3478/:3479/:19302) is intentionally excluded so multi-datacenter region ping sweeps
+// (e.g. Roblox probing 25 STUN servers at once) never exhaust the reserved port pool.
+func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakeProto, []byte) {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return ProtoNone, nil
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return ProtoNone, nil
+	}
+	dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+	if dstPort == FortniteQoSPort || dstPort == 443 || dstPort == 53 ||
+		dstPort == 3478 || dstPort == 3479 || dstPort == 19302 ||
+		IsDiscordVoicePort(dstPort) || IsExcludedNonGameProcess(ownerExe) {
+		return ProtoNone, nil
+	}
+	end := len(pkt)
+	if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
+	}
+	payload := pkt[ihl+8 : end]
+	if len(payload) < 16 {
+		return ProtoNone, nil
+	}
+
+	// 1. RakNet OpenConnectionRequest1 (Roblox, Minecraft Bedrock, etc.)
+	if len(payload) >= 18 && payload[0] == 0x05 && bytes.Equal(payload[1:17], rakNetMagic) {
+		return ProtoRakNet, payload
+	}
+	// 2. DTLS ClientHello with cookie_len == 0 (stateless HelloVerifyRequest phase)
+	if len(payload) >= 61 && payload[0] == 0x16 && payload[1] == 0xFE && (payload[2] == 0xFD || payload[2] == 0xFF) && payload[13] == 0x01 {
+		sessLen := int(payload[59])
+		if 60+sessLen < len(payload) && payload[60+sessLen] == 0 {
+			return ProtoDTLS, payload
+		}
+	}
+	// 3. Unreal Engine StatelessConnectHandlerComponent initial handshake packet
+	if IsUnrealGameExe(ownerExe) && len(payload) >= 20 && len(payload) <= 128 {
+		return ProtoUnreal, payload
+	}
+	return ProtoNone, nil
+}
+
+// IsRobloxGameExe reports whether exeName belongs to the Roblox desktop/UWP client.
+func IsRobloxGameExe(exeName string) bool {
+	switch strings.ToLower(strings.TrimSpace(exeName)) {
+	case "robloxplayerbeta.exe", "windows10universal.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsRobloxUDMUXIP reports whether ip belongs to Roblox's AS22697 UDMUX edge prefix (128.116.0.0/16).
+func IsRobloxUDMUXIP(ip net.IP) bool {
+	v4 := ip.To4()
+	return v4 != nil && v4[0] == 128 && v4[1] == 116
+}
+
+// DetectRobloxRnaHandshake matches Roblox's modern RbxTransportRnaExp UDP join Packet #1
+// destined for Roblox UDMUX game servers (128.116.0.0/16:49152-65535), excluding legacy RakNet
+// (which is handled by DetectGameStatelessHandshake).
+func DetectRobloxRnaHandshake(pkt []byte, ownerExe string) (GameHandshakeProto, []byte) {
+	if !IsRobloxGameExe(ownerExe) || len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return ProtoNone, nil
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return ProtoNone, nil
+	}
+	dstIP := net.IPv4(pkt[16], pkt[17], pkt[18], pkt[19])
+	dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+	if !IsRobloxUDMUXIP(dstIP) || dstPort < 49152 {
+		return ProtoNone, nil
+	}
+	end := len(pkt)
+	if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
+	}
+	payload := pkt[ihl+8 : end]
+	if len(payload) < 16 {
+		return ProtoNone, nil
+	}
+	if len(payload) >= 18 && payload[0] == 0x05 && bytes.Equal(payload[1:17], rakNetMagic) {
+		return ProtoNone, nil
+	}
+	return ProtoRobloxRna, payload
+}
+
+// DetectActiveMatchQoSHandshake matches Fortnite/Unreal UDPQoS (:22222) probes ONLY when the caller
+// confirms an active ECMP-mapped game match already exists on the same destination server IP.
+func DetectActiveMatchQoSHandshake(pkt []byte, ownerExe string) (GameHandshakeProto, []byte) {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return ProtoNone, nil
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return ProtoNone, nil
+	}
+	dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
+	if dstPort != FortniteQoSPort || !IsUnrealGameExe(ownerExe) {
+		return ProtoNone, nil
+	}
+	end := len(pkt)
+	if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
+	}
+	payload := pkt[ihl+8 : end]
+	if len(payload) < 8 || len(payload) > 128 {
+		return ProtoNone, nil
+	}
+	return ProtoUnreal, payload
+}
+
+// ValidateGameStatelessReply strictly validates that replyPayload is a genuine stateless
+// handshake response matching proto and reqPayload (rejecting stateful ServerHello packets).
+func ValidateGameStatelessReply(proto GameHandshakeProto, reqPayload, replyPayload []byte) bool {
+	switch proto {
+	case ProtoRakNet:
+		return len(replyPayload) >= 17 && replyPayload[0] == 0x06 && bytes.Equal(replyPayload[1:17], rakNetMagic)
+	case ProtoSTUN:
+		return len(reqPayload) >= 20 && len(replyPayload) >= 20 &&
+			replyPayload[0] == 0x01 && replyPayload[1] == 0x01 &&
+			binary.BigEndian.Uint32(replyPayload[4:8]) == stunMagicCookie &&
+			bytes.Equal(replyPayload[8:20], reqPayload[8:20])
+	case ProtoDTLS:
+		// Accept ONLY stateless HelloVerifyRequest (handshake type 0x03), never stateful ServerHello (0x02).
+		return len(replyPayload) >= 14 && replyPayload[0] == 0x16 && replyPayload[1] == 0xFE && replyPayload[13] == 0x03
+	case ProtoUnreal:
+		return len(replyPayload) >= 8 && len(replyPayload) <= 256
+	default:
+		return false
+	}
+}
+
+// IsInboundQUICLongHeader reports whether a raw inbound IPv4+UDP packet carries a QUIC v1 Long Header
+// (first byte 0xC0..0xFF, version 0x00000001). Strictly disjoint from RTP/RTCP (0x80..0xBF),
+// DTLS (0x14..0x3F), TURN (0x40..0x4F), and STUN/Discord IP Discovery (0x00..0x01).
+func IsInboundQUICLongHeader(pkt []byte) bool {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return false
+	}
+	end := len(pkt)
+	if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
+	}
+	p := pkt[ihl+8 : end]
+	if len(p) < 6 {
+		return false
+	}
+	return (p[0]&0xC0) == 0xC0 && p[1] == 0x00 && p[2] == 0x00 && p[3] == 0x00 && p[4] == 0x01
 }
 
 // BuildDiscordNATInboundFilter constructs an ultra-narrow WinDivert 2.2 inbound filter

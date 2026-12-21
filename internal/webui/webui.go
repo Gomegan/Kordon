@@ -590,17 +590,20 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 	p := s.Manager.Profile()
 	if req.Action == "apply_strategy" {
 		sid := strings.TrimSpace(req.StrategyID)
-		if sid == "" || sid == "direct_none" {
+		cls := l3engine.ServiceClass(strings.ToLower(strings.TrimSpace(req.Class)))
+		if sid == "" || (sid == "direct_none" && cls != l3engine.ClassGames) {
 			http.Error(w, "invalid strategy", http.StatusBadRequest)
 			return
 		}
-		switch l3engine.ServiceClass(strings.ToLower(strings.TrimSpace(req.Class))) {
+		switch cls {
 		case l3engine.ClassYouTube:
 			p.YouTubeStrategy = sid
 		case l3engine.ClassDiscord:
 			p.DiscordStrategy = sid
 		case l3engine.ClassCloudflare:
 			p.CloudflareStrategy = sid
+		case l3engine.ClassGames:
+			p.GamesStrategy = sid
 		default:
 			p.GeneralStrategy = sid
 		}
@@ -955,8 +958,9 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 	}
 	fmt.Fprintf(&b, "CustomDomains=%d ExcludeDomains=%d QUICDropDomains=%d\n",
 		len(p.CustomDomains), len(p.ExcludeDomains), len(p.QUICDropDomains))
-	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms\n",
-		st.GameFilter.Running, st.GameFilter.BypassedServers, st.GameFilter.ECMPMappedFlows, st.GameFilter.ECMPBestRTTMs)
+	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms game_ecmp=%d (%dms)\n",
+		st.GameFilter.Running, st.GameFilter.BypassedServers, st.GameFilter.ECMPMappedFlows, st.GameFilter.ECMPBestRTTMs,
+		st.GameFilter.GameECMPMappedFlows, st.GameFilter.GameECMPBestRTTMs)
 	fmt.Fprintf(&b, "Conflicts=%v ActiveVPN=%q ActiveGame=%q\n", ac.Conflicts, ac.ActiveVPN, ac.ActiveGame)
 
 	if len(health) > 0 {
