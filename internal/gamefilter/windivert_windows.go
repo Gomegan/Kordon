@@ -568,7 +568,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// 2. Lock-free hot path for already-pinned Discord ECMP Smart-Port flows!
 		if ecmpMgr != nil {
 			if entry := ecmpMgr.LookupOutbound(key); entry != nil {
-				entry.lastSeen.Store(time.Now().UnixNano())
+				repunchAttempt, silentSec, shouldRepunch := entry.noteOutbound(time.Now().UnixNano())
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
 				if e.dscpWanted.Load() {
 					var dscp uint8
@@ -582,6 +582,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 					}
 				}
 				api.calcPacketChecksums(pkt, &addr)
+				if shouldRepunch {
+					e.injectDiscordFakes(api, curH, pkt, addr, discordBlob, quicBlob, 3)
+					log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — повторный пробой ТСПУ (#%d/%d)",
+						entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+				}
 				api.sendPacket(curH, pkt, &addr)
 				continue
 			}

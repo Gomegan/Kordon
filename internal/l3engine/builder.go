@@ -14,7 +14,7 @@ import (
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
 // meaningfully changes so saved profiles created by older versions automatically re-synthesize once.
-const CurrentSynthVersion = 11
+const CurrentSynthVersion = 12
 
 // Ephemeral source-port band reserved for Kordon's parallel zero-restart synthesis probe process.
 // Strictly below Windows' default dynamic ephemeral range (49152..65535).
@@ -132,12 +132,12 @@ func DefaultProfile() Profile {
 		GamesStrategy:      "direct_none",
 		GeneralStrategy:    "fake_ts_up",
 		FallbackStrategies: map[ServiceClass][]string{
-			ClassYouTube:    {"fake_sochi_disorder", "fake_clone_autottl", "fake_ts_sferum"},
+			ClassYouTube:    {"fake_sochi_disorder", "fakeddisorder_ts", "fake_seqack_disorder"},
 			ClassDiscord:    {"fake_ts_up", "fake_clone_md5", "fake_sochi_disorder"},
 			ClassCloudflare: {"fake_clone_autottl", "fake_ts_sferum", "fakeddisorder_ts"},
 			ClassGeneral:    {"fake_ts_up", "fake_clone_autottl", "fake_sochi_disorder"},
 		},
-		YouTubeWSMode:       "ws-disorder",
+		YouTubeWSMode:       "disabled",
 		DiscordVoiceMode:    "zero_ping",
 		GameFilterMode:      "handshake",
 		CoverageMode:        "all_foreign",
@@ -179,8 +179,14 @@ func LoadProfile(path string) Profile {
 			p.CloudflareStrategy = def.CloudflareStrategy
 		}
 	}
+	// Auto-migrate legacy saved profiles (v1..v11) off the old "ws-disorder" default to "disabled"
+	// so existing users immediately get fast EU GGC startup without --wf-tcp-empty=1;
+	// manual WS overrides saved on v12+ (or synthetic SynthVersion==0 profiles) are preserved.
+	if p.SynthVersion > 0 && p.SynthVersion < 12 && p.YouTubeWSMode == "ws-disorder" {
+		p.YouTubeWSMode = "disabled"
+	}
 	if p.YouTubeWSMode == "" {
-		p.YouTubeWSMode = "ws-disorder"
+		p.YouTubeWSMode = "disabled"
 	}
 	if p.DiscordVoiceMode == "" {
 		p.DiscordVoiceMode = "zero_ping"

@@ -455,14 +455,22 @@ func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
 		}
 	}
 
-	// Verify GooglevideoWS includes kordon_rstdrop (anti-RST) when brain is enabled,
-	// omits kordon_circular (single synthesized YouTubeStrategy), and excludes redirector.googlevideo.com
-	wsIdx := strings.Index(joined, "--name=GooglevideoWS")
-	if wsIdx < 0 {
-		t.Fatalf("missing GooglevideoWS block")
+	// Default profile (YouTubeWSMode=="disabled") must omit GooglevideoWS and --wf-tcp-empty=1
+	if strings.Contains(joined, "--name=GooglevideoWS") || strings.Contains(joined, "--wf-tcp-empty=1") {
+		t.Errorf("default disabled YouTubeWSMode must omit GooglevideoWS and --wf-tcp-empty=1")
 	}
-	wsEnd := strings.Index(joined[wsIdx:], "--new")
-	wsBlock := joined[wsIdx : wsIdx+wsEnd]
+
+	// Verify GooglevideoWS (when explicitly enabled) includes kordon_rstdrop (anti-RST) when brain is enabled,
+	// omits kordon_circular (single synthesized YouTubeStrategy), and excludes redirector.googlevideo.com
+	pWS := p
+	pWS.YouTubeWSMode = "ws-disorder"
+	wsJoined := strings.Join(BuildWinwsArgs(dir, pWS), " ")
+	wsIdx := strings.Index(wsJoined, "--name=GooglevideoWS")
+	if wsIdx < 0 {
+		t.Fatalf("missing GooglevideoWS block when YouTubeWSMode=ws-disorder")
+	}
+	wsEnd := strings.Index(wsJoined[wsIdx:], "--new")
+	wsBlock := wsJoined[wsIdx : wsIdx+wsEnd]
 	if !strings.Contains(wsBlock, "kordon_rstdrop") {
 		t.Errorf("GooglevideoWS must include kordon_rstdrop when brain is enabled: %s", wsBlock)
 	}
@@ -679,10 +687,24 @@ func TestZapret2v109WssizeFixerAndApplist(t *testing.T) {
 		t.Fatalf("EnsureUserLists: %v", err)
 	}
 
-	// Default profile: official wssize_fixer (scale=6 -> 4.19MB window), c.youtube.com coverage,
+	// Default profile: YouTubeWSMode is "disabled" (no GooglevideoWS, no --wf-tcp-empty=1, no --applist CPU overhead)
+	if p.YouTubeWSMode != "disabled" {
+		t.Fatalf("expected default YouTubeWSMode=disabled, got %q", p.YouTubeWSMode)
+	}
+	defArgs := BuildWinwsArgs(dir, p)
+	defJoined := strings.Join(defArgs, " ")
+	for _, forbid := range []string{"--name=GooglevideoWS", "--wf-tcp-empty=1", "--applist=", "--filter-applist="} {
+		if strings.Contains(defJoined, forbid) {
+			t.Errorf("default profile must not emit %q: %s", forbid, defJoined)
+		}
+	}
+
+	// Explicit ws-disorder mode: official wssize_fixer (scale=6 -> 4.19MB window), c.youtube.com coverage,
 	// redirector.googlevideo.com excluded to YouTubeTCP, synthesized YouTubeStrategy YTArgs fakes present,
-	// legacy wssize-compensate gone, ZERO applist overhead when ExcludeApps empty.
-	args := BuildWinwsArgs(dir, p)
+	// legacy wssize-compensate gone.
+	pWS := p
+	pWS.YouTubeWSMode = "ws-disorder"
+	args := BuildWinwsArgs(dir, pWS)
 	joined := strings.Join(args, " ")
 	for _, must := range []string{
 		"--hostlist-domains=googlevideo.com,c.youtube.com",
@@ -715,7 +737,7 @@ func TestZapret2v109WssizeFixerAndApplist(t *testing.T) {
 		t.Fatalf("NormalizeExcludeApps = %v, want %v", apps, wantApps)
 	}
 
-	// Non-empty ExcludeApps emits --applist and puts AppExcludeTCP/UDP BEFORE GooglevideoWS / DiscordTCPAndPhotos
+	// Non-empty ExcludeApps emits --applist and puts AppExcludeTCP/UDP BEFORE DiscordTCPAndPhotos (and GooglevideoWS when enabled)
 	pApps := p
 	pApps.ExcludeApps = []string{`C:\Steam\Steam.exe`, "qbittorrent"}
 	argsApps := BuildWinwsArgs(dir, pApps)
@@ -723,9 +745,18 @@ func TestZapret2v109WssizeFixerAndApplist(t *testing.T) {
 	if !strings.Contains(joinedApps, "--applist=kordon_excl:steam.exe,qbittorrent.exe") {
 		t.Errorf("missing normalized --applist flag: %s", joinedApps)
 	}
-	idxApp := strings.Index(joinedApps, "--name=AppExcludeTCP")
-	idxYT := strings.Index(joinedApps, "--name=GooglevideoWS")
-	idxDC := strings.Index(joinedApps, "--name=DiscordTCPAndPhotos")
+	idxAppDef := strings.Index(joinedApps, "--name=AppExcludeTCP")
+	idxDCDef := strings.Index(joinedApps, "--name=DiscordTCPAndPhotos")
+	if idxAppDef < 0 || idxDCDef < 0 || idxAppDef >= idxDCDef {
+		t.Errorf("AppExcludeTCP must precede DiscordTCPAndPhotos when WS disabled (app=%d dc=%d)", idxAppDef, idxDCDef)
+	}
+
+	pAppsWS := pWS
+	pAppsWS.ExcludeApps = pApps.ExcludeApps
+	joinedAppsWS := strings.Join(BuildWinwsArgs(dir, pAppsWS), " ")
+	idxApp := strings.Index(joinedAppsWS, "--name=AppExcludeTCP")
+	idxYT := strings.Index(joinedAppsWS, "--name=GooglevideoWS")
+	idxDC := strings.Index(joinedAppsWS, "--name=DiscordTCPAndPhotos")
 	if idxApp < 0 || idxYT < 0 || idxDC < 0 || idxApp >= idxYT || idxApp >= idxDC {
 		t.Errorf("AppExcludeTCP must precede GooglevideoWS and DiscordTCPAndPhotos (app=%d yt=%d dc=%d)", idxApp, idxYT, idxDC)
 	}
@@ -913,8 +944,8 @@ func TestEpicGamesAndP0P1ProfileRouterISPExcludes(t *testing.T) {
 }
 
 func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
-	if CurrentSynthVersion != 11 {
-		t.Fatalf("expected CurrentSynthVersion == 11 to auto-upgrade old profiles with hop-independent YouTube GGC tie-break, got %d", CurrentSynthVersion)
+	if CurrentSynthVersion != 12 {
+		t.Fatalf("expected CurrentSynthVersion == 12 to auto-upgrade old profiles to disabled YouTubeWS & clean EU GGC tie-break, got %d", CurrentSynthVersion)
 	}
 
 	// 1. Default GamesStrategy=direct_none: roblox.com & rbxcdn.com MUST be in kordon-ru-exclude.txt
@@ -1121,6 +1152,7 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	tied := []ClassScore{
 		{StrategyID: "fake_clone_autottl", Passed: 6, Total: 6, AvgLatencyMs: 291},
+		{StrategyID: "fake_ts_up", Passed: 6, Total: 6, AvgLatencyMs: 310},
 		{StrategyID: "fake_autottl_disorder", Passed: 6, Total: 6, AvgLatencyMs: 427},
 		{StrategyID: "fake_badsum_disorder", Passed: 6, Total: 6, AvgLatencyMs: 437},
 		{StrategyID: "fake_clone_md5", Passed: 6, Total: 6, AvgLatencyMs: 446},
@@ -1151,5 +1183,23 @@ func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	gotHigher := pickTopForClass(ClassYouTube, higherPass, "fake_ts_up", 2)
 	if len(gotHigher) == 0 || gotHigher[0] != "fake_clone_autottl" {
 		t.Fatalf("expected strictly higher Passed (fake_clone_autottl 6/6) to win #1, got %v", gotHigher)
+	}
+
+	// Verify LoadProfile auto-migrates legacy v1..v11 "ws-disorder" -> "disabled",
+	// while preserving an explicit "ws-disorder" override saved at v12+.
+	tmpDir := t.TempDir()
+	oldPath := filepath.Join(tmpDir, "old.json")
+	if err := os.WriteFile(oldPath, []byte(`{"synth_version":11,"youtube_ws_mode":"ws-disorder"}`), 0o644); err != nil {
+		t.Fatalf("write old profile: %v", err)
+	}
+	if loaded := LoadProfile(oldPath); loaded.YouTubeWSMode != "disabled" {
+		t.Fatalf("expected v11 ws-disorder profile to migrate to disabled, got %q", loaded.YouTubeWSMode)
+	}
+	newPath := filepath.Join(tmpDir, "new.json")
+	if err := os.WriteFile(newPath, []byte(`{"synth_version":12,"youtube_ws_mode":"ws-disorder"}`), 0o644); err != nil {
+		t.Fatalf("write new profile: %v", err)
+	}
+	if loaded := LoadProfile(newPath); loaded.YouTubeWSMode != "ws-disorder" {
+		t.Fatalf("expected v12 explicit ws-disorder profile to stay ws-disorder, got %q", loaded.YouTubeWSMode)
 	}
 }

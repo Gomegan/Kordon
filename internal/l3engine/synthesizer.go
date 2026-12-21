@@ -605,15 +605,14 @@ func isCleanCFStrategy(id string) bool {
 }
 
 // isHopIndependentYTStrategy reports whether a YouTube strategy relies on hop-count-independent
-// TCP-level fooling (tcp_ts / tcp_seq+ack) rather than fragile AutoTTL, badsum, TCP MD5,
-// SYN payload, or fakeless splits. Remote EU GGC nodes (e.g. 74.125.*) often have asymmetric
-// hop counts where ip_autottl/badsum/tcp_md5 pass local GFE health targets (6/6) yet time out
-// on video streams, whereas TCP TS/SeqAck strategies pass reliably.
+// TCP-level fooling (negative tcp_seq+ack / tcp_ts=-600000) rather than fragile AutoTTL, badsum,
+// TCP MD5, SYN payload, fakeless splits, or fake_ts_up (tcp_seq=+1000 + tcp_ts_up + seqovl=600,
+// which triggers 4s handshake stalls on remote EU GGC nodes like 74.125.* and 173.194.*).
+// All deprioritized strategies can still win #1 whenever their Passed score is strictly higher.
 func isHopIndependentYTStrategy(id string) bool {
 	switch id {
 	case "fake_ts_sferum",
 		"fake_seqack_disorder",
-		"fake_ts_up",
 		"fake_sochi_disorder",
 		"fakedsplit_clean",
 		"fakeddisorder_ts":

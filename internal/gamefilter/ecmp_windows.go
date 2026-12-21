@@ -32,6 +32,9 @@ const (
 	ecmpStandbyTTL                  = 2 * time.Minute
 	ecmpStandbyRefreshAge           = 60 * time.Second
 	ecmpFallbackCooldown            = 3 * time.Minute
+	discordInboundSilenceThreshold  = 5 * time.Second
+	discordRepunchCooldown          = 10 * time.Second
+	discordRepunchMaxAttempts       = 3
 	probeKindNone             uint8 = 0
 	probeKindDiscord          uint8 = 1
 	probeKindGame             uint8 = 2
@@ -55,14 +58,64 @@ type natInKey struct {
 }
 
 type activeNATEntry struct {
-	flow        FlowTuple
-	mappedPort  uint16
-	reserveConn *net.UDPConn
-	probeRTTMs  int64
-	isGame      bool
-	isQoS       bool
-	createdAt   time.Time
-	lastSeen    atomic.Int64 // UnixNano
+	flow         FlowTuple
+	mappedPort   uint16
+	reserveConn  *net.UDPConn
+	probeRTTMs   int64
+	isGame       bool
+	isQoS        bool
+	createdAt    time.Time
+	lastSeen     atomic.Int64  // UnixNano
+	lastOutSeen  atomic.Int64  // UnixNano of last outbound packet
+	lastInSeen   atomic.Int64  // UnixNano of last inbound packet (0 until first server reply)
+	lastRepunch  atomic.Int64  // UnixNano of last mid-call TSPU recovery re-punch
+	repunchCount atomic.Uint32 // consecutive recovery attempts since last inbound packet
+}
+
+// noteOutbound records an outbound packet timestamp and decides (lock-free) whether an active
+// Discord Voice/Stream NAT mapping needs a mid-call TSPU recovery fake burst due to >=5s of
+// inbound UDP silence while outbound packets continue flowing.
+func (e *activeNATEntry) noteOutbound(nowNS int64) (attempt uint32, silentSec int64, shouldRepunch bool) {
+	e.lastSeen.Store(nowNS)
+	e.lastOutSeen.Store(nowNS)
+	if e.isGame {
+		return 0, 0, false
+	}
+	inNS := e.lastInSeen.Load()
+	if inNS <= 0 {
+		return 0, 0, false
+	}
+	silentNS := nowNS - inNS
+	if silentNS < int64(discordInboundSilenceThreshold) {
+		return 0, 0, false
+	}
+	if e.repunchCount.Load() >= discordRepunchMaxAttempts {
+		return 0, 0, false
+	}
+	prevRP := e.lastRepunch.Load()
+	if prevRP > 0 && nowNS-prevRP < int64(discordRepunchCooldown) {
+		return 0, 0, false
+	}
+	if !e.lastRepunch.CompareAndSwap(prevRP, nowNS) {
+		return 0, 0, false
+	}
+	attempt = e.repunchCount.Add(1)
+	if attempt > discordRepunchMaxAttempts {
+		return 0, 0, false
+	}
+	return attempt, silentNS / int64(time.Second), true
+}
+
+// noteInbound records an inbound packet timestamp and clears any active recovery counter,
+// returning (true, previousAttempts) when a stalled Discord mapping resumes receiving UDP.
+func (e *activeNATEntry) noteInbound(nowNS int64) (recovered bool, attempts uint32) {
+	e.lastSeen.Store(nowNS)
+	e.lastInSeen.Store(nowNS)
+	if prev := e.repunchCount.Swap(0); prev > 0 {
+		e.lastRepunch.Store(0)
+		return true, prev
+	}
+	return false, 0
 }
 
 type standbyPort struct {
@@ -1987,7 +2040,10 @@ func (m *ecmpManager) handleInboundPacket(pkt []byte, addr *wdAddress, sendFn fu
 			if !entry.isGame && (IsKordonProbeDiscoveryResponse(pkt) || IsInboundQUICLongHeader(pkt)) {
 				return
 			}
-			entry.lastSeen.Store(time.Now().UnixNano())
+			if recovered, attempts := entry.noteInbound(time.Now().UnixNano()); recovered && !entry.isGame {
+				log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP восстановились после повторного пробоя #%d",
+					entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, attempts)
+			}
 			RewriteUDPDstPort(pkt, entry.flow.SrcPort)
 			if m.api != nil {
 				m.api.calcPacketChecksums(pkt, addr)

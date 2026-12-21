@@ -662,3 +662,70 @@ func TestDSCPProbeEndToEndAgainstMockSTUN(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscordInboundSilenceAutoRepunchAndRecovery(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC).UnixNano()
+	entry := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: 54000, DstIP: "104.29.136.175", DstPort: 19340},
+		mappedPort: 58753,
+	}
+
+	// 1. Before any inbound packet (lastInSeen == 0), outbound must never trigger re-punch.
+	if _, _, ok := entry.noteOutbound(t0 + int64(30*time.Second)); ok {
+		t.Fatalf("expected no repunch before first inbound packet")
+	}
+
+	// 2. Healthy bidirectional flow (<5s since last inbound) must never trigger re-punch.
+	if rec, att := entry.noteInbound(t0); rec || att != 0 {
+		t.Fatalf("expected initial inbound not to report recovery, got (%v, %d)", rec, att)
+	}
+	if _, _, ok := entry.noteOutbound(t0 + int64(4900*time.Millisecond)); ok {
+		t.Fatalf("expected no repunch below 5s silence threshold")
+	}
+
+	// 3. >=5s inbound silence triggers attempt #1, enforces 10s cooldown, #2 at +10s, #3 at +20s, caps at 3.
+	t5 := t0 + int64(5*time.Second)
+	att, sil, ok := entry.noteOutbound(t5)
+	if !ok || att != 1 || sil != 5 {
+		t.Fatalf("expected attempt #1 at 5s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	}
+	if _, _, ok := entry.noteOutbound(t5 + int64(9*time.Second)); ok {
+		t.Fatalf("expected 10s cooldown to block retry at +9s")
+	}
+	att, sil, ok = entry.noteOutbound(t5 + int64(10*time.Second))
+	if !ok || att != 2 || sil != 15 {
+		t.Fatalf("expected attempt #2 at 15s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	}
+	att, sil, ok = entry.noteOutbound(t5 + int64(20*time.Second))
+	if !ok || att != 3 || sil != 25 {
+		t.Fatalf("expected attempt #3 at 25s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	}
+	if _, _, ok := entry.noteOutbound(t5 + int64(35*time.Second)); ok {
+		t.Fatalf("expected repunch cap at %d attempts", discordRepunchMaxAttempts)
+	}
+
+	// 4. Inbound recovery returns (true, 3) and resets state so a future stall triggers #1 again.
+	tRec := t5 + int64(36*time.Second)
+	if rec, prev := entry.noteInbound(tRec); !rec || prev != 3 {
+		t.Fatalf("expected recovery (true, 3), got (%v, %d)", rec, prev)
+	}
+	tRec2 := tRec + int64(100*time.Millisecond)
+	if rec, prev := entry.noteInbound(tRec2); rec || prev != 0 {
+		t.Fatalf("expected subsequent inbound not to re-report recovery, got (%v, %d)", rec, prev)
+	}
+	att, sil, ok = entry.noteOutbound(tRec2 + int64(6*time.Second))
+	if !ok || att != 1 || sil != 6 {
+		t.Fatalf("expected attempt #1 after reset on new 6s stall, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	}
+
+	// 5. Game entries (isGame == true) must never trigger Discord recovery re-punch.
+	gameEntry := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: 55000, DstIP: "128.116.5.33", DstPort: 53132},
+		mappedPort: 43010,
+		isGame:     true,
+	}
+	gameEntry.noteInbound(t0)
+	if _, _, ok := gameEntry.noteOutbound(t0 + int64(60*time.Second)); ok {
+		t.Fatalf("expected game NAT entry never to trigger Discord repunch")
+	}
+}
