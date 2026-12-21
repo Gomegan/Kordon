@@ -10,13 +10,16 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -711,11 +714,11 @@ func TestH2PostPacketRetriesOnceOnStaleReusedConn(t *testing.T) {
 	}
 	// Request #1 warms the keep-alive connection.
 	host := strings.TrimPrefix(srv.URL, "https://")
-	if got, _, err := h2c.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, nil, nil); err != nil || len(got) != 4 {
+	if got, _, err := h2c.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, nil, nil, nil); err != nil || len(got) != 4 {
 		t.Fatalf("warm postPacket failed: err=%v len=%d", err, len(got))
 	}
 	// Request #2 reuses the warm connection, gets abruptly closed by server, and MUST transparently retry once!
-	if got, _, err := h2c.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, -1, nil, nil); err != nil || len(got) != 4 {
+	if got, _, err := h2c.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, -1, nil, nil, nil); err != nil || len(got) != 4 {
 		t.Fatalf("expected transparent 1-retry on stale reused conn to succeed: err=%v len=%d", err, len(got))
 	}
 	if reqCount.Load() != 3 {
@@ -855,11 +858,11 @@ func TestH2PostPacketStaleRetrySwitchesSlot(t *testing.T) {
 	}
 	host := strings.TrimPrefix(srv.URL, "https://")
 	// Warm slot 0
-	if _, idx, err := h.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, nil, nil); err != nil || idx != 0 {
+	if _, idx, err := h.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, nil, nil, nil); err != nil || idx != 0 {
 		t.Fatalf("warm request expected slot 0, got idx=%d err=%v", idx, err)
 	}
 	// Request #2 hits dropped reused socket on slot 0 and MUST retry cleanly on slot 1!
-	got, usedIdx, err := h.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, -1, nil, nil)
+	got, usedIdx, err := h.postPacket(context.Background(), host, []byte{5, 6, 7, 8}, -1, nil, nil, nil)
 	if err != nil || len(got) != 4 || usedIdx != 1 {
 		t.Fatalf("expected stale-socket retry to switch to slot 1, got usedIdx=%d len=%d err=%v", usedIdx, len(got), err)
 	}
@@ -983,5 +986,396 @@ func TestH2ThroughputAwarePickSlotAndRotation(t *testing.T) {
 	if hSolo.rotations.Load() != 1 || sSolo.ewmaKBps.Load() != 0 || sSolo.resetSeq.Load() != 1 {
 		t.Fatalf("expected solo severe throttling (<450 KB/s) rotation after 30s, rotations=%d kbps=%d resetSeq=%d",
 			hSolo.rotations.Load(), sSolo.ewmaKBps.Load(), sSolo.resetSeq.Load())
+	}
+}
+
+func TestDialFastestTCPPicksWinnerAndClosesLosers(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		t.Fatalf("split host port: %v", err)
+	}
+
+	var accepted atomic.Int32
+	var acceptWG sync.WaitGroup
+	acceptWG.Add(1)
+	go func() {
+		defer acceptWG.Done()
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			accepted.Add(1)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4)
+				if _, rerr := io.ReadFull(conn, buf); rerr == nil {
+					_, _ = conn.Write(buf)
+				}
+			}(c)
+		}
+	}()
+
+	// 1. Loopback host automatically uses single-attempt fast path.
+	c1, err := dialFastestTCP(context.Background(), nil, "", "127.0.0.1", port, 6, 0, time.Second, 64*1024)
+	if err != nil {
+		_ = ln.Close()
+		acceptWG.Wait()
+		t.Fatalf("loopback single dial failed: %v", err)
+	}
+	_ = c1.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c1.Write([]byte("PING")); err != nil {
+		_ = c1.Close()
+		_ = ln.Close()
+		acceptWG.Wait()
+		t.Fatalf("write c1: %v", err)
+	}
+	var echo [4]byte
+	if _, err := io.ReadFull(c1, echo[:]); err != nil || string(echo[:]) != "PING" {
+		_ = c1.Close()
+		_ = ln.Close()
+		acceptWG.Wait()
+		t.Fatalf("echo c1 failed: got=%q err=%v", string(echo[:]), err)
+	}
+	_ = c1.Close()
+
+	// 2. Passing forceIP exercises the full multi-way parallel race, cancellation & loser cleanup.
+	c2, err := dialFastestTCP(context.Background(), nil, "127.0.0.1", "cf.example", port, 4, 0, time.Second, 64*1024)
+	if err != nil {
+		_ = ln.Close()
+		acceptWG.Wait()
+		t.Fatalf("parallel race dial failed: %v", err)
+	}
+	_ = c2.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c2.Write([]byte("RACE")); err != nil {
+		_ = c2.Close()
+		_ = ln.Close()
+		acceptWG.Wait()
+		t.Fatalf("write c2: %v", err)
+	}
+	if _, err := io.ReadFull(c2, echo[:]); err != nil || string(echo[:]) != "RACE" {
+		_ = c2.Close()
+		_ = ln.Close()
+		acceptWG.Wait()
+		t.Fatalf("echo c2 failed: got=%q err=%v", string(echo[:]), err)
+	}
+	_ = c2.Close()
+
+	_ = ln.Close()
+	acceptWG.Wait()
+	if accepted.Load() < 2 {
+		t.Fatalf("expected >= 2 accepted connections, got %d", accepted.Load())
+	}
+
+	// 3. Closed port returns error cleanly across parallel race.
+	if c3, err := dialFastestTCP(context.Background(), nil, "127.0.0.1", "cf.example", port, 3, 0, 500*time.Millisecond, 0); err == nil {
+		_ = c3.Close()
+		t.Fatalf("expected dial error on closed port")
+	}
+}
+
+func TestH2FreshDialErrorRetriesOnDifferentSlot(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte{0x11, 0x22, 0x33, 0x44})
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	var s0Hits atomic.Int32
+	s0 := &h2TransportSlot{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				s0Hits.Add(1)
+				return nil, errors.New("dial tcp4: i/o timeout")
+			}),
+		},
+	}
+	s0.ewmaMs.Store(50) // force slot 0 first
+
+	s1Tr := srv.Client().Transport.(*http.Transport).Clone()
+	s1 := &h2TransportSlot{client: &http.Client{Transport: s1Tr}}
+	s1.ewmaMs.Store(100)
+
+	h := &h2MediaClient{
+		client: s0.client,
+		slots:  []*h2TransportSlot{s0, s1},
+		timing: defaultH2Timing(),
+	}
+
+	var slotMu sync.Mutex
+	var slotEvents []int
+	host := strings.TrimPrefix(srv.URL, "https://")
+	got, usedIdx, err := h.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, func(idx int) {
+		slotMu.Lock()
+		slotEvents = append(slotEvents, idx)
+		slotMu.Unlock()
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("expected fresh dial error to retry on slot 1, got err=%v", err)
+	}
+	if usedIdx != 1 || !bytes.Equal(got, []byte{0x11, 0x22, 0x33, 0x44}) {
+		t.Fatalf("unexpected retry result: usedIdx=%d len=%d", usedIdx, len(got))
+	}
+	if s0Hits.Load() != 1 || s0.consecErrs.Load() != 1 || s0.resetSeq.Load() != 1 {
+		t.Fatalf("expected slot 0 failure recorded (hits=%d errs=%d resetSeq=%d)", s0Hits.Load(), s0.consecErrs.Load(), s0.resetSeq.Load())
+	}
+	if s0.inflight.Load() != 0 || s1.inflight.Load() != 0 {
+		t.Fatalf("inflight accounting leaked: s0=%d s1=%d", s0.inflight.Load(), s1.inflight.Load())
+	}
+	if len(slotEvents) != 2 || slotEvents[0] != 0 || slotEvents[1] != 1 {
+		t.Fatalf("expected onSlot sequence [0 1], got %v", slotEvents)
+	}
+}
+
+func startMultiSlotMockH2MediaBridge(t *testing.T, timing h2TimingConfig, s0, s1 *h2TransportSlot, host string) (net.Conn, *Bridge, cipher.Stream, cipher.Stream, func()) {
+	t.Helper()
+	br := New(nil)
+	br.h2.client = s0.client
+	br.h2.slots = []*h2TransportSlot{s0, s1}
+	br.h2.timing = timing
+
+	sec16, _, _ := ParseSecret(GenerateSecret())
+	wireInit, cltEnc, cltDec := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, -2)
+	parsed, ok := parseClientHandshake(wireInit, sec16)
+	if !ok {
+		t.Fatalf("parseClientHandshake failed")
+	}
+	relayInit, err := generateRelayInit(parsed.ProtoTag, -2)
+	if err != nil {
+		t.Fatalf("generateRelayInit: %v", err)
+	}
+	cctx, err := buildCryptoCtx(parsed.ClientPreIV, sec16, relayInit)
+	if err != nil {
+		t.Fatalf("buildCryptoCtx: %v", err)
+	}
+
+	clientSide, bridgeSide := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		br.bridgeH2Media(ctx, bridgeSide, host, "mock.test", cctx, parsed.ProtoTagUint)
+	}()
+
+	cleanup := func() {
+		cancel()
+		_ = clientSide.Close()
+		_ = bridgeSide.Close()
+		<-done
+	}
+	return clientSide, br, cltEnc, cltDec, cleanup
+}
+
+func TestH2InFlightSlotIdxAssignedAndAvoidedByHedge(t *testing.T) {
+	chunk := makeEncryptedMTProtoPacket(0x1234567890ABCDEF, 0x07, 32768)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(chunk)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	var s0Hits, s1Hits atomic.Int32
+	s0Tr := srv.Client().Transport.(*http.Transport).Clone()
+	s0 := &h2TransportSlot{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				s0Hits.Add(1)
+				// Ensure WroteRequest already ran so original is genuinely in-flight on slot 0.
+				if tr := httptrace.ContextClientTrace(req.Context()); tr != nil && tr.WroteRequest != nil {
+					tr.WroteRequest(httptrace.WroteRequestInfo{})
+				}
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}),
+		},
+	}
+	s0.ewmaMs.Store(50)
+	_ = s0Tr
+
+	s1Tr := srv.Client().Transport.(*http.Transport).Clone()
+	s1 := &h2TransportSlot{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				s1Hits.Add(1)
+				return s1Tr.RoundTrip(req)
+			}),
+		},
+	}
+	s1.ewmaMs.Store(100)
+
+	timing := h2TimingConfig{
+		requestTimeout:     5 * time.Second,
+		bodyStallTimeout:   2 * time.Second,
+		replayIdleWait:     80 * time.Millisecond,
+		replayOverdue:      100 * time.Millisecond,
+		replayCheckTick:    20 * time.Millisecond,
+		replayMaxAge:       5 * time.Second,
+		replaySlotRotate:   500 * time.Millisecond,
+		replayRetryBackoff: 150 * time.Millisecond,
+	}
+
+	host := strings.TrimPrefix(srv.URL, "https://")
+	client, br, enc, dec, cleanup := startMultiSlotMockH2MediaBridge(t, timing, s0, s1, host)
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	start := time.Now()
+	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x1234567890ABCDEF, 0x11, 32))
+	got := readPaddedReply(t, client, dec)
+	elapsed := time.Since(start)
+	cleanup()
+
+	if !bytes.Equal(got, chunk) {
+		t.Fatalf("expected 32KB hedge reply from slot 1, got len=%d want=%d", len(got), len(chunk))
+	}
+	if s0Hits.Load() != 1 || s1Hits.Load() < 1 || br.h2.replays.Load() < 1 {
+		t.Fatalf("expected hedge to avoid stalled slot 0 (s0=%d s1=%d replays=%d)", s0Hits.Load(), s1Hits.Load(), br.h2.replays.Load())
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected fast overdue hedge on slot 1, took %dms", elapsed.Milliseconds())
+	}
+}
+
+func TestH2OverdueHedgeFiresBeforeWroteRequest(t *testing.T) {
+	chunk := makeEncryptedMTProtoPacket(0x0FEDCBA987654321, 0x05, 32768)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(chunk)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	var s0Hits, s1Hits atomic.Int32
+	s0 := &h2TransportSlot{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				s0Hits.Add(1)
+				// Intentionally do NOT invoke WroteRequest (simulating stalled TCP SYN / TLS handshake).
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}),
+		},
+	}
+	s0.ewmaMs.Store(50)
+
+	s1Tr := srv.Client().Transport.(*http.Transport).Clone()
+	s1 := &h2TransportSlot{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				s1Hits.Add(1)
+				return s1Tr.RoundTrip(req)
+			}),
+		},
+	}
+	s1.ewmaMs.Store(100)
+
+	timing := h2TimingConfig{
+		requestTimeout:     5 * time.Second,
+		bodyStallTimeout:   2 * time.Second,
+		replayIdleWait:     80 * time.Millisecond,
+		replayOverdue:      100 * time.Millisecond,
+		replayCheckTick:    20 * time.Millisecond,
+		replayMaxAge:       5 * time.Second,
+		replaySlotRotate:   500 * time.Millisecond,
+		replayRetryBackoff: 150 * time.Millisecond,
+	}
+
+	host := strings.TrimPrefix(srv.URL, "https://")
+	client, br, enc, dec, cleanup := startMultiSlotMockH2MediaBridge(t, timing, s0, s1, host)
+	_ = client.SetDeadline(time.Now().Add(4 * time.Second))
+
+	start := time.Now()
+	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x0FEDCBA987654321, 0x22, 32))
+	got := readPaddedReply(t, client, dec)
+	elapsed := time.Since(start)
+	cleanup()
+
+	if !bytes.Equal(got, chunk) {
+		t.Fatalf("expected 32KB pre-send hedge reply, got len=%d want=%d", len(got), len(chunk))
+	}
+	if s0Hits.Load() != 1 || s1Hits.Load() < 1 || br.h2.replays.Load() < 1 {
+		t.Fatalf("expected pre-send overdue hedge via startedAt (s0=%d s1=%d replays=%d)", s0Hits.Load(), s1Hits.Load(), br.h2.replays.Load())
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("expected pre-send overdue hedge to fire quickly, took %dms", elapsed.Milliseconds())
+	}
+}
+
+func TestH2MidBodyStallAbortsAndRetriesOnBackupSlot(t *testing.T) {
+	want := makeEncryptedMTProtoPacket(0x7766554433221100, 0x0A, 32768)
+	var hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(want[:4096])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write(want)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	s0 := &h2TransportSlot{client: &http.Client{Transport: srv.Client().Transport.(*http.Transport).Clone()}}
+	s0.ewmaMs.Store(50)
+	s1 := &h2TransportSlot{client: &http.Client{Transport: srv.Client().Transport.(*http.Transport).Clone()}}
+	s1.ewmaMs.Store(100)
+
+	timing := defaultH2Timing()
+	timing.requestTimeout = 5 * time.Second
+	timing.bodyStallTimeout = 150 * time.Millisecond
+
+	h := &h2MediaClient{
+		client: s0.client,
+		slots:  []*h2TransportSlot{s0, s1},
+		timing: timing,
+	}
+
+	var slotMu sync.Mutex
+	var slotEvents []int
+	start := time.Now()
+	host := strings.TrimPrefix(srv.URL, "https://")
+	got, usedIdx, err := h.postPacket(context.Background(), host, []byte{1, 2, 3, 4}, -1, func(idx int) {
+		slotMu.Lock()
+		slotEvents = append(slotEvents, idx)
+		slotMu.Unlock()
+	}, nil, nil)
+	elapsed := time.Since(start)
+
+	if err != nil {
+		t.Fatalf("expected stalled body read to abort and retry on slot 1, got err=%v", err)
+	}
+	if !bytes.Equal(got, want) || usedIdx != 1 {
+		t.Fatalf("unexpected mid-body retry result: usedIdx=%d len=%d want=%d", usedIdx, len(got), len(want))
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected mid-body stall abort in ~150ms, took %dms", elapsed.Milliseconds())
+	}
+	if s0.consecErrs.Load() != 1 || s0.resetSeq.Load() != 1 {
+		t.Fatalf("expected stalled slot 0 penalized (errs=%d resetSeq=%d)", s0.consecErrs.Load(), s0.resetSeq.Load())
+	}
+	if s0.inflight.Load() != 0 || s1.inflight.Load() != 0 {
+		t.Fatalf("inflight accounting leaked: s0=%d s1=%d", s0.inflight.Load(), s1.inflight.Load())
+	}
+	if len(slotEvents) != 2 || slotEvents[0] != 0 || slotEvents[1] != 1 {
+		t.Fatalf("expected onSlot sequence [0 1], got %v", slotEvents)
 	}
 }

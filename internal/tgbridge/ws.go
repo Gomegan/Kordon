@@ -66,29 +66,17 @@ func dialWebSocketTarget(ctx context.Context, resolver *dns.Resolver, forceIP, h
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Resolve via Kordon's DoH resolver when available so ISP DNS poisoning never hijacks CF domains
-	dialAddr := net.JoinHostPort(host, port)
+	attempts := wsTCPDialRace
 	if forceIP != "" {
-		dialAddr = net.JoinHostPort(forceIP, port)
-	} else if resolver != nil && net.ParseIP(host) == nil {
-		if res, err := resolver.Resolve(dialCtx, host, false); err == nil && len(res.IPs) > 0 {
-			for _, ip := range res.IPs {
-				if v4 := ip.To4(); v4 != nil {
-					dialAddr = net.JoinHostPort(v4.String(), port)
-					break
-				}
-			}
-		}
+		attempts = 1 // preserve single clean dial for direct 149.154.167.220 SNI fronting
 	}
-
-	raw, err := (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp4", dialAddr)
+	tcpTimeout := timeout
+	if attempts > 1 && tcpTimeout > 3500*time.Millisecond {
+		tcpTimeout = 3500 * time.Millisecond
+	}
+	raw, err := dialFastestTCP(dialCtx, resolver, forceIP, host, port, attempts, 0, tcpTimeout, 1024*1024)
 	if err != nil {
 		return nil, err
-	}
-	if tc, ok := raw.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(1024 * 1024)
-		_ = tc.SetWriteBuffer(1024 * 1024)
 	}
 
 	var conn net.Conn = raw

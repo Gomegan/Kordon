@@ -38,6 +38,7 @@ const (
 	h2PreflightCacheTTL = 5 * time.Minute
 	h2CooldownDuration  = 30 * time.Second
 	h2RequestTimeout    = 65 * time.Second
+	h2BodyStallTimeout  = 6 * time.Second
 
 	h2ReplayHistoryMax   = 16
 	h2ReplayHistoryBytes = 64 * 1024
@@ -47,6 +48,7 @@ const (
 
 type h2TimingConfig struct {
 	requestTimeout     time.Duration
+	bodyStallTimeout   time.Duration
 	replayIdleWait     time.Duration
 	replayOverdue      time.Duration
 	replayCheckTick    time.Duration
@@ -58,8 +60,9 @@ type h2TimingConfig struct {
 func defaultH2Timing() h2TimingConfig {
 	return h2TimingConfig{
 		requestTimeout:     h2RequestTimeout,
+		bodyStallTimeout:   h2BodyStallTimeout,
 		replayIdleWait:     650 * time.Millisecond,
-		replayOverdue:      1800 * time.Millisecond,
+		replayOverdue:      1500 * time.Millisecond,
 		replayCheckTick:    250 * time.Millisecond,
 		replayMaxAge:       30 * time.Second,
 		replaySlotRotate:   30 * time.Second,
@@ -215,47 +218,28 @@ type h2MediaClient struct {
 }
 
 func newH2Transport(resolver *dns.Resolver, slotIdx int, resetSeq *atomic.Uint64) *http.Transport {
-	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	return &http.Transport{
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        16,
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     50 * time.Second, // strictly below Cloudflare's 100s idle drop
-		TLSHandshakeTimeout: 5 * time.Second,
+		TLSHandshakeTimeout: h2TLSHandshakeTimeout,
 		TLSClientConfig:     tgBridgeTLSConfig("", []string{"h2", "http/1.1"}),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
-				return dialer.DialContext(ctx, "tcp4", addr)
-			}
-			dialTarget := addr
-			if resolver != nil && net.ParseIP(host) == nil {
-				if res, rerr := resolver.Resolve(ctx, host, false); rerr == nil && len(res.IPs) > 0 {
-					var v4s []net.IP
-					for _, ip := range res.IPs {
-						if v4 := ip.To4(); v4 != nil {
-							v4s = append(v4s, v4)
-						}
-					}
-					if len(v4s) > 0 {
-						seq := uint64(0)
-						if resetSeq != nil {
-							seq = resetSeq.Load()
-						}
-						idx := (slotIdx + int(seq)) % len(v4s)
-						dialTarget = net.JoinHostPort(v4s[idx].String(), port)
-					}
+				dialer := &net.Dialer{Timeout: h2TCPDialTimeout, KeepAlive: 30 * time.Second}
+				conn, derr := dialer.DialContext(ctx, "tcp4", addr)
+				if derr == nil {
+					tuneTCPSocket(conn, h2SocketBufferBytes)
 				}
+				return conn, derr
 			}
-			conn, err := dialer.DialContext(ctx, "tcp4", dialTarget)
-			if err == nil {
-				if tc, ok := conn.(*net.TCPConn); ok {
-					_ = tc.SetNoDelay(true)
-					_ = tc.SetReadBuffer(h2SocketBufferBytes)
-					_ = tc.SetWriteBuffer(h2SocketBufferBytes)
-				}
+			seq := uint64(0)
+			if resetSeq != nil {
+				seq = resetSeq.Load()
 			}
-			return conn, err
+			return dialFastestTCP(ctx, resolver, "", host, port, h2TCPDialRace, slotIdx+int(seq), h2TCPDialTimeout, h2SocketBufferBytes)
 		},
 	}
 }
@@ -331,12 +315,12 @@ func (h *h2MediaClient) maybeRotateSlowSlot(idx int, slot *h2TransportSlot) {
 	needRotate := false
 	cooldown := 15 * time.Second
 
-	if slot.ewmaMs.Load() > 1400 {
+	if slot.ewmaMs.Load() > 700 {
 		for i, other := range h.slots {
 			if i == idx || other == nil {
 				continue
 			}
-			if ewma := other.ewmaMs.Load(); ewma > 0 && ewma < 400 {
+			if ewma := other.ewmaMs.Load(); ewma > 0 && ewma < 220 {
 				needRotate = true
 				break
 			}
@@ -569,10 +553,77 @@ func (e h2TransportError) Error() string {
 	return fmt.Sprintf("mtproto HTTP transport error %d", e.code)
 }
 
-func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte, avoidSlot int, onSent func(), onReceiving func()) ([]byte, int, error) {
+func readBodyWithStallTimeout(body io.ReadCloser, maxBytes int, stallTimeout time.Duration, cancelAttempt context.CancelFunc) ([]byte, bool, error) {
+	if stallTimeout <= 0 {
+		raw, err := io.ReadAll(io.LimitReader(body, int64(maxBytes+1)))
+		return raw, false, err
+	}
+
+	var stalled atomic.Bool
+	var lastProgress atomic.Int64
+	lastProgress.Store(time.Now().UnixNano())
+	done := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(stallTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				idle := time.Since(time.Unix(0, lastProgress.Load()))
+				if idle >= stallTimeout {
+					stalled.Store(true)
+					_ = body.Close()
+					if cancelAttempt != nil {
+						cancelAttempt()
+					}
+					return
+				}
+				wait := stallTimeout - idle
+				if wait < time.Millisecond {
+					wait = time.Millisecond
+				}
+				timer.Reset(wait)
+			}
+		}
+	}()
+	defer close(done)
+
+	var out bytes.Buffer
+	buf := make([]byte, 32*1024)
+	limit := maxBytes + 1
+	for out.Len() < limit {
+		want := len(buf)
+		if rem := limit - out.Len(); rem < want {
+			want = rem
+		}
+		n, rerr := body.Read(buf[:want])
+		if n > 0 {
+			lastProgress.Store(time.Now().UnixNano())
+			out.Write(buf[:n])
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return out.Bytes(), false, nil
+			}
+			if stalled.Load() {
+				return out.Bytes(), true, fmt.Errorf("CF /api body read stalled for %s", stallTimeout)
+			}
+			return out.Bytes(), false, rerr
+		}
+	}
+	return out.Bytes(), false, nil
+}
+
+func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte, avoidSlot int, onSlot func(int), onSent func(), onReceiving func()) ([]byte, int, error) {
 	timeout := h.timing.requestTimeout
 	if timeout <= 0 {
 		timeout = h2RequestTimeout
+	}
+	stallTimeout := h.timing.bodyStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = h2BodyStallTimeout
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -583,58 +634,20 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 		cl = slot.client
 		slot.inflight.Add(1)
 	}
+	if onSlot != nil && slotIdx >= 0 {
+		onSlot(slotIdx)
+	}
 	defer func() {
 		if slot != nil {
 			slot.inflight.Add(-1)
 		}
 	}()
 
-	var sentOnce sync.Once
-	var recvOnce sync.Once
-	doAttempt := func(useClient *http.Client) (*http.Response, bool, int64, error) {
-		var reused atomic.Bool
-		start := time.Now()
-		var ttfbMs atomic.Int64
-		trace := &httptrace.ClientTrace{
-			GotConn: func(info httptrace.GotConnInfo) {
-				if info.Reused {
-					reused.Store(true)
-				}
-			},
-			WroteRequest: func(info httptrace.WroteRequestInfo) {
-				if info.Err == nil && onSent != nil {
-					sentOnce.Do(onSent)
-				}
-			},
-			GotFirstResponseByte: func() {
-				ttfbMs.CompareAndSwap(0, max(1, time.Since(start).Milliseconds()))
-				if onReceiving != nil {
-					recvOnce.Do(onReceiving)
-				}
-			},
-		}
-		attemptCtx := httptrace.WithClientTrace(reqCtx, trace)
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, "https://"+host+"/api", bytes.NewReader(body))
-		if err != nil {
-			return nil, false, 0, err
-		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		req.Header.Set("Accept-Encoding", "identity")
-		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
-		resp, err := useClient.Do(req)
-		dur := ttfbMs.Load()
-		if dur <= 0 {
-			dur = max(1, time.Since(start).Milliseconds())
-		}
-		return resp, reused.Load(), dur, err
-	}
-
-	resp, reused, durMs, err := doAttempt(cl)
-	if err != nil && reused && ctx.Err() == nil && reqCtx.Err() == nil {
-		// Stale idle HTTP/2 TCP socket dropped by Cloudflare/ISP NAT (wsarecv); evict failed slot & retry once on a DIFFERENT slot!
-		cl.CloseIdleConnections()
+	switchToBackupSlot := func(curClient *http.Client) {
+		curClient.CloseIdleConnections()
 		if slot != nil {
 			slot.consecErrs.Add(1)
+			slot.resetSeq.Add(1)
 			slot.inflight.Add(-1)
 			nextIdx, nextSlot := h.pickSlot(slotIdx)
 			slotIdx, slot = nextIdx, nextSlot
@@ -644,80 +657,156 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 			} else {
 				cl = h.client
 			}
-		}
-		resp, _, durMs, err = doAttempt(cl)
-	}
-	if err != nil {
-		if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
-			slot.consecErrs.Add(1)
-		}
-		return nil, slotIdx, err
-	}
-	bodyClosed := false
-	defer func() {
-		if !bodyClosed {
-			_ = resp.Body.Close()
-		}
-	}()
-
-	if onReceiving != nil {
-		recvOnce.Do(onReceiving)
-	}
-
-	if resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 429 || resp.StatusCode == 444 {
-		return nil, slotIdx, h2TransportError{code: -int32(resp.StatusCode)}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, slotIdx, fmt.Errorf("CF /api HTTP %d (ray=%s)", resp.StatusCode, resp.Header.Get("cf-ray"))
-	}
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
-		return nil, slotIdx, errors.New("CF /api returned HTML instead of MTProto")
-	}
-
-	bodyReadStart := time.Now()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, h2MaxPacketBytes+1))
-	if err != nil {
-		if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
-			slot.consecErrs.Add(1)
-		}
-		return nil, slotIdx, err
-	}
-	_ = resp.Body.Close()
-	bodyClosed = true
-	if len(raw) > h2MaxPacketBytes {
-		return nil, slotIdx, errors.New("CF /api response exceeded max packet size")
-	}
-	if resp.ContentLength >= 0 && int64(len(raw)) != resp.ContentLength {
-		return nil, slotIdx, fmt.Errorf("incomplete H2 response body (%d != %d)", len(raw), resp.ContentLength)
-	}
-	if len(raw)%4 != 0 {
-		return nil, slotIdx, fmt.Errorf("CF /api response unaligned (%d bytes)", len(raw))
-	}
-	if len(raw) == 4 {
-		code := int32(binary.LittleEndian.Uint32(raw))
-		if code < 0 {
-			return nil, slotIdx, h2TransportError{code: code}
-		}
-	}
-	if slot != nil {
-		slot.consecErrs.Store(0)
-		if len(raw) >= 48*1024 {
-			bodyMs := max(int64(1), time.Since(bodyReadStart).Milliseconds())
-			kbps := min(int64(100000), int64(len(raw))/bodyMs)
-			if old := slot.ewmaKBps.Load(); old <= 0 {
-				slot.ewmaKBps.Store(kbps)
-			} else {
-				slot.ewmaKBps.Store((old*3 + kbps) / 4)
+			if onSlot != nil && slotIdx >= 0 {
+				onSlot(slotIdx)
 			}
 		}
-		if old := slot.ewmaMs.Load(); old <= 0 {
-			slot.ewmaMs.Store(durMs)
-		} else {
-			slot.ewmaMs.Store((old*3 + durMs) / 4)
-		}
-		h.maybeRotateSlowSlot(slotIdx, slot)
 	}
-	return raw, slotIdx, nil
+
+	var sentOnce sync.Once
+	var recvOnce sync.Once
+	doAttempt := func(attemptCtx context.Context, useClient *http.Client) (*http.Response, bool, bool, bool, int64, error) {
+		var reused atomic.Bool
+		var wroteReq atomic.Bool
+		var gotFirstByte atomic.Bool
+		start := time.Now()
+		var ttfbMs atomic.Int64
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) {
+				if info.Reused {
+					reused.Store(true)
+				}
+			},
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					wroteReq.Store(true)
+					if onSent != nil {
+						sentOnce.Do(onSent)
+					}
+				}
+			},
+			GotFirstResponseByte: func() {
+				gotFirstByte.Store(true)
+				ttfbMs.CompareAndSwap(0, max(1, time.Since(start).Milliseconds()))
+				if onReceiving != nil {
+					recvOnce.Do(onReceiving)
+				}
+			},
+		}
+		tracedCtx := httptrace.WithClientTrace(attemptCtx, trace)
+		req, err := http.NewRequestWithContext(tracedCtx, http.MethodPost, "https://"+host+"/api", bytes.NewReader(body))
+		if err != nil {
+			return nil, false, false, false, 0, err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+		resp, err := useClient.Do(req)
+		dur := ttfbMs.Load()
+		if dur <= 0 {
+			dur = max(1, time.Since(start).Milliseconds())
+		}
+		return resp, reused.Load(), wroteReq.Load(), gotFirstByte.Load(), dur, err
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		attemptCtx, attemptCancel := context.WithCancel(reqCtx)
+		resp, reused, wroteReq, gotFirstByte, durMs, err := doAttempt(attemptCtx, cl)
+		if err != nil {
+			attemptCancel()
+			canRetry := attempt == 0 && ctx.Err() == nil && reqCtx.Err() == nil &&
+				((slot != nil && (reused || !gotFirstByte)) || (slot == nil && (reused || !wroteReq)))
+			if canRetry {
+				switchToBackupSlot(cl)
+				continue
+			}
+			if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+				slot.consecErrs.Add(1)
+			}
+			return nil, slotIdx, err
+		}
+
+		if onReceiving != nil {
+			recvOnce.Do(onReceiving)
+		}
+
+		if resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 429 || resp.StatusCode == 444 {
+			_ = resp.Body.Close()
+			attemptCancel()
+			return nil, slotIdx, h2TransportError{code: -int32(resp.StatusCode)}
+		}
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			attemptCancel()
+			return nil, slotIdx, fmt.Errorf("CF /api HTTP %d (ray=%s)", resp.StatusCode, resp.Header.Get("cf-ray"))
+		}
+		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
+			_ = resp.Body.Close()
+			attemptCancel()
+			return nil, slotIdx, errors.New("CF /api returned HTML instead of MTProto")
+		}
+
+		bodyReadStart := time.Now()
+		raw, bodyStalled, err := readBodyWithStallTimeout(resp.Body, h2MaxPacketBytes, stallTimeout, attemptCancel)
+		_ = resp.Body.Close()
+		attemptCancel()
+		if err != nil {
+			canRetry := attempt == 0 && ctx.Err() == nil && reqCtx.Err() == nil &&
+				((slot != nil && (bodyStalled || reused)) || (slot == nil && reused))
+			if canRetry {
+				switchToBackupSlot(cl)
+				continue
+			}
+			if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+				slot.consecErrs.Add(1)
+			}
+			return nil, slotIdx, err
+		}
+		if len(raw) > h2MaxPacketBytes {
+			return nil, slotIdx, errors.New("CF /api response exceeded max packet size")
+		}
+		if resp.ContentLength >= 0 && int64(len(raw)) != resp.ContentLength {
+			return nil, slotIdx, fmt.Errorf("incomplete H2 response body (%d != %d)", len(raw), resp.ContentLength)
+		}
+		if len(raw)%4 != 0 {
+			return nil, slotIdx, fmt.Errorf("CF /api response unaligned (%d bytes)", len(raw))
+		}
+		if len(raw) == 4 {
+			code := int32(binary.LittleEndian.Uint32(raw))
+			if code < 0 {
+				return nil, slotIdx, h2TransportError{code: code}
+			}
+		}
+		if slot != nil {
+			slot.consecErrs.Store(0)
+			var kbps int64
+			if len(raw) >= 48*1024 {
+				bodyMs := max(int64(1), time.Since(bodyReadStart).Milliseconds())
+				kbps = min(int64(100000), int64(len(raw))/bodyMs)
+			}
+			if !reused {
+				// Seed EWMA fresh from the new TCP connection so expired sockets never carry stale ratings.
+				slot.ewmaMs.Store(durMs)
+				slot.ewmaKBps.Store(kbps)
+			} else {
+				if kbps > 0 {
+					if old := slot.ewmaKBps.Load(); old <= 0 {
+						slot.ewmaKBps.Store(kbps)
+					} else {
+						slot.ewmaKBps.Store((old*3 + kbps) / 4)
+					}
+				}
+				if old := slot.ewmaMs.Load(); old <= 0 {
+					slot.ewmaMs.Store(durMs)
+				} else {
+					slot.ewmaMs.Store((old*3 + durMs) / 4)
+				}
+			}
+			h.maybeRotateSlowSlot(slotIdx, slot)
+		}
+		return raw, slotIdx, nil
+	}
+	return nil, slotIdx, errors.New("CF /api request failed after retry")
 }
 
 // readMTProtoPacket reads and decrypts one complete framed MTProto packet from client,
@@ -864,6 +953,13 @@ type h2InFlight struct {
 	receiving bool
 	rotated   bool
 	cancel    context.CancelFunc
+}
+
+func (req *h2InFlight) waitAnchor() time.Time {
+	if !req.sentAt.IsZero() {
+		return req.sentAt
+	}
+	return req.startedAt
 }
 
 type h2Channel struct {
@@ -1027,7 +1123,7 @@ func (ch *h2Channel) overdueOriginalLocked(entry *h2ReplayPacket, now time.Time)
 		return true
 	}
 	for req := range entry.originals {
-		if !req.sentAt.IsZero() && !req.receiving && now.Sub(req.sentAt) >= ch.timing.replayOverdue {
+		if !req.rotated && !req.receiving && now.Sub(req.waitAnchor()) >= ch.timing.replayOverdue {
 			return true
 		}
 	}
@@ -1085,7 +1181,7 @@ func (ch *h2Channel) replayEligibleLocked(entry *h2ReplayPacket, now time.Time) 
 func (ch *h2Channel) capacityCandidateLocked(now time.Time) (*h2InFlight, *h2ReplayPacket) {
 	cands := make([]*h2InFlight, 0, len(ch.pending))
 	for req := range ch.pending {
-		if req.receiving || req.sentAt.IsZero() || now.Sub(req.sentAt) < ch.timing.replayOverdue {
+		if req.rotated || req.receiving || now.Sub(req.waitAnchor()) < ch.timing.replayOverdue {
 			continue
 		}
 		cands = append(cands, req)
@@ -1097,7 +1193,7 @@ func (ch *h2Channel) capacityCandidateLocked(now time.Time) (*h2InFlight, *h2Rep
 		if cands[i].isReplay != cands[j].isReplay {
 			return cands[i].isReplay // rotate replays before originals
 		}
-		return cands[i].sentAt.Before(cands[j].sentAt)
+		return cands[i].waitAnchor().Before(cands[j].waitAnchor())
 	})
 	for _, req := range cands {
 		if req.isReplay {
@@ -1277,6 +1373,17 @@ func (ch *h2Channel) runRequest(reqCtx context.Context, inf *h2InFlight, body []
 	defer inf.cancel()
 	defer ch.finishRequest(inf)
 
+	onSlot := func(idx int) {
+		if idx < 0 {
+			return
+		}
+		inf.slotIdx.Store(int32(idx))
+		if inf.packet != nil {
+			ch.mu.Lock()
+			inf.packet.lastSlot = idx
+			ch.mu.Unlock()
+		}
+	}
 	onSent := func() {
 		ch.mu.Lock()
 		if !inf.rotated {
@@ -1291,13 +1398,8 @@ func (ch *h2Channel) runRequest(reqCtx context.Context, inf *h2InFlight, body []
 		ch.mu.Unlock()
 	}
 
-	respBody, usedSlot, err := ch.h2.postPacket(reqCtx, ch.host, body, avoidSlot, onSent, onReceiving)
-	inf.slotIdx.Store(int32(usedSlot))
-	if inf.packet != nil && usedSlot >= 0 {
-		ch.mu.Lock()
-		inf.packet.lastSlot = usedSlot
-		ch.mu.Unlock()
-	}
+	respBody, usedSlot, err := ch.h2.postPacket(reqCtx, ch.host, body, avoidSlot, onSlot, onSent, onReceiving)
+	onSlot(usedSlot)
 	if err != nil {
 		ch.mu.Lock()
 		rotated := inf.rotated
@@ -1501,7 +1603,7 @@ func (ch *h2Channel) recoverLoop() {
 				}
 			}
 			if replace != nil {
-				if replace.receiving || replace.sentAt.IsZero() || now.Sub(replace.sentAt) < ch.timing.replaySlotRotate {
+				if replace.rotated || replace.receiving || now.Sub(replace.waitAnchor()) < ch.timing.replaySlotRotate {
 					continue
 				}
 				replace.rotated = true
