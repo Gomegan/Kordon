@@ -1691,6 +1691,20 @@
             </span>
             <input class="w-switch" type="checkbox" role="switch" id="pGameEcmp" checked>
           </label>
+          <label class="list-row" for="pDscpQos">
+            <span class="lr-copy">
+              <span class="lr-title">Приоритет игровых и голосовых пакетов (DSCP QoS)</span>
+              <span class="lr-desc" id="pDscpQosDesc">Автопроверка роутера: помечает Discord (EF) и игры (CS4), сам отключается при сбое</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="pDscpQos" checked>
+          </label>
+          <label class="list-row" for="swNetThrottle">
+            <span class="lr-copy">
+              <span class="lr-title">Отключить сетевой лимит Windows (NetworkThrottling)</span>
+              <span class="lr-desc" id="swNetThrottleDesc">Убирает системное ограничение обработки сети при звуке (бэкап реестра, нужен рестарт ПК)</span>
+            </span>
+            <input class="w-switch" type="checkbox" role="switch" id="swNetThrottle">
+          </label>
           <label class="list-row" for="pYTQuic">
             <span class="lr-copy">
               <span class="lr-title">Принудительный TCP для YouTube</span>
@@ -1873,7 +1887,7 @@
 
       <div class="sec-head">
         <span class="sec-label">Система</span>
-        <span class="page-sub" id="appVersion">v1.2.1</span>
+        <span class="page-sub" id="appVersion">v1.2.2</span>
       </div>
 
       <div class="card">
@@ -2245,6 +2259,7 @@ function syncProfileControls(p) {
     $('pAntiDropECH').checked = !p.disable_anti_drop_ech;
     $('pDCEcmp').checked = !p.discord_ecmp_disabled;
     $('pGameEcmp').checked = !p.game_ecmp_disabled;
+    $('pDscpQos').checked = !p.dscp_qos_disabled;
     $('pYTQuic').checked = !!p.youtube_quic_drop;
     $('pWD').checked = !!p.watchdog_enabled;
     $('pAC').checked = !!p.anticheat_auto;
@@ -2531,6 +2546,39 @@ function renderStatus(st) {
     $('descGames').textContent = 'Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP';
   }
 
+  const dscpDescEl = $('pDscpQosDesc');
+  if (dscpDescEl) {
+    const dscpMap = {
+      ok: 'Самопроверка пройдена: Discord=EF (46), Игры=CS4 (32) — приоритет активен',
+      degraded_ef: 'Роутер ограничил EF: Discord и игры автоматически переведены на CS4 (32)',
+      degraded_cs4: 'Активно для Discord=EF (46); для игр отключено автопроверкой',
+      blocked: 'Автоматически отключено: роутер/провайдер режет DSCP-метки',
+      probing: 'Идёт автопроверка поддержки DSCP на роутере...',
+      unverified: 'Ожидание проверки STUN — метки временно не ставятся',
+      disabled: 'Автопроверка роутера: помечает Discord (EF) и игры (CS4), сам отключается при сбое'
+    };
+    dscpDescEl.textContent = dscpMap[gf.dscp_status] || dscpMap.disabled;
+  }
+
+  const nt = st.net_throttle || {};
+  const ntEl = $('swNetThrottle');
+  const ntRow = document.querySelector('label[for="swNetThrottle"]');
+  if (ntRow) ntRow.hidden = (nt.supported === false);
+  if (ntEl && !ntEl.disabled) {
+    ntEl.checked = !!nt.enabled;
+  }
+  const ntDescEl = $('swNetThrottleDesc');
+  if (ntDescEl) {
+    if (nt.enabled && nt.reboot_required) {
+      ntDescEl.textContent = 'Включено (бэкап сохранён) — вступит в силу после перезагрузки ПК';
+    } else if (nt.enabled) {
+      ntDescEl.textContent = 'Активно — системный лимит Windows отключён' + (nt.managed ? ' (бэкап сохранён)' : '');
+    } else {
+      const curVal = nt.has_value ? nt.current_value : 10;
+      ntDescEl.textContent = 'Выключено (значение Windows по умолчанию: ' + curVal + ') · бэкап и откат автоматические';
+    }
+  }
+
   const ai = st.ai_status || {};
   $('descAI').textContent = (prof.ai_unlock_enabled && ai.proxy_ip)
     ? ('Gemini, Claude, ChatGPT и артефакты · ' + (ai.provider || 'прокси активен'))
@@ -2650,6 +2698,26 @@ $('swAutostart').addEventListener('change', async (e) => {
   }
 });
 
+$('swNetThrottle').addEventListener('change', async (e) => {
+  const want = e.target.checked;
+  e.target.disabled = true;
+  try {
+    const res = await postJSON('/api/system/net-throttle', { enabled: want });
+    if (latestStatus) latestStatus.net_throttle = res;
+    if (want) {
+      showToast(res && res.reboot_required ? 'Применено — вступит в силу после перезагрузки ПК' : 'Сетевой лимит Windows отключён');
+    } else {
+      showToast('Восстановлено исходное значение Windows');
+    }
+  } catch (err) {
+    e.target.checked = !want;
+    showToast('Не удалось изменить настройку: ' + err.message);
+  } finally {
+    e.target.disabled = false;
+    await pollStatus();
+  }
+});
+
 $('btnCheckAll').addEventListener('click', async () => {
   const btn = $('btnCheckAll');
   btn.disabled = true;
@@ -2734,7 +2802,7 @@ async function runAICheck(refresh) {
 $('btnAICheck').addEventListener('click', () => runAICheck(false));
 $('btnAIRefresh').addEventListener('click', () => runAICheck(true));
 
-for (const id of ['pYT', 'pDC', 'pCF', 'pGM', 'pGEN', 'pDCV', 'pGF', 'pWS', 'pCov', 'pAntiDropECH', 'pDCEcmp', 'pGameEcmp', 'pYTQuic', 'pWD', 'pAC', 'pNoDriver', 'pSS']) {
+for (const id of ['pYT', 'pDC', 'pCF', 'pGM', 'pGEN', 'pDCV', 'pGF', 'pWS', 'pCov', 'pAntiDropECH', 'pDCEcmp', 'pGameEcmp', 'pDscpQos', 'pYTQuic', 'pWD', 'pAC', 'pNoDriver', 'pSS']) {
   $(id).addEventListener('input', () => setAdvDirty(true));
   $(id).addEventListener('change', () => setAdvDirty(true));
 }
@@ -2963,6 +3031,7 @@ $('btnSaveAdv').addEventListener('click', async () => {
     disable_anti_drop_ech: !$('pAntiDropECH').checked,
     discord_ecmp_disabled: !$('pDCEcmp').checked,
     game_ecmp_disabled: !$('pGameEcmp').checked,
+    dscp_qos_disabled: !$('pDscpQos').checked,
     youtube_quic_drop: $('pYTQuic').checked,
     watchdog_enabled: $('pWD').checked,
     anticheat_auto: $('pAC').checked,
@@ -3288,7 +3357,7 @@ $('docForm').addEventListener('submit', async (e) => {
 function openUpdateDialog(info) {
   if (!info || !info.update_available) return;
   const dlg = $('updateDialog');
-  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.2.1';
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.2.2';
   const nextV = info.latest_version || '';
   $('updDlgTitle').textContent = 'Доступно обновление Kordon';
   $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
@@ -3333,7 +3402,7 @@ function renderUpdateState(st) {
 
   const rowDesc = $('updateRowDesc');
   const checkBtn = $('btnCheckUpdate');
-  const curV = upd.current_version || st.version || '1.2.1';
+  const curV = upd.current_version || st.version || '1.2.2';
 
   if (!upd.configured) {
     rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
@@ -3464,7 +3533,7 @@ $('btnCheckUpdate').addEventListener('click', async () => {
     }
     latestUpdate = info;
     if (!info.configured) {
-      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.2.1') + ' · Репозиторий обновлений не задан';
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.2.2') + ' · Репозиторий обновлений не задан';
       showToast('Автообновление не настроено в этой сборке');
     } else if (info.update_available) {
       promptedUpdateVersion = info.latest_version;

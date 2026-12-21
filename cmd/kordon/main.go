@@ -38,6 +38,7 @@ func main() {
 	profilePath := flag.String("profile", filepath.Join(dataDir, "kordon-profile.json"), "Path to synthesized per-service profile")
 	dnsBackupPath := flag.String("dns-backup", filepath.Join(dataDir, "kordon-dns-backup.json"), "Path to crash-recovery DNS backup file")
 	proxyBackupPath := flag.String("proxy-backup", filepath.Join(dataDir, "kordon-proxy-backup.json"), "Path to crash-recovery zero-driver proxy backup file")
+	netThrottleBackupPath := filepath.Join(dataDir, "kordon-netthrottle-backup.json")
 	runSynth := flag.Bool("synthesize", false, "Force full per-service auto-synthesis on startup")
 	synthOnly := flag.Bool("synthesize-only", false, "Run per-service auto-synthesis, print report, save profile, and exit")
 	diagBaseline := flag.Bool("diag-baseline", false, "Run clean ISP baseline diagnostics (without winws2) and exit")
@@ -404,6 +405,7 @@ func main() {
 		cleanup(false)
 		_ = autostart.Disable()
 		_ = l3engine.RestoreSavedDNS(*dnsBackupPath)
+		_ = l3engine.RestoreNetThrottleIfManaged(netThrottleBackupPath)
 		if dataDir != "" {
 			_ = os.RemoveAll(dataDir)
 		}
@@ -488,6 +490,12 @@ func main() {
 		OnRestoreDNS:       handleRestoreDNS,
 		OnFullUninstall:    handleFullUninstall,
 		OnUpdateRestart:    requestUpdateRestart,
+		NetThrottleStatusFunc: func() l3engine.NetThrottleStatus {
+			return l3engine.GetNetThrottleStatus(netThrottleBackupPath)
+		},
+		OnSetNetThrottle: func(enabled bool) (l3engine.NetThrottleStatus, error) {
+			return l3engine.SetNetThrottleDisabled(netThrottleBackupPath, enabled)
+		},
 		OnProfileSaved: func(p l3engine.Profile) {
 			if dnsSrv != nil {
 				dnsSrv.SetAIUnlock(p.AIUnlockEnabled)

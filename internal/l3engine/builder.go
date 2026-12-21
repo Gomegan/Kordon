@@ -14,7 +14,7 @@ import (
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
 // meaningfully changes so saved profiles created by older versions automatically re-synthesize once.
-const CurrentSynthVersion = 10
+const CurrentSynthVersion = 11
 
 // Ephemeral source-port band reserved for Kordon's parallel zero-restart synthesis probe process.
 // Strictly below Windows' default dynamic ephemeral range (49152..65535).
@@ -63,8 +63,8 @@ var baseQUICDropDomains = []string{
 	"discord.com", "cdn.discordapp.com", "media.discordapp.net",
 	"discord-attachments-uploads-prd.storage.googleapis.com",
 	"x.com", "twitter.com", "twimg.com", "vidiq.com",
-	// Twitch web/JS/thumbnails (Fastly & CloudFront UDP 443 routinely blackhole in RF, stalling page loads)
-	"twitch.tv", "twitchcdn.net", "jtvnw.net",
+	// Twitch web/JS/thumbnails/HLS weavers & video edges (Fastly & AWS UDP 443 routinely blackhole in RF, stalling Low-Latency streams)
+	"twitch.tv", "twitchcdn.net", "jtvnw.net", "ttvnw.net", "live-video.net",
 	// Telegram Mini-Apps/Web (ensure HTTP/1.1 or HTTP/2 over rescued TCP 443 edge without QUIC stalls)
 	"telegram.org", "t.me", "web.telegram.org",
 }
@@ -97,6 +97,7 @@ type Profile struct {
 	DiscordVoiceMode    string   `json:"discord_voice_mode"` // "zero_ping" (0ms 5-tuple kernel cutoff + ECMP Smart-Port), "boost" (winws2 + udplen), "standard"
 	DiscordECMPDisabled bool     `json:"discord_ecmp_disabled,omitempty"`
 	GameECMPDisabled    bool     `json:"game_ecmp_disabled,omitempty"`
+	DSCPQoSDisabled     bool     `json:"dscp_qos_disabled,omitempty"`
 	GameFilterMode      string   `json:"game_filter_mode"`           // "handshake" (default: Kordon 0ms dynamic cutoff), "off", "smart", "all"
 	CoverageMode        string   `json:"coverage_mode"`              // "all_foreign" (default, no manual lists!), "autohostlist", "lists_only"
 	CustomDomains       []string          `json:"custom_domains"`                  // extra user-added blocked domains
@@ -759,17 +760,24 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		)
 	}
 
-	// 1. GooglevideoWS (official zapret2 v1.0.9 wssize_fixer + wssize_first_retry; intentionally skips kordon_circular)
+	// 1. GooglevideoWS (official zapret2 v1.0.9 wssize_fixer:scale=6 + wssize_first_retry + kordon_rstdrop;
+	// intentionally skips kordon_circular; excludes redirector.googlevideo.com so it uses YouTubeTCP Top-3 directly).
 	if p.YouTubeWSMode != "disabled" {
 		args = append(args,
 			"--name=GooglevideoWS",
 			"--filter-tcp=443",
-			"--hostlist-domains=googlevideo.com",
+			"--hostlist-domains=googlevideo.com,c.youtube.com",
+			"--hostlist-exclude-domains=redirector.googlevideo.com",
 			"--payload=all",
+		)
+		if enableBrain {
+			args = append(args, "--lua-desync=kordon_rstdrop")
+		}
+		args = append(args,
 			"--in-range=-s1",
 			"--lua-desync=wssize_first_retry",
 			"--in-range=x",
-			"--lua-desync=wssize_fixer:wsize=1:scale=1",
+			"--lua-desync=wssize_fixer:wsize=1:scale=6",
 			"--payload=tls_client_hello",
 		)
 		switch p.YouTubeWSMode {
@@ -780,8 +788,16 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 			)
 		case "ws-disorder2":
 			args = append(args, "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero")
-		default: // ws-disorder
-			args = append(args, "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero")
+		default: // ws-disorder: combine wssize_fixer with synthesized YouTubeStrategy YTArgs (fakes + multidisorder/multisplit)
+			ytSpec := FindStrategy(p.YouTubeStrategy)
+			if p.YouTubeStrategy != "" && p.YouTubeStrategy != "direct_none" && len(ytSpec.YTArgs) > 0 {
+				args = append(args, ytSpec.YTArgs...)
+			} else {
+				args = append(args,
+					"--lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=8",
+					"--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+				)
+			}
 		}
 		args = append(args, "--new")
 	}

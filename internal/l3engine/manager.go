@@ -98,6 +98,7 @@ func gameFilterOptionsForProfile(p Profile) gamefilter.Options {
 		IncludeDiscordVoice: p.DiscordVoiceMode == "zero_ping",
 		DiscordECMPPinning:  p.DiscordVoiceMode == "zero_ping" && !p.DiscordECMPDisabled,
 		GameECMPPinning:     p.GameFilterMode == "handshake" && !p.GameECMPDisabled,
+		DSCPQoS:             !p.DSCPQoSDisabled,
 	}
 }
 
@@ -151,7 +152,12 @@ func winwsProfileChanged(prev, next Profile) bool {
 func gameFilterSyncNeeded(activeOpts gamefilter.Options, gfRunning bool, next Profile) bool {
 	nextOpts := gameFilterOptionsForProfile(next)
 	wantRun := nextOpts.IncludeGames || nextOpts.IncludeDiscordVoice
-	return activeOpts != nextOpts || wantRun != gfRunning
+	// DSCPQoS updates seamlessly at runtime via SetDSCPQoS without restarting WinDivert/ECMP.
+	return activeOpts.IncludeGames != nextOpts.IncludeGames ||
+		activeOpts.IncludeDiscordVoice != nextOpts.IncludeDiscordVoice ||
+		activeOpts.DiscordECMPPinning != nextOpts.DiscordECMPPinning ||
+		activeOpts.GameECMPPinning != nextOpts.GameECMPPinning ||
+		wantRun != gfRunning
 }
 
 func (m *Manager) syncGameFilterLocked(p Profile) {
@@ -192,9 +198,21 @@ func (m *Manager) UpdateProfile(p Profile) error {
 	needGF := gameFilterSyncNeeded(m.activeGFOpts, gfRunning, p)
 
 	if !needWinws && !needGF {
+		if gfRunning && m.gameFilter != nil {
+			if nextOpts := gameFilterOptionsForProfile(p); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
+				m.gameFilter.SetDSCPQoS(nextOpts.DSCPQoS)
+				m.activeGFOpts.DSCPQoS = nextOpts.DSCPQoS
+			}
+		}
 		return nil
 	}
 	if needWinws {
+		if !needGF && gfRunning && m.gameFilter != nil {
+			if nextOpts := gameFilterOptionsForProfile(p); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
+				m.gameFilter.SetDSCPQoS(nextOpts.DSCPQoS)
+				m.activeGFOpts.DSCPQoS = nextOpts.DSCPQoS
+			}
+		}
 		return m.startLocked(p, needGF)
 	}
 	m.syncGameFilterLocked(p)
@@ -214,6 +232,12 @@ func (m *Manager) ApplyProfileAndEnsureRunning(p Profile) error {
 	m.profile = p.Clone()
 	gfRunning := m.gameFilter != nil && m.gameFilter.Stats().Running
 	needGF := gameFilterSyncNeeded(m.activeGFOpts, gfRunning, p)
+	if !needGF && gfRunning && m.gameFilter != nil {
+		if nextOpts := gameFilterOptionsForProfile(p); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
+			m.gameFilter.SetDSCPQoS(nextOpts.DSCPQoS)
+			m.activeGFOpts.DSCPQoS = nextOpts.DSCPQoS
+		}
+	}
 	return m.startLocked(p, needGF)
 }
 

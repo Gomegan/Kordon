@@ -259,9 +259,9 @@ func TestDiscord32KHealthTargetAndFakePreference(t *testing.T) {
 		t.Fatalf("expected seqovl_clean when Passed is strictly higher (8/8 vs 6/8), got %s", got)
 	}
 
-	// Non-Discord class still prefers lowest latency on ties
-	if got := pickWinnerForClass(ClassYouTube, tieScores, "fake_ts_up"); got != "seqovl_clean" {
-		t.Fatalf("expected seqovl_clean (lowest latency) on ClassYouTube tie, got %s", got)
+	// Non-Discord/non-YouTube class (ClassGeneral) still prefers lowest latency on ties
+	if got := pickWinnerForClass(ClassGeneral, tieScores, "fake_ts_up"); got != "seqovl_clean" {
+		t.Fatalf("expected seqovl_clean (lowest latency) on ClassGeneral tie, got %s", got)
 	}
 }
 
@@ -320,6 +320,16 @@ func TestSeamlessProfileChangeDetection(t *testing.T) {
 	}
 	if !gameFilterSyncNeeded(activeOpts, true, ecmpToggle) {
 		t.Errorf("DiscordECMPDisabled: expected gameFilterSyncNeeded=true")
+	}
+
+	// Toggling DSCPQoSDisabled updates seamlessly at runtime (0 restarts of winws2 or GameFilter/ECMP).
+	dscpToggle := base
+	dscpToggle.DSCPQoSDisabled = !base.DSCPQoSDisabled
+	if winwsProfileChanged(base, dscpToggle) {
+		t.Errorf("DSCPQoSDisabled: expected winwsProfileChanged=false")
+	}
+	if gameFilterSyncNeeded(activeOpts, true, dscpToggle) {
+		t.Errorf("DSCPQoSDisabled: expected gameFilterSyncNeeded=false (seamless runtime toggle)")
 	}
 
 	// Changing GameFilterMode or DiscordVoiceMode must sync BOTH winws2 and GameFilter.
@@ -445,15 +455,19 @@ func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
 		}
 	}
 
-	// Verify GooglevideoWS does NOT contain kordon_rstdrop or kordon_circular
+	// Verify GooglevideoWS includes kordon_rstdrop (anti-RST) when brain is enabled,
+	// omits kordon_circular (single synthesized YouTubeStrategy), and excludes redirector.googlevideo.com
 	wsIdx := strings.Index(joined, "--name=GooglevideoWS")
 	if wsIdx < 0 {
 		t.Fatalf("missing GooglevideoWS block")
 	}
 	wsEnd := strings.Index(joined[wsIdx:], "--new")
 	wsBlock := joined[wsIdx : wsIdx+wsEnd]
-	if strings.Contains(wsBlock, "kordon_rstdrop") || strings.Contains(wsBlock, "kordon_circular") {
-		t.Errorf("GooglevideoWS must NOT include kordon_rstdrop/kordon_circular: %s", wsBlock)
+	if !strings.Contains(wsBlock, "kordon_rstdrop") {
+		t.Errorf("GooglevideoWS must include kordon_rstdrop when brain is enabled: %s", wsBlock)
+	}
+	if strings.Contains(wsBlock, "kordon_circular") {
+		t.Errorf("GooglevideoWS must NOT include kordon_circular: %s", wsBlock)
 	}
 
 	// Verify DiscordTCPAndPhotos precedes CloudflareCDN so Discord keeps its dedicated strategy
@@ -651,7 +665,7 @@ func TestGitHubFastlyExclusionAndTwitchQUICFallback(t *testing.T) {
 
 	quicDomains := EffectiveQUICDropDomains(p)
 	quicJoined := strings.Join(quicDomains, ",")
-	for _, dom := range []string{"twitch.tv", "twitchcdn.net", "jtvnw.net"} {
+	for _, dom := range []string{"twitch.tv", "twitchcdn.net", "jtvnw.net", "ttvnw.net", "live-video.net"} {
 		if !strings.Contains(quicJoined, dom) {
 			t.Errorf("EffectiveQUICDropDomains missing Twitch QUIC-drop domain %q", dom)
 		}
@@ -665,11 +679,20 @@ func TestZapret2v109WssizeFixerAndApplist(t *testing.T) {
 		t.Fatalf("EnsureUserLists: %v", err)
 	}
 
-	// Default profile: official wssize_fixer present, legacy wssize-compensate gone, ZERO applist overhead when ExcludeApps empty.
+	// Default profile: official wssize_fixer (scale=6 -> 4.19MB window), c.youtube.com coverage,
+	// redirector.googlevideo.com excluded to YouTubeTCP, synthesized YouTubeStrategy YTArgs fakes present,
+	// legacy wssize-compensate gone, ZERO applist overhead when ExcludeApps empty.
 	args := BuildWinwsArgs(dir, p)
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "--lua-desync=wssize_fixer:wsize=1:scale=1") {
-		t.Errorf("expected official wssize_fixer in GooglevideoWS args, got: %s", joined)
+	for _, must := range []string{
+		"--hostlist-domains=googlevideo.com,c.youtube.com",
+		"--hostlist-exclude-domains=redirector.googlevideo.com",
+		"--lua-desync=wssize_fixer:wsize=1:scale=6",
+		"tls_sochi_park",
+	} {
+		if !strings.Contains(joined, must) {
+			t.Errorf("expected %q in GooglevideoWS args, got: %s", must, joined)
+		}
 	}
 	if strings.Contains(joined, "wssize-compensate") || strings.Contains(joined, "wssize_compensate") {
 		t.Errorf("legacy wssize-compensate must not be emitted once wssize_fixer is active")
@@ -781,6 +804,47 @@ func TestEpicGamesAndP0P1ProfileRouterISPExcludes(t *testing.T) {
 		}
 	}
 
+	// Verify static engine/lists/list-exclude.txt does NOT hardcode bare epicgames.com / epicgames.dev / unrealengine.com
+	// (so GamesStrategy != "direct_none" can protect GamesSignalingTCP), while EnsureUserLists adds them dynamically
+	// to kordon-ru-exclude.txt when GamesStrategy == "direct_none".
+	staticExclBytes, err := os.ReadFile(filepath.Join("..", "..", "engine", "lists", "list-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read static engine/lists/list-exclude.txt: %v", err)
+	}
+	staticLines := make(map[string]bool)
+	for _, ln := range strings.Split(string(staticExclBytes), "\n") {
+		staticLines[strings.TrimSpace(strings.ToLower(ln))] = true
+	}
+	for _, apex := range []string{"epicgames.com", "epicgames.dev", "unrealengine.com"} {
+		if staticLines[apex] {
+			t.Errorf("static engine/lists/list-exclude.txt must not hardcode %q (nullifies GamesSignalingTCP when GamesStrategy!=direct_none)", apex)
+		}
+	}
+	for _, cdnKeep := range []string{"epicgamescdn.com", "fastly-download.epicgames.com"} {
+		if !staticLines[cdnKeep] {
+			t.Errorf("static engine/lists/list-exclude.txt must keep CDN exclusion %q", cdnKeep)
+		}
+	}
+	directDir := t.TempDir()
+	directProf := DefaultProfile()
+	directProf.GamesStrategy = "direct_none"
+	if err := EnsureUserLists(directDir, directProf); err != nil {
+		t.Fatalf("EnsureUserLists(direct_none): %v", err)
+	}
+	dynExclBytes, err := os.ReadFile(filepath.Join(directDir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt(direct_none): %v", err)
+	}
+	dynLines := make(map[string]bool)
+	for _, ln := range strings.Split(string(dynExclBytes), "\n") {
+		dynLines[strings.TrimSpace(strings.ToLower(ln))] = true
+	}
+	for _, apex := range []string{"epicgames.com", "epicgames.dev", "unrealengine.com"} {
+		if !dynLines[apex] {
+			t.Errorf("kordon-ru-exclude.txt must dynamically include %q when GamesStrategy==direct_none", apex)
+		}
+	}
+
 	// Verify store.epicgames.com (>24KB) is in DefaultHealthTargets for ClassGames
 	foundStore := false
 	for _, tgt := range DefaultHealthTargets {
@@ -849,8 +913,8 @@ func TestEpicGamesAndP0P1ProfileRouterISPExcludes(t *testing.T) {
 }
 
 func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
-	if CurrentSynthVersion != 10 {
-		t.Fatalf("expected CurrentSynthVersion == 10 to auto-upgrade old profiles with tightened Akamai-safe Roblox guard & clean Discord/CF tie-break, got %d", CurrentSynthVersion)
+	if CurrentSynthVersion != 11 {
+		t.Fatalf("expected CurrentSynthVersion == 11 to auto-upgrade old profiles with hop-independent YouTube GGC tie-break, got %d", CurrentSynthVersion)
 	}
 
 	// 1. Default GamesStrategy=direct_none: roblox.com & rbxcdn.com MUST be in kordon-ru-exclude.txt
@@ -1051,5 +1115,41 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 		if got := classifyHostForStrategy(h, net.ParseIP("84.53.172.225")); got != ClassGames {
 			t.Errorf("classifyHostForStrategy(%q) = %q, want %q", h, got, ClassGames)
 		}
+	}
+}
+
+func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
+	tied := []ClassScore{
+		{StrategyID: "fake_clone_autottl", Passed: 6, Total: 6, AvgLatencyMs: 291},
+		{StrategyID: "fake_autottl_disorder", Passed: 6, Total: 6, AvgLatencyMs: 427},
+		{StrategyID: "fake_badsum_disorder", Passed: 6, Total: 6, AvgLatencyMs: 437},
+		{StrategyID: "fake_clone_md5", Passed: 6, Total: 6, AvgLatencyMs: 446},
+		{StrategyID: "fake_seqack_disorder", Passed: 6, Total: 6, AvgLatencyMs: 491},
+		{StrategyID: "fake_sochi_disorder", Passed: 6, Total: 6, AvgLatencyMs: 523},
+		{StrategyID: "fakeddisorder_ts", Passed: 6, Total: 6, AvgLatencyMs: 568},
+	}
+	want := []string{"fake_seqack_disorder", "fake_sochi_disorder", "fakeddisorder_ts"}
+
+	got := pickTopForClass(ClassYouTube, tied, "fake_ts_up", 3)
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("pickTopForClass(ClassYouTube, tied) = %v, want %v", got, want)
+	}
+
+	rev := make([]ClassScore, len(tied))
+	for i := range tied {
+		rev[i] = tied[len(tied)-1-i]
+	}
+	gotRev := pickTopForClass(ClassYouTube, rev, "fake_ts_up", 3)
+	if len(gotRev) != len(want) || gotRev[0] != want[0] || gotRev[1] != want[1] || gotRev[2] != want[2] {
+		t.Fatalf("pickTopForClass(ClassYouTube, reversed) = %v, want %v", gotRev, want)
+	}
+
+	higherPass := []ClassScore{
+		{StrategyID: "fake_ts_sferum", Passed: 4, Total: 6, AvgLatencyMs: 120},
+		{StrategyID: "fake_clone_autottl", Passed: 6, Total: 6, AvgLatencyMs: 350},
+	}
+	gotHigher := pickTopForClass(ClassYouTube, higherPass, "fake_ts_up", 2)
+	if len(gotHigher) == 0 || gotHigher[0] != "fake_clone_autottl" {
+		t.Fatalf("expected strictly higher Passed (fake_clone_autottl 6/6) to win #1, got %v", gotHigher)
 	}
 }

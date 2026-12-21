@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"kordon/internal/anticheat"
 	"kordon/internal/l3engine"
 	"kordon/internal/tgbridge"
 )
@@ -231,5 +232,77 @@ func TestV110APIEndpointsTGBridgePinningAppsAndYTClusters(t *testing.T) {
 	srv.handleSiteAction(rec, httptest.NewRequest(http.MethodPost, "/api/site/action", strings.NewReader(`{"host":"instagram.com","action":"apply_strategy","class":"general","strategy_id":"direct_none"}`)))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected direct_none rejected for ClassGeneral, got HTTP %d", rec.Code)
+	}
+}
+
+func TestNetThrottleAPIEndpointAndStatus(t *testing.T) {
+	dir := t.TempDir()
+	mgr := l3engine.NewManager(dir, filepath.Join(dir, "profile.json"))
+	synth := l3engine.NewSynthesizer(mgr, nil)
+	guard := anticheat.NewGuard()
+
+	state := l3engine.NetThrottleStatus{
+		Supported:    true,
+		Enabled:      false,
+		CurrentValue: l3engine.NetThrottleDefaultValue,
+		HasValue:     true,
+	}
+	var calls int
+	srv := &Server{
+		Manager:     mgr,
+		Synthesizer: synth,
+		Guard:       guard,
+		NetThrottleStatusFunc: func() l3engine.NetThrottleStatus {
+			return state
+		},
+		OnSetNetThrottle: func(enabled bool) (l3engine.NetThrottleStatus, error) {
+			calls++
+			state.Enabled = enabled
+			state.Managed = enabled
+			state.RebootRequired = enabled
+			if enabled {
+				state.CurrentValue = l3engine.NetThrottleDisabledValue
+			} else {
+				state.CurrentValue = l3engine.NetThrottleDefaultValue
+			}
+			return state, nil
+		},
+	}
+
+	// GET on /api/system/net-throttle must be rejected with 405
+	rec := httptest.NewRecorder()
+	srv.handleNetThrottle(rec, httptest.NewRequest(http.MethodGet, "/api/system/net-throttle", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/system/net-throttle, got %d", rec.Code)
+	}
+
+	// POST enables and returns updated NetThrottleStatus
+	rec = httptest.NewRecorder()
+	srv.handleNetThrottle(rec, httptest.NewRequest(http.MethodPost, "/api/system/net-throttle", strings.NewReader(`{"enabled":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/system/net-throttle HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var got l3engine.NetThrottleStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode net-throttle response: %v", err)
+	}
+	if calls != 1 || !got.Enabled || !got.Managed || !got.RebootRequired {
+		t.Fatalf("unexpected POST net-throttle result: calls=%d st=%+v", calls, got)
+	}
+
+	// /api/status must expose net_throttle field matching live state
+	rec = httptest.NewRecorder()
+	srv.handleStatus(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var statusPayload struct {
+		NetThrottle l3engine.NetThrottleStatus `json:"net_throttle"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &statusPayload); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if !statusPayload.NetThrottle.Enabled || !statusPayload.NetThrottle.RebootRequired || statusPayload.NetThrottle.CurrentValue != l3engine.NetThrottleDisabledValue {
+		t.Fatalf("unexpected net_throttle in /api/status: %+v", statusPayload.NetThrottle)
 	}
 }

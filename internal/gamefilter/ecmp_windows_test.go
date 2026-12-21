@@ -321,11 +321,14 @@ func TestFirstReplyRacePromotesFastestAndDropsLosingReplies(t *testing.T) {
 	reqPayload[4] = 0x01
 	origPkt := buildRawUDP([4]byte{192, 168, 0, 10}, srvIP, origPort, srvPort, reqPayload)
 
+	if ecmpRobloxRaceCandidates != 16 {
+		t.Fatalf("expected ecmpRobloxRaceCandidates == 16, got %d", ecmpRobloxRaceCandidates)
+	}
 	type sentClone struct {
 		srcPort uint16
 		repeats int
 	}
-	sentCh := make(chan sentClone, 16)
+	sentCh := make(chan sentClone, ecmpRobloxRaceCandidates+4)
 	sendFn := func(pkt []byte, addr wdAddress, isGame bool, fakeRepeats int) {
 		_, _, sp, _, _, ok := ParseIPv4UDP(pkt)
 		if !ok || !isGame {
@@ -373,7 +376,7 @@ func TestFirstReplyRacePromotesFastestAndDropsLosingReplies(t *testing.T) {
 	reply2 := buildRawUDP(srvIP, [4]byte{192, 168, 0, 10}, srvPort, winPort, []byte{0xC2, 0x02, 0x02, 0x03, 0x11, 0x22, 0x33, 0x44})
 	mgr.handleInboundPacket(reply2, &wdAddress{}, inSend)
 
-	// All 11 losing candidates reply later and MUST be silently dropped
+	// All remaining losing candidates reply later and MUST be silently dropped
 	for i, p := range candPorts {
 		if i == 3 {
 			continue
@@ -383,7 +386,7 @@ func TestFirstReplyRacePromotesFastestAndDropsLosingReplies(t *testing.T) {
 	}
 
 	if len(delivered) != 2 {
-		t.Fatalf("expected strictly 2 winning packets delivered and 11 losing replies dropped, got %d", len(delivered))
+		t.Fatalf("expected strictly 2 winning packets delivered and %d losing replies dropped, got %d", ecmpRobloxRaceCandidates-1, len(delivered))
 	}
 	for i, d := range delivered {
 		srcIP, dstIP, _, dp, _, ok := ParseIPv4UDP(d)
@@ -480,5 +483,182 @@ func TestFirstReplyRaceTimeoutFallback(t *testing.T) {
 
 	if !mgr.IsServerFallback(flow.DstIP, flow.DstPort) {
 		t.Fatalf("expected fallback cooldown set after 0/8 race timeout")
+	}
+}
+
+func TestECMPDiscordStandbyAutoRefreshesWhenStale(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock Discord discovery server: %v", err)
+	}
+	defer srvConn.Close()
+	srvPort := uint16(srvConn.LocalAddr().(*net.UDPAddr).Port)
+	stopSrv := make(chan struct{})
+	defer close(stopSrv)
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			_ = srvConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, addr, rerr := srvConn.ReadFromUDP(buf)
+			if rerr != nil {
+				select {
+				case <-stopSrv:
+					return
+				default:
+					continue
+				}
+			}
+			if n == 74 && buf[0] == 0x00 && buf[1] == 0x01 && buf[2] == 0x00 && buf[3] == 0x46 {
+				rsp := make([]byte, 74)
+				rsp[0], rsp[1], rsp[2], rsp[3] = 0x00, 0x02, 0x00, 0x46
+				copy(rsp[4:8], buf[4:8])
+				_, _ = srvConn.WriteToUDP(rsp, addr)
+			}
+		}
+	}()
+
+	// 1. With no active Discord calls, reapStale MUST NOT probe anything.
+	mgr := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	defer mgr.Stop()
+	srv := ecmpServerKey{DstIP: "127.0.0.1", DstPort: srvPort}
+	mgr.reapStale()
+	time.Sleep(80 * time.Millisecond)
+	mgr.mu.Lock()
+	idleStandby := mgr.standby[srv]
+	idleAttempts := len(mgr.lastStandbyAttempt)
+	mgr.mu.Unlock()
+	if idleStandby != nil || idleAttempts != 0 {
+		t.Fatalf("expected zero standby probes when no Discord call is active (sb=%+v attempts=%d)", idleStandby, idleAttempts)
+	}
+
+	// 2. Active Discord call with stale standby (>60s) MUST auto-refresh in background.
+	liveSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen dummy live Discord socket: %v", err)
+	}
+	defer liveSock.Close()
+	livePort := uint16(liveSock.LocalAddr().(*net.UDPAddr).Port)
+
+	oldStandbyConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen old standby socket: %v", err)
+	}
+	oldStandbyPort := uint16(oldStandbyConn.LocalAddr().(*net.UDPAddr).Port)
+
+	entry := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: livePort, DstIP: "127.0.0.1", DstPort: srvPort},
+		mappedPort: livePort,
+		isGame:     false,
+		createdAt:  time.Now(),
+	}
+	entry.lastSeen.Store(time.Now().UnixNano())
+
+	mgr.mu.Lock()
+	mgr.active[entry.flow] = entry
+	mgr.standby[srv] = &standbyPort{
+		port:     oldStandbyPort,
+		conn:     oldStandbyConn,
+		rttMs:    50,
+		probedAt: time.Now().Add(-ecmpStandbyRefreshAge - 5*time.Second),
+	}
+	mgr.mu.Unlock()
+
+	mgr.reapStale()
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	var refreshed *standbyPort
+	for {
+		mgr.mu.Lock()
+		sb := mgr.standby[srv]
+		if sb != nil && time.Since(sb.probedAt) < 5*time.Second && sb.conn != nil {
+			refreshed = sb
+			mgr.mu.Unlock()
+			break
+		}
+		mgr.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatalf("expected stale Discord standby port to auto-refresh within 1.5s")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	firstRefreshedAt := refreshed.probedAt
+
+	// 3. Rate limit: artificially aging standby.probedAt right away MUST NOT trigger another probe within 60s.
+	mgr.mu.Lock()
+	mgr.standby[srv].probedAt = time.Now().Add(-ecmpStandbyRefreshAge - 10*time.Second)
+	mgr.mu.Unlock()
+	mgr.reapStale()
+	time.Sleep(120 * time.Millisecond)
+	mgr.mu.Lock()
+	afterAttempt := mgr.lastStandbyAttempt[srv]
+	stillAged := mgr.standby[srv] != nil && time.Since(mgr.standby[srv].probedAt) >= ecmpStandbyRefreshAge
+	mgr.mu.Unlock()
+	if !stillAged {
+		t.Fatalf("expected 60s rate limit to suppress immediate standby re-warm (first=%v lastAttempt=%v)", firstRefreshedAt, afterAttempt)
+	}
+}
+
+func TestDSCPProbeEndToEndAgainstMockSTUN(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock STUN server: %v", err)
+	}
+	defer srvConn.Close()
+	stopSrv := make(chan struct{})
+	defer close(stopSrv)
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			_ = srvConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, addr, rerr := srvConn.ReadFromUDP(buf)
+			if rerr != nil {
+				select {
+				case <-stopSrv:
+					return
+				default:
+					continue
+				}
+			}
+			if n >= 20 && buf[0] == 0x00 && buf[1] == 0x01 && binary.BigEndian.Uint32(buf[4:8]) == stunMagicCookie {
+				rsp := make([]byte, 20)
+				rsp[0], rsp[1] = 0x01, 0x01
+				binary.BigEndian.PutUint32(rsp[4:8], stunMagicCookie)
+				copy(rsp[8:20], buf[8:20])
+				_, _ = srvConn.WriteToUDP(rsp, addr)
+			}
+		}
+	}()
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen probe client socket: %v", err)
+	}
+	defer conn.Close()
+
+	var mu sync.Mutex
+	var seenDSCP []uint8
+	stopCh := make(chan struct{})
+	base, cs4, ef := runDSCPProbeAgainstAddr(conn, srvConn.LocalAddr().(*net.UDPAddr), stopCh, func(val uint8) {
+		mu.Lock()
+		seenDSCP = append(seenDSCP, val)
+		mu.Unlock()
+	})
+	verdict := evaluateDSCPProbe(base, cs4, ef)
+	if verdict.status != "ok" || verdict.voiceDSCP != DSCPVoiceEF || verdict.gameDSCP != DSCPGameCS4 {
+		t.Fatalf("expected ok DSCP verdict, got %+v (base=%+v cs4=%+v ef=%+v)", verdict, base, cs4, ef)
+	}
+	if base.ok != dscpProbeRounds || cs4.ok != dscpProbeRounds || ef.ok != dscpProbeRounds {
+		t.Fatalf("expected %d/%d replies per class, got base=%d cs4=%d ef=%d", dscpProbeRounds, dscpProbeRounds, base.ok, cs4.ok, ef.ok)
+	}
+	wantSeq := []uint8{0, 32, 46, 0, 32, 46, 0, 32, 46, 0} // + deferred reset to 0
+	if len(seenDSCP) != len(wantSeq) {
+		t.Fatalf("expected DSCP sequence %v, got %v", wantSeq, seenDSCP)
+	}
+	for i := range wantSeq {
+		if seenDSCP[i] != wantSeq[i] {
+			t.Fatalf("DSCP sequence[%d]: got %d want %d (full=%v)", i, seenDSCP[i], wantSeq[i], seenDSCP)
+		}
 	}
 }

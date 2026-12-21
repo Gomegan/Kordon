@@ -1339,3 +1339,53 @@ func TestTelegramWebFallbackRescue(t *testing.T) {
 		t.Fatalf("expected OnCacheFlushed when clearing fallback IP")
 	}
 }
+
+func TestTwitchFastly199AndDegradedRecoveryFlags(t *testing.T) {
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+
+	// verifyTwitchProxyIP must reject Fastly's third major IPv4 prefix (199.232.*)
+	_, _, reason, ok := srv.verifyTwitchProxyIP(context.Background(), net.ParseIP("199.232.174.214").To4())
+	if ok || !strings.Contains(reason, "Fastly") {
+		t.Fatalf("expected 199.232.174.214 rejected as direct Fastly IP, got ok=%v reason=%q", ok, reason)
+	}
+
+	// isTwitchDegraded: false before checked, true when enabled+checked+empty ProxyIP, false when pinned or disabled
+	if srv.isTwitchDegraded() {
+		t.Fatalf("expected isTwitchDegraded()=false before initial check")
+	}
+	srv.twitchMu.Lock()
+	srv.twitchStatus = AIProviderStatus{Enabled: true, Checked: true, ProxyIP: ""}
+	srv.twitchMu.Unlock()
+	if !srv.isTwitchDegraded() {
+		t.Fatalf("expected isTwitchDegraded()=true when checked with empty ProxyIP")
+	}
+	srv.SetTwitchUnlock(false)
+	if srv.isTwitchDegraded() {
+		t.Fatalf("expected isTwitchDegraded()=false when twitchUnlock disabled")
+	}
+	srv.SetTwitchUnlock(true)
+	srv.twitchMu.Lock()
+	srv.twitchStatus.ProxyIP = "87.228.47.197"
+	srv.twitchMu.Unlock()
+	if srv.isTwitchDegraded() {
+		t.Fatalf("expected isTwitchDegraded()=false when pinned to live proxy IP")
+	}
+
+	// isTelegramWebDegraded: tracks failed vs healthy fallback state cleanly
+	if srv.isTelegramWebDegraded() {
+		t.Fatalf("expected isTelegramWebDegraded()=false before initial check")
+	}
+	srv.tgWebMu.Lock()
+	srv.tgWebChecked = true
+	srv.tgWebFailed = true
+	srv.tgWebMu.Unlock()
+	if !srv.isTelegramWebDegraded() {
+		t.Fatalf("expected isTelegramWebDegraded()=true when checked and all probes failed")
+	}
+	srv.tgWebMu.Lock()
+	srv.tgWebFailed = false
+	srv.tgWebMu.Unlock()
+	if srv.isTelegramWebDegraded() {
+		t.Fatalf("expected isTelegramWebDegraded()=false once primary or fallback succeeds")
+	}
+}

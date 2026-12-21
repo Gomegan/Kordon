@@ -204,19 +204,30 @@ type flowState struct {
 //     triggered by 3-packet lobby pings!), performs a Zero-Drop Handle Swap excluding that exact
 //     5-tuple right in the Windows kernel (+0.0ms ping, 0% upload loss for the entire match!).
 type Engine struct {
-	mu          sync.Mutex
-	handleRW    sync.RWMutex
-	api         *wdAPI
-	handle      syscall.Handle
-	ecmp        *ecmpManager
-	running     bool
-	stopping    atomic.Bool
-	loopDone    chan struct{}
-	lastError   string
-	established []establishedEntry
-	fakesSent   atomic.Uint64
-	handshakes  atomic.Uint64
-	ipIDCounter atomic.Uint32
+	mu            sync.Mutex
+	handleRW      sync.RWMutex
+	api           *wdAPI
+	handle        syscall.Handle
+	ecmp          *ecmpManager
+	lastOpts      Options
+	running       bool
+	stopping      atomic.Bool
+	loopDone      chan struct{}
+	lastError     string
+	established   []establishedEntry
+	fakesSent     atomic.Uint64
+	handshakes    atomic.Uint64
+	ipIDCounter   atomic.Uint32
+	dscpWanted    atomic.Bool
+	dscpVoice     atomic.Uint32
+	dscpGame      atomic.Uint32
+	dscpProbePort atomic.Uint32
+	dscpProbeVal  atomic.Uint32
+	dscpStatus    string
+	dscpProbed    bool
+	dscpProbing   bool
+	dscpStopCh    chan struct{}
+	dscpWG        sync.WaitGroup
 }
 
 // NewEngine creates an idle Handshake-Only Dynamic GameFilter engine.
@@ -275,18 +286,55 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	e.handle = h
 	e.handleRW.Unlock()
 	e.ecmp = ecmpMgr
+	e.lastOpts = opts
 	e.running = true
 	e.stopping.Store(false)
 	e.lastError = ""
 	e.established = nil
+	e.dscpVoice.Store(0)
+	e.dscpGame.Store(0)
+	e.dscpProbePort.Store(0)
+	e.dscpProbeVal.Store(0)
+	e.dscpProbed = false
+	e.dscpProbing = false
+	e.dscpWanted.Store(opts.DSCPQoS)
+	e.dscpStopCh = make(chan struct{})
+	if opts.DSCPQoS {
+		e.dscpStatus = "probing"
+	} else {
+		e.dscpStatus = "disabled"
+	}
 	done := make(chan struct{})
 	e.loopDone = done
 	e.mu.Unlock()
 
-	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_discord=%v | ecmp_game=%v | cutoff в ядре после %d пакетов)",
-		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning, ecmpMgr != nil && opts.IncludeGames && opts.GameECMPPinning, CutoffAfterPackets)
+	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_discord=%v | ecmp_game=%v | dscp_qos=%v | cutoff в ядре после %d пакетов)",
+		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning, ecmpMgr != nil && opts.IncludeGames && opts.GameECMPPinning, opts.DSCPQoS, CutoffAfterPackets)
 	go e.runLoop(api, h, ecmpMgr, opts, gameBlob, discordBlob, quicBlob, done)
+	if opts.DSCPQoS {
+		e.startDSCPProbeAsync(opts)
+	}
 	return nil
+}
+
+// SetDSCPQoS toggles IPv4 DSCP QoS marking at runtime without restarting WinDivert or ECMP.
+func (e *Engine) SetDSCPQoS(enabled bool) {
+	e.mu.Lock()
+	e.dscpWanted.Store(enabled)
+	e.lastOpts.DSCPQoS = enabled
+	if !enabled {
+		e.dscpVoice.Store(0)
+		e.dscpGame.Store(0)
+		e.dscpStatus = "disabled"
+		e.mu.Unlock()
+		return
+	}
+	shouldProbe := e.running && !e.stopping.Load() && !e.dscpProbing
+	opts := e.lastOpts
+	e.mu.Unlock()
+	if shouldProbe {
+		e.startDSCPProbeAsync(opts)
+	}
 }
 
 // Stop shuts down and closes the active WinDivert handle cleanly so WinDivert64.sys can unload.
@@ -300,7 +348,16 @@ func (e *Engine) Stop() {
 	api := e.api
 	ecmpMgr := e.ecmp
 	done := e.loopDone
+	var dscpStop chan struct{}
+	if e.dscpStopCh != nil {
+		dscpStop = e.dscpStopCh
+		e.dscpStopCh = nil
+	}
 	e.mu.Unlock()
+
+	if dscpStop != nil {
+		close(dscpStop)
+	}
 
 	// Tear down ECMP inbound NAT handle & reserved sockets first so no goroutines inject on outH
 	if ecmpMgr != nil {
@@ -321,6 +378,7 @@ func (e *Engine) Stop() {
 		case <-time.After(1500 * time.Millisecond):
 		}
 	}
+	e.dscpWG.Wait()
 
 	e.mu.Lock()
 	e.running = false
@@ -329,6 +387,11 @@ func (e *Engine) Stop() {
 	e.handleRW.Unlock()
 	e.ecmp = nil
 	e.established = nil
+	e.dscpVoice.Store(0)
+	e.dscpGame.Store(0)
+	e.dscpProbePort.Store(0)
+	e.dscpProbeVal.Store(0)
+	e.dscpProbing = false
 	e.mu.Unlock()
 }
 
@@ -355,6 +418,9 @@ func (e *Engine) Stats() Stats {
 		ECMPBestRTTMs:       ecmpBestRTT,
 		GameECMPMappedFlows: gameECMPMapped,
 		GameECMPBestRTTMs:   gameECMPBestRTT,
+		DSCPStatus:          e.dscpStatus,
+		DSCPVoice:           uint8(e.dscpVoice.Load()),
+		DSCPGame:            uint8(e.dscpGame.Load()),
 		LastError:           e.lastError,
 	}
 }
@@ -468,6 +534,16 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			continue
 		}
 
+		// 0. Kordon's single-socket interleaved DSCP QoS self-check probes (0/CS4/EF).
+		if pp := e.dscpProbePort.Load(); pp != 0 && uint32(srcPort) == pp {
+			if dscpVal := uint8(e.dscpProbeVal.Load()); dscpVal > 0 {
+				SetIPv4DSCP(pkt, dscpVal)
+				api.calcPacketChecksums(pkt, &addr)
+			}
+			api.sendPacket(curH, pkt, &addr)
+			continue
+		}
+
 		// 1. Kordon's own ECMP Smart-Port probes: inject TSPU fakes on packet #1
 		// (using a 2s window per port so Probe #2 measures pure wire RTT with zero fakes).
 		if ecmpMgr != nil {
@@ -494,6 +570,17 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			if entry := ecmpMgr.LookupOutbound(key); entry != nil {
 				entry.lastSeen.Store(time.Now().UnixNano())
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
+				if e.dscpWanted.Load() {
+					var dscp uint8
+					if entry.isGame {
+						dscp = uint8(e.dscpGame.Load())
+					} else {
+						dscp = uint8(e.dscpVoice.Load())
+					}
+					if dscp > 0 {
+						SetIPv4DSCP(pkt, dscp)
+					}
+				}
 				api.calcPacketChecksums(pkt, &addr)
 				api.sendPacket(curH, pkt, &addr)
 				continue
@@ -504,7 +591,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		}
 
 		ownerExe := ownerRes.OwnerExe(srcPort)
-		isDiscord := IsDiscordProcess(ownerExe) || (opts.IncludeDiscordVoice && IsDiscordVoicePort(dstPort))
+		isDiscord := ClassifyDiscordUDPFlow(ownerExe, dstPort, opts.IncludeDiscordVoice)
 		if isDiscord && !opts.IncludeDiscordVoice {
 			api.sendPacket(curH, pkt, &addr)
 			continue
@@ -637,6 +724,17 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 						if _, dDstIP, dSrcP, dDstP, _, dValid := ParseIPv4UDP(dpkt); dValid {
 							if entry := ecmpMgr.LookupOutbound(FlowTuple{SrcPort: dSrcP, DstIP: dDstIP.String(), DstPort: dDstP}); entry != nil {
 								RewriteUDPSrcPort(dpkt, entry.mappedPort)
+								if e.dscpWanted.Load() {
+									var dscp uint8
+									if entry.isGame {
+										dscp = uint8(e.dscpGame.Load())
+									} else {
+										dscp = uint8(e.dscpVoice.Load())
+									}
+									if dscp > 0 {
+										SetIPv4DSCP(dpkt, dscp)
+									}
+								}
 								api.calcPacketChecksums(dpkt, &dAddr)
 							}
 						}

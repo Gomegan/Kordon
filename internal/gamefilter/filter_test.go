@@ -564,3 +564,211 @@ func TestSTUNQoSFakesAndDetectRobloxRnaHandshake(t *testing.T) {
 		t.Fatalf("legacy RakNet packet must not match ProtoRobloxRna, got %v", p)
 	}
 }
+
+func TestSourceGetChallengeExpandedUnrealAndRegionalQoSPorts(t *testing.T) {
+	buildPkt := func(dstPort uint16, payload []byte) []byte {
+		pkt := make([]byte, 20+8+len(payload))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 128
+		pkt[9] = 17
+		copy(pkt[12:16], net.IPv4(192, 168, 0, 10).To4())
+		copy(pkt[16:20], net.IPv4(185, 25, 180, 12).To4())
+		binary.BigEndian.PutUint16(pkt[20:22], 54500)
+		binary.BigEndian.PutUint16(pkt[22:24], dstPort)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
+		copy(pkt[28:], payload)
+		binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
+		binary.BigEndian.PutUint16(pkt[26:28], udpChecksum(pkt[12:16], pkt[16:20], pkt[20:]))
+		return pkt
+	}
+
+	// 1. Source / GoldSrc / Quake3 stateless getchallenge detection & reply validation
+	if ProtoSource.String() != "Source" {
+		t.Fatalf("expected ProtoSource.String() == \"Source\", got %q", ProtoSource.String())
+	}
+	srcReq := []byte{0xFF, 0xFF, 0xFF, 0xFF, 'q', 0x01, 0x02, 0x03, 0x04}
+	goldSrcReq := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, []byte("getchallenge steam\n")...)
+	q3Req := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, []byte("getchallenge")...)
+	for name, req := range map[string][]byte{"source_q": srcReq, "goldsrc": goldSrcReq, "quake3": q3Req} {
+		if proto, _ := DetectGameStatelessHandshake(buildPkt(27015, req), "hl2.exe"); proto != ProtoSource {
+			t.Fatalf("%s: expected ProtoSource, got %v", name, proto)
+		}
+	}
+	// Reject A2S_INFO ('T'), A2S_PLAYER ('U'), A2S_RULES ('V'), stateful connect ('k' / "connect"), and Valve SDR exes
+	for name, req := range map[string][]byte{
+		"a2s_info":   append([]byte{0xFF, 0xFF, 0xFF, 0xFF, 'T'}, []byte("Source Engine Query\x00")...),
+		"a2s_player": {0xFF, 0xFF, 0xFF, 0xFF, 'U', 0xFF, 0xFF, 0xFF, 0xFF},
+		"a2s_rules":  {0xFF, 0xFF, 0xFF, 0xFF, 'V', 0xFF, 0xFF, 0xFF, 0xFF},
+		"connect_k":  append([]byte{0xFF, 0xFF, 0xFF, 0xFF, 'k'}, bytes.Repeat([]byte{0x01}, 16)...),
+		"connect_str": append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, []byte("connect \"\\proto\\68\"")...),
+	} {
+		if proto, _ := DetectGameStatelessHandshake(buildPkt(27015, req), "hl2.exe"); proto != ProtoNone {
+			t.Fatalf("%s: must be rejected (ProtoNone), got %v", name, proto)
+		}
+	}
+	for _, excl := range []string{"cs2.exe", "dota2.exe"} {
+		if proto, _ := DetectGameStatelessHandshake(buildPkt(27015, srcReq), excl); proto != ProtoNone {
+			t.Fatalf("%s must remain excluded from Source ECMP, got %v", excl, proto)
+		}
+	}
+	// Validate Source/Quake3 challenge replies strictly
+	srcRsp := []byte{0xFF, 0xFF, 0xFF, 0xFF, 'A', 0x11, 0x22, 0x33, 0x44}
+	q3Rsp := append([]byte{0xFF, 0xFF, 0xFF, 0xFF}, []byte("challengeResponse 123456")...)
+	if !ValidateGameStatelessReply(ProtoSource, srcReq, srcRsp) {
+		t.Fatalf("expected Source 'A' challenge reply valid")
+	}
+	if !ValidateGameStatelessReply(ProtoSource, q3Req, q3Rsp) {
+		t.Fatalf("expected Quake3 challengeResponse reply valid")
+	}
+	if ValidateGameStatelessReply(ProtoSource, srcReq, []byte{0xFF, 0xFF, 0xFF, 0xFF, 'B', 0x01, 0x02, 0x03, 0x04}) {
+		t.Fatalf("expected non-challenge 'B' reply rejected")
+	}
+
+	// 2. Expanded Unreal Engine 4/5 executables + -WinGDK-Shipping.exe suffix
+	for _, ue := range []string{
+		"sotgame.exe",
+		"squadgame.exe",
+		"pioneergame.exe",
+		"borderlands3.exe",
+		"wonderlands.exe",
+		"Palworld-WinGDK-Shipping.exe",
+	} {
+		if !IsUnrealGameExe(ue) {
+			t.Fatalf("expected IsUnrealGameExe(%q)=true", ue)
+		}
+	}
+	for _, bad := range []string{"valorant-win64-shipping.exe", "chrome.exe", "cs2.exe"} {
+		if IsUnrealGameExe(bad) {
+			t.Fatalf("expected IsUnrealGameExe(%q)=false", bad)
+		}
+	}
+
+	// 3. Regional QoS lightweight fake profiles (:22222, :3478, :3479, :19302, :5055, :5056)
+	for _, port := range []uint16{22222, 3478, 3479, 19302, 5055, 5056} {
+		if !IsRegionalQoSPort(port) {
+			t.Fatalf("expected IsRegionalQoSPort(%d)=true", port)
+		}
+		if got := GameHandshakePackets(port); got != 1 {
+			t.Fatalf("GameHandshakePackets(%d)=%d, want 1", port, got)
+		}
+		if got := GameHandshakeFakeCount(port, 1); got != 2 {
+			t.Fatalf("GameHandshakeFakeCount(%d, 1)=%d, want 2", port, got)
+		}
+		if got := GameHandshakeFakeCount(port, 2); got != 0 {
+			t.Fatalf("GameHandshakeFakeCount(%d, 2)=%d, want 0", port, got)
+		}
+	}
+	for _, port := range []uint16{PhotonMasterPort, PhotonGamePingPort} {
+		if proto, _ := DetectGameStatelessHandshake(buildPkt(port, bytes.Repeat([]byte{0x41}, 32)), "sotgame.exe"); proto != ProtoNone {
+			t.Fatalf("Photon QoS port %d must be skipped by DetectGameStatelessHandshake, got %v", port, proto)
+		}
+	}
+}
+
+func TestSetIPv4DSCPPreservesECNAndMatchesWinDivertChecksums(t *testing.T) {
+	pkt := make([]byte, 20+8+16)
+	pkt[0] = 0x45
+	pkt[1] = 0x03 // ECN = CE (bits 1..0) must be preserved
+	binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+	pkt[8] = 128
+	pkt[9] = 17
+	copy(pkt[12:16], net.IPv4(192, 168, 0, 100).To4())
+	copy(pkt[16:20], net.IPv4(162, 159, 207, 0).To4())
+	binary.BigEndian.PutUint16(pkt[20:22], 54100)
+	binary.BigEndian.PutUint16(pkt[22:24], 3478)
+	binary.BigEndian.PutUint16(pkt[24:26], uint16(8+16))
+	pkt[10], pkt[11] = 0, 0
+	binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
+	origUDPCS := udpChecksum(pkt[12:16], pkt[16:20], pkt[20:])
+	binary.BigEndian.PutUint16(pkt[26:28], origUDPCS)
+
+	for _, tc := range []struct {
+		dscp    uint8
+		wantTOS uint8
+	}{
+		{DSCPGameCS4, 0x83}, // (32<<2) | 0x03
+		{DSCPVoiceEF, 0xBB}, // (46<<2) | 0x03
+	} {
+		if !SetIPv4DSCP(pkt, tc.dscp) {
+			t.Fatalf("SetIPv4DSCP(%d) returned false", tc.dscp)
+		}
+		if pkt[1] != tc.wantTOS {
+			t.Fatalf("DSCP %d: got TOS=0x%02x want 0x%02x", tc.dscp, pkt[1], tc.wantTOS)
+		}
+		if got, ok := GetIPv4DSCP(pkt); !ok || got != tc.dscp {
+			t.Fatalf("GetIPv4DSCP: got=%d ok=%v want=%d", got, ok, tc.dscp)
+		}
+		if gotUDPCS := binary.BigEndian.Uint16(pkt[26:28]); gotUDPCS != origUDPCS {
+			t.Fatalf("SetIPv4DSCP must not alter UDP checksum: got=0x%04x want=0x%04x", gotUDPCS, origUDPCS)
+		}
+		if runtime.GOOS == "windows" {
+			dllPath := filepath.Join("..", "..", "engine", "bin", "WinDivert.dll")
+			if _, err := os.Stat(dllPath); err == nil {
+				wdCopy := append([]byte(nil), pkt...)
+				wdCopy[10], wdCopy[11] = 0, 0
+				if err := CalcChecksumsWithDLL(dllPath, wdCopy); err != nil {
+					t.Fatalf("WinDivertHelperCalcChecksums failed: %v", err)
+				}
+				if pkt[10] != wdCopy[10] || pkt[11] != wdCopy[11] {
+					t.Fatalf("DSCP %d IPv4 checksum mismatch: Go=%02x%02x WinDivert=%02x%02x",
+						tc.dscp, pkt[10], pkt[11], wdCopy[10], wdCopy[11])
+				}
+			}
+		}
+	}
+
+	if SetIPv4DSCP([]byte{0x60, 0x00}, DSCPVoiceEF) {
+		t.Fatalf("non-IPv4/short packet must return false")
+	}
+}
+
+func TestEvaluateDSCPProbeVerdicts(t *testing.T) {
+	cases := []struct {
+		name      string
+		base      dscpProbeStats
+		cs4       dscpProbeStats
+		ef        dscpProbeStats
+		wantVoice uint8
+		wantGame  uint8
+		wantStat  string
+	}{
+		{"all_ok", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 32}, dscpProbeStats{3, 3, 35}, DSCPVoiceEF, DSCPGameCS4, "ok"},
+		{"ef_dropped_degrades_to_cs4", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 31}, dscpProbeStats{3, 0, 0}, DSCPGameCS4, DSCPGameCS4, "degraded_ef"},
+		{"ef_latency_spike_degrades_to_cs4", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 34}, dscpProbeStats{3, 3, 120}, DSCPGameCS4, DSCPGameCS4, "degraded_ef"},
+		{"cs4_dropped_keeps_ef", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 1, 30}, dscpProbeStats{3, 3, 32}, DSCPVoiceEF, DSCPDefault, "degraded_cs4"},
+		{"both_dropped_blocked", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 0, 0}, dscpProbeStats{3, 1, 30}, DSCPDefault, DSCPDefault, "blocked"},
+		{"both_slow_blocked", dscpProbeStats{3, 3, 50}, dscpProbeStats{3, 3, 130}, dscpProbeStats{3, 3, 140}, DSCPDefault, DSCPDefault, "blocked"},
+		{"base_failed_unverified", dscpProbeStats{3, 1, 30}, dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 30}, DSCPDefault, DSCPDefault, "unverified"},
+	}
+	for _, tc := range cases {
+		got := evaluateDSCPProbe(tc.base, tc.cs4, tc.ef)
+		if got.voiceDSCP != tc.wantVoice || got.gameDSCP != tc.wantGame || got.status != tc.wantStat {
+			t.Errorf("%s: got %+v, want voice=%d game=%d status=%q", tc.name, got, tc.wantVoice, tc.wantGame, tc.wantStat)
+		}
+	}
+}
+
+func TestClassifyDiscordUDPFlowDoesNotHijackRobloxPort50029(t *testing.T) {
+	cases := []struct {
+		exe     string
+		port    uint16
+		include bool
+		want    bool
+	}{
+		{"robloxplayerbeta.exe", 50029, true, false},
+		{"fortniteclient-win64-shipping.exe", 50050, true, false},
+		{"chrome.exe", 50010, true, false},
+		{"discord.exe", 50029, true, true},
+		{"discorddevelopment.exe", 19304, true, true},
+		{"discord.exe", 19304, false, true},
+		{"", 50029, true, true},
+		{"", 50029, false, false},
+		{"", 53132, true, false},
+	}
+	for _, tc := range cases {
+		if got := ClassifyDiscordUDPFlow(tc.exe, tc.port, tc.include); got != tc.want {
+			t.Errorf("ClassifyDiscordUDPFlow(%q, %d, %v) = %v, want %v", tc.exe, tc.port, tc.include, got, tc.want)
+		}
+	}
+}

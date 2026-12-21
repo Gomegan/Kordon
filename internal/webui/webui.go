@@ -55,12 +55,14 @@ type Server struct {
 	OnStop             func()
 	OnAntiCheatSafe    func()
 	OnOpenURL          func(string) error
-	OnRestoreDNS       func() error
-	OnFullUninstall    func() error
-	OnStopConflicts    func() ([]string, error)
-	OnStopVPNs         func() ([]string, error)
-	OnUpdateRestart    func(exePath string)
-	OnShutdown         func()
+	OnRestoreDNS          func() error
+	OnFullUninstall       func() error
+	OnStopConflicts       func() ([]string, error)
+	OnStopVPNs            func() ([]string, error)
+	OnUpdateRestart       func(exePath string)
+	OnShutdown            func()
+	NetThrottleStatusFunc func() l3engine.NetThrottleStatus
+	OnSetNetThrottle      func(enabled bool) (l3engine.NetThrottleStatus, error)
 
 	updateApplying atomic.Bool
 }
@@ -137,6 +139,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	mux.HandleFunc("/api/conflicts/stop", s.handleStopConflicts)
 	mux.HandleFunc("/api/vpns/stop", s.handleStopVPNs)
 	mux.HandleFunc("/api/dns/restore", s.handleRestoreDNS)
+	mux.HandleFunc("/api/system/net-throttle", s.handleNetThrottle)
 	mux.HandleFunc("/api/system/uninstall", s.handleFullUninstall)
 	mux.HandleFunc("/api/diagnostics/report", s.handleDiagnosticsReport)
 	mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
@@ -198,6 +201,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.TGBridge != nil {
 		tgBridgeSt = s.TGBridge.Status()
 	}
+	var netThrottleSt l3engine.NetThrottleStatus
+	if s.NetThrottleStatusFunc != nil {
+		netThrottleSt = s.NetThrottleStatusFunc()
+	}
 	synthStep, synthTotal := s.Synthesizer.ProgressStep()
 	payload := map[string]any{
 		"version":            updater.CurrentVersion,
@@ -207,6 +214,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"anticheat":          s.Guard.Status(),
 		"nodriver":           noDrv,
 		"tg_bridge":          tgBridgeSt,
+		"net_throttle":       netThrottleSt,
 		"local_dns_on":       localDNSOn,
 		"ipv6_guard_active":  ipv6Guard,
 		"ai_status":          aiSt,
@@ -885,6 +893,32 @@ func (s *Server) handleRestoreDNS(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"status": "restored"})
 }
 
+func (s *Server) handleNetThrottle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.OnSetNetThrottle == nil {
+		w.WriteHeader(http.StatusNotImplemented)
+		writeJSON(w, map[string]string{"error": "недоступно в этой сборке"})
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	st, err := s.OnSetNetThrottle(req.Enabled)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, st)
+}
+
 func (s *Server) handleFullUninstall(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -958,9 +992,15 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 	}
 	fmt.Fprintf(&b, "CustomDomains=%d ExcludeDomains=%d QUICDropDomains=%d\n",
 		len(p.CustomDomains), len(p.ExcludeDomains), len(p.QUICDropDomains))
-	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms game_ecmp=%d (%dms)\n",
+	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms game_ecmp=%d (%dms) dscp=%s(v=%d,g=%d)\n",
 		st.GameFilter.Running, st.GameFilter.BypassedServers, st.GameFilter.ECMPMappedFlows, st.GameFilter.ECMPBestRTTMs,
-		st.GameFilter.GameECMPMappedFlows, st.GameFilter.GameECMPBestRTTMs)
+		st.GameFilter.GameECMPMappedFlows, st.GameFilter.GameECMPBestRTTMs,
+		st.GameFilter.DSCPStatus, st.GameFilter.DSCPVoice, st.GameFilter.DSCPGame)
+	if s.NetThrottleStatusFunc != nil {
+		nt := s.NetThrottleStatusFunc()
+		fmt.Fprintf(&b, "NetThrottle: enabled=%v reboot_required=%v managed=%v val=%d\n",
+			nt.Enabled, nt.RebootRequired, nt.Managed, nt.CurrentValue)
+	}
 	fmt.Fprintf(&b, "Conflicts=%v ActiveVPN=%q ActiveGame=%q\n", ac.Conflicts, ac.ActiveVPN, ac.ActiveGame)
 
 	if len(health) > 0 {

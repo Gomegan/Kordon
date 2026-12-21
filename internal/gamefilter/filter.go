@@ -36,6 +36,12 @@ const (
 	// so Roblox picks the genuinely closest EU datacenter (Frankfurt/Amsterdam).
 	STUNQoSPort uint16 = 3478
 
+	// Additional regional latency/matchmaking QoS probe ports (alt STUN/WebRTC & Photon Cloud pings).
+	STUNAltQoSPort     uint16 = 3479
+	GoogleSTUNQoSPort  uint16 = 19302
+	PhotonMasterPort   uint16 = 5055
+	PhotonGamePingPort uint16 = 5056
+
 	// QoSHandshakePacketsPerFlow limits UDP QoS fake injection strictly to packet #1 so follow-up
 	// RTT samples measure pure wire latency with zero serialization inflation.
 	QoSHandshakePacketsPerFlow = 1
@@ -49,12 +55,28 @@ const (
 	// from parallel synthesis ports 41000..42999).
 	GameECMPPortMin uint16 = 43000
 	GameECMPPortMax uint16 = 43127
+
+	// Standard DiffServ Code Points (RFC 2474 / RFC 3246 / RFC 4594) for home-router QoS / WMM.
+	DSCPDefault uint8 = 0
+	DSCPGameCS4 uint8 = 32 // CS4 (TOS 0x80) for real-time gaming UDP
+	DSCPVoiceEF uint8 = 46 // EF  (TOS 0xB8) for Discord Voice UDP
 )
+
+// IsRegionalQoSPort reports whether dstPort is a known UDP latency/region QoS probe port
+// where only a lightweight packet #1 fake burst should be injected (and ECMP cloning is skipped).
+func IsRegionalQoSPort(dstPort uint16) bool {
+	switch dstPort {
+	case FortniteQoSPort, STUNQoSPort, STUNAltQoSPort, GoogleSTUNQoSPort, PhotonMasterPort, PhotonGamePingPort:
+		return true
+	default:
+		return false
+	}
+}
 
 // GameHandshakePackets returns how many initial outgoing UDP packets on a game flow to dstPort
 // receive ACTIVE_GAME_UDP desync fakes before the handshake phase is counted as done.
 func GameHandshakePackets(dstPort uint16) int {
-	if dstPort == FortniteQoSPort || dstPort == STUNQoSPort {
+	if IsRegionalQoSPort(dstPort) {
 		return QoSHandshakePacketsPerFlow
 	}
 	return HandshakePacketsPerFlow
@@ -66,7 +88,7 @@ func GameHandshakeFakeCount(dstPort uint16, pktCount int) int {
 	if pktCount <= 0 || pktCount > GameHandshakePackets(dstPort) {
 		return 0
 	}
-	if dstPort == FortniteQoSPort || dstPort == STUNQoSPort {
+	if IsRegionalQoSPort(dstPort) {
 		return QoSFakesPerHandshakePacket
 	}
 	return FakesPerHandshakePacket
@@ -196,12 +218,27 @@ func IsDiscordProcess(exeName string) bool {
 	return false
 }
 
+// ClassifyDiscordUDPFlow determines whether an outbound UDP flow belongs to Discord Voice/Stream.
+// When the owning process name is known, ONLY Discord executables match (preventing games like
+// Roblox whose match ports overlap 50000..50500 from being misclassified as Discord and skipping
+// Game ECMP Smart-Port). The port fallback applies strictly when ownerExe is unknown (empty).
+func ClassifyDiscordUDPFlow(ownerExe string, dstPort uint16, includeDiscordVoice bool) bool {
+	if IsDiscordProcess(ownerExe) {
+		return true
+	}
+	if ownerExe != "" {
+		return false
+	}
+	return includeDiscordVoice && IsDiscordVoicePort(dstPort)
+}
+
 // Options configures optional protocol extensions inside the Handshake-Only Dynamic GameFilter.
 type Options struct {
 	IncludeGames        bool // intercept & punch game UDP flows (1024-65535) with ACTIVE_GAME_UDP
 	IncludeDiscordVoice bool // take over Discord Voice/Stream UDP (19294-19344, 50000-50100) with 0ms kernel cutoff
 	DiscordECMPPinning  bool // probe & pin Discord Voice/Stream flows to lowest-RTT, 0%-loss ECMP local UDP ports
 	GameECMPPinning     bool // probe & pin Tier-1 stateless game handshakes (RakNet/Unreal/STUN/DTLS-HVR) to fast ECMP ports
+	DSCPQoS             bool // auto-verified IPv4 DSCP QoS marking (EF=46 Discord Voice, CS4=32 Games)
 }
 
 // NATMapping describes one active Discord ECMP Smart-Port SNAT/DNAT binding.
@@ -235,6 +272,9 @@ type Stats struct {
 	ECMPBestRTTMs       int64    `json:"ecmp_best_rtt_ms,omitempty"`
 	GameECMPMappedFlows int      `json:"game_ecmp_mapped_flows,omitempty"`
 	GameECMPBestRTTMs   int64    `json:"game_ecmp_best_rtt_ms,omitempty"`
+	DSCPStatus          string   `json:"dscp_status,omitempty"`
+	DSCPVoice           uint8    `json:"dscp_voice,omitempty"`
+	DSCPGame            uint8    `json:"dscp_game,omitempty"`
 	LastError           string   `json:"last_error,omitempty"`
 }
 
@@ -393,6 +433,68 @@ func udpChecksum(srcIP, dstIP, udpSeg []byte) uint16 {
 	return cs
 }
 
+// GetIPv4DSCP returns the 6-bit DiffServ Code Point from an IPv4 packet header.
+func GetIPv4DSCP(pkt []byte) (uint8, bool) {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return 0, false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return 0, false
+	}
+	return pkt[1] >> 2, true
+}
+
+// SetIPv4DSCP writes the 6-bit DSCP field in an IPv4 packet header while preserving the
+// two lower ECN bits and recalculating only the IPv4 header checksum (UDP checksum unchanged).
+func SetIPv4DSCP(pkt []byte, dscp uint8) bool {
+	if len(pkt) < 20 || pkt[0]>>4 != 4 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl {
+		return false
+	}
+	pkt[1] = ((dscp & 0x3F) << 2) | (pkt[1] & 0x03)
+	pkt[10], pkt[11] = 0, 0
+	binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:ihl]))
+	return true
+}
+
+type dscpProbeStats struct {
+	sent  int
+	ok    int
+	avgMs int64
+}
+
+type dscpVerdict struct {
+	voiceDSCP uint8
+	gameDSCP  uint8
+	status    string
+}
+
+// evaluateDSCPProbe selects safe DSCP markings based on interleaved single-socket A/B/C STUN probes.
+// Never enables a DSCP class that suffers drops (<2/3 replies) or >2x (+40ms floor) latency inflation.
+func evaluateDSCPProbe(base, cs4, ef dscpProbeStats) dscpVerdict {
+	if base.ok < 2 {
+		return dscpVerdict{status: "unverified"}
+	}
+	maxAllowedMs := max(base.avgMs*2, base.avgMs+40)
+	cs4OK := cs4.ok >= 2 && cs4.avgMs <= maxAllowedMs
+	efOK := ef.ok >= 2 && ef.avgMs <= maxAllowedMs
+
+	switch {
+	case cs4OK && efOK:
+		return dscpVerdict{voiceDSCP: DSCPVoiceEF, gameDSCP: DSCPGameCS4, status: "ok"}
+	case cs4OK && !efOK:
+		return dscpVerdict{voiceDSCP: DSCPGameCS4, gameDSCP: DSCPGameCS4, status: "degraded_ef"}
+	case !cs4OK && efOK:
+		return dscpVerdict{voiceDSCP: DSCPVoiceEF, gameDSCP: DSCPDefault, status: "degraded_cs4"}
+	default:
+		return dscpVerdict{status: "blocked"}
+	}
+}
+
 const (
 	// ecmpProbeSSRCMagic marks Kordon's own 74-byte Discord IP Discovery probe packets
 	// ("KOR\0") so stray late replies can be cleanly dropped and never reach Discord.exe.
@@ -443,6 +545,7 @@ const (
 	ProtoDTLS
 	ProtoUnreal
 	ProtoRobloxRna
+	ProtoSource
 )
 
 func (p GameHandshakeProto) String() string {
@@ -457,6 +560,8 @@ func (p GameHandshakeProto) String() string {
 		return "Unreal"
 	case ProtoRobloxRna:
 		return "Roblox-Rna"
+	case ProtoSource:
+		return "Source"
 	default:
 		return "none"
 	}
@@ -480,16 +585,21 @@ func IsUnrealGameExe(exeName string) bool {
 		"rocketleague.exe",
 		"discovery.exe",
 		"arkascended.exe",
-		"shootergame.exe":
+		"shootergame.exe",
+		"sotgame.exe",
+		"squadgame.exe",
+		"pioneergame.exe",
+		"borderlands3.exe",
+		"wonderlands.exe":
 		return true
 	}
-	return strings.HasSuffix(low, "-win64-shipping.exe")
+	return strings.HasSuffix(low, "-win64-shipping.exe") || strings.HasSuffix(low, "-wingdk-shipping.exe")
 }
 
 // DetectGameStatelessHandshake inspects a raw outgoing IPv4+UDP Packet #1 and classifies whether
 // it is a Tier-1 stateless handshake safe for parallel ECMP Smart-Port probing.
-// STUN (:3478/:3479/:19302) is intentionally excluded so multi-datacenter region ping sweeps
-// (e.g. Roblox probing 25 STUN servers at once) never exhaust the reserved port pool.
+// Regional QoS ports (:22222, :3478, :3479, :19302, :5055, :5056) are intentionally excluded so
+// multi-datacenter ping sweeps never exhaust the reserved port pool.
 func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakeProto, []byte) {
 	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
 		return ProtoNone, nil
@@ -499,8 +609,7 @@ func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakePro
 		return ProtoNone, nil
 	}
 	dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
-	if dstPort == FortniteQoSPort || dstPort == 443 || dstPort == 53 ||
-		dstPort == 3478 || dstPort == 3479 || dstPort == 19302 ||
+	if IsRegionalQoSPort(dstPort) || dstPort == 443 || dstPort == 53 ||
 		IsDiscordVoicePort(dstPort) || IsExcludedNonGameProcess(ownerExe) {
 		return ProtoNone, nil
 	}
@@ -512,7 +621,7 @@ func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakePro
 		end = ihl + udpLen
 	}
 	payload := pkt[ihl+8 : end]
-	if len(payload) < 16 {
+	if len(payload) < 9 {
 		return ProtoNone, nil
 	}
 
@@ -527,7 +636,13 @@ func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakePro
 			return ProtoDTLS, payload
 		}
 	}
-	// 3. Unreal Engine StatelessConnectHandlerComponent initial handshake packet
+	// 3. Source / GoldSrc / Quake3 stateless getchallenge (0xFFFFFFFF + 'q' or "getchallenge")
+	if len(payload) >= 9 && len(payload) <= 96 &&
+		payload[0] == 0xFF && payload[1] == 0xFF && payload[2] == 0xFF && payload[3] == 0xFF &&
+		(payload[4] == 'q' || bytes.HasPrefix(payload[4:], []byte("getchallenge"))) {
+		return ProtoSource, payload
+	}
+	// 4. Unreal Engine StatelessConnectHandlerComponent initial handshake packet
 	if IsUnrealGameExe(ownerExe) && len(payload) >= 20 && len(payload) <= 128 {
 		return ProtoUnreal, payload
 	}
@@ -627,6 +742,10 @@ func ValidateGameStatelessReply(proto GameHandshakeProto, reqPayload, replyPaylo
 		return len(replyPayload) >= 14 && replyPayload[0] == 0x16 && replyPayload[1] == 0xFE && replyPayload[13] == 0x03
 	case ProtoUnreal:
 		return len(replyPayload) >= 8 && len(replyPayload) <= 256
+	case ProtoSource:
+		return len(replyPayload) >= 9 && len(replyPayload) <= 512 &&
+			replyPayload[0] == 0xFF && replyPayload[1] == 0xFF && replyPayload[2] == 0xFF && replyPayload[3] == 0xFF &&
+			(replyPayload[4] == 'A' || bytes.HasPrefix(replyPayload[4:], []byte("challengeResponse")))
 	default:
 		return false
 	}

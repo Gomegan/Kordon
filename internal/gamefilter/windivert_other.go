@@ -18,6 +18,8 @@ func (e *Engine) Stats() Stats { return Stats{} }
 
 func (e *Engine) ReprobeECMP() (int, int64) { return 0, 0 }
 
+func (e *Engine) SetDSCPQoS(enabled bool) {}
+
 func CompileFilter(dllPath, filter string) error {
 	return fmt.Errorf("WinDivert is Windows-only")
 }

@@ -604,11 +604,31 @@ func isCleanCFStrategy(id string) bool {
 	return id != "fake_rst_disorder"
 }
 
+// isHopIndependentYTStrategy reports whether a YouTube strategy relies on hop-count-independent
+// TCP-level fooling (tcp_ts / tcp_seq+ack) rather than fragile AutoTTL, badsum, TCP MD5,
+// SYN payload, or fakeless splits. Remote EU GGC nodes (e.g. 74.125.*) often have asymmetric
+// hop counts where ip_autottl/badsum/tcp_md5 pass local GFE health targets (6/6) yet time out
+// on video streams, whereas TCP TS/SeqAck strategies pass reliably.
+func isHopIndependentYTStrategy(id string) bool {
+	switch id {
+	case "fake_ts_sferum",
+		"fake_seqack_disorder",
+		"fake_ts_up",
+		"fake_sochi_disorder",
+		"fakedsplit_clean",
+		"fakeddisorder_ts":
+		return true
+	default:
+		return false
+	}
+}
+
 func pickWinnerForClass(cls ServiceClass, scores []ClassScore, fallback string) string {
 	return pickTopForClass(cls, scores, fallback, 1)[0]
 }
 
-// pickTopForClass ranks strategy scores (higher Passed, fake preference on Discord/Cloudflare ties,
+// pickTopForClass ranks strategy scores (higher Passed, hop-independent TCP fooling on YouTube ties,
+// direct/Akamai-safe preference on Games ties, fake/clean preference on Discord/Cloudflare ties,
 // then lower AvgLatencyMs) and returns up to maxN distinct winning strategy IDs.
 func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, maxN int) []string {
 	if maxN <= 0 {
@@ -625,11 +645,18 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 	copy(ranked, scores)
 	preferFake := cls == ClassDiscord || cls == ClassCloudflare
 	preferDirect := cls == ClassGames
+	preferHopIndependentYT := cls == ClassYouTube
 
 	sort.SliceStable(ranked, func(i, j int) bool {
 		a, b := ranked[i], ranked[j]
 		if a.Passed != b.Passed {
 			return a.Passed > b.Passed
+		}
+		if a.Passed > 0 && preferHopIndependentYT {
+			ah, bh := isHopIndependentYTStrategy(a.StrategyID), isHopIndependentYTStrategy(b.StrategyID)
+			if ah != bh {
+				return ah
+			}
 		}
 		if a.Passed > 0 && preferDirect {
 			ad, bd := a.StrategyID == "direct_none", b.StrategyID == "direct_none"

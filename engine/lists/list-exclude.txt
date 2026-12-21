@@ -93,9 +93,6 @@ lesta.pw
 korabli.su
 tanksblitz.ru
 reg.ru
-epicgames.dev
-epicgames.com
-unrealengine.com
 riotgames.com
 riotgames.net
 riotcdn.net

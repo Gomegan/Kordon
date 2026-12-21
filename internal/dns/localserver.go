@@ -269,6 +269,7 @@ type LocalServer struct {
 	tgWebMu         sync.RWMutex
 	tgWebFallbackIP string
 	tgWebChecked    bool
+	tgWebFailed     bool
 	tgWebRefreshing atomic.Bool
 	probeTGWebHook  func(ctx context.Context, ipStr string) (int64, bool)
 
@@ -751,13 +752,13 @@ func (s *LocalServer) RefreshTwitchUpstreamPeriodic(ctx context.Context) {
 
 func (s *LocalServer) probeTwitchUpstream(ctx context.Context, dohURL string) (string, int64, string, bool) {
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-
 	qA, err := encodeDNSQuery("gql.twitch.tv", TypeA)
 	if err != nil {
+		cancel()
 		return "", 0, err.Error(), false
 	}
 	respWire, err := s.Resolver.doDoHPost(pCtx, dohURL, qA)
+	cancel()
 	if err != nil {
 		return "", 0, "DoH: " + err.Error(), false
 	}
@@ -765,7 +766,33 @@ func (s *LocalServer) probeTwitchUpstream(ctx context.Context, dohURL string) (s
 	if err != nil || len(ips) == 0 {
 		return "", 0, "пустой A-ответ", false
 	}
-	return s.verifyTwitchProxyIP(pCtx, ips[0].To4())
+	targetIP := ips[0].To4()
+	var lastReason string
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err().Error(), false
+		}
+		if attempt > 0 {
+			timer := time.NewTimer(150 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return "", 0, ctx.Err().Error(), false
+			}
+		}
+		aCtx, aCancel := context.WithTimeout(ctx, 6500*time.Millisecond)
+		ip, latMs, reason, ok := s.verifyTwitchProxyIP(aCtx, targetIP)
+		aCancel()
+		if ok {
+			return ip, latMs, "", true
+		}
+		lastReason = reason
+		if strings.Contains(reason, "Fastly") || strings.Contains(reason, "некорректный IP") {
+			break
+		}
+	}
+	return "", 0, lastReason, false
 }
 
 func (s *LocalServer) probeTwitchUDP(ctx context.Context, udpAddr string) (string, int64, string, bool) {
@@ -803,8 +830,8 @@ func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (strin
 	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
 		return "", 0, fmt.Sprintf("некорректный IP %v", ip), false
 	}
-	// Ignore direct Fastly/Twitch IPs (151.101.*, 146.75.*) which are not SNI proxies
-	if (ip[0] == 151 && ip[1] == 101) || (ip[0] == 146 && ip[1] == 75) {
+	// Ignore direct Fastly/Twitch IPs (151.101.*, 146.75.*, 199.232.*) which are not SNI proxies
+	if (ip[0] == 151 && ip[1] == 101) || (ip[0] == 146 && ip[1] == 75) || (ip[0] == 199 && ip[1] == 232) {
 		return "", 0, fmt.Sprintf("прямой Fastly IP %s (не прокси)", ip), false
 	}
 
@@ -929,6 +956,7 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 		changed := s.tgWebFallbackIP != ""
 		s.tgWebFallbackIP = ""
 		s.tgWebChecked = true
+		s.tgWebFailed = false
 		s.tgWebMu.Unlock()
 		if changed {
 			s.flushTelegramWebCache()
@@ -946,6 +974,7 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 				changed := s.tgWebFallbackIP != candIP
 				s.tgWebFallbackIP = candIP
 				s.tgWebChecked = true
+				s.tgWebFailed = false
 				s.tgWebMu.Unlock()
 				if changed {
 					s.flushTelegramWebCache()
@@ -960,6 +989,7 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 	changed := s.tgWebFallbackIP != ""
 	s.tgWebFallbackIP = ""
 	s.tgWebChecked = true
+	s.tgWebFailed = true
 	s.tgWebMu.Unlock()
 	if changed {
 		s.flushTelegramWebCache()
@@ -1513,8 +1543,23 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 	s.RefreshAIUpstream(ctx)
 }
 
+func (s *LocalServer) isTwitchDegraded() bool {
+	s.twitchMu.RLock()
+	defer s.twitchMu.RUnlock()
+	if !s.twitchUnlock.Load() {
+		return false
+	}
+	return s.twitchStatus.Checked && strings.TrimSpace(s.twitchStatus.ProxyIP) == ""
+}
+
+func (s *LocalServer) isTelegramWebDegraded() bool {
+	s.tgWebMu.RLock()
+	defer s.tgWebMu.RUnlock()
+	return s.tgWebChecked && s.tgWebFailed
+}
+
 // RunAIRefreshLoop verifies pinned AI/Twitch SNI proxies every 10 minutes, and retries every 60 seconds
-// while Gemini/AI is degraded so transient startup misses recover automatically without waiting 10 minutes.
+// while Gemini/AI, Twitch, or Telegram Web is degraded so transient startup misses recover automatically without waiting 10 minutes.
 func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 	if s == nil {
 		return
@@ -1539,8 +1584,16 @@ func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 					s.RefreshTwitchUpstreamPeriodic(ctx)
 				}
 				s.RefreshTelegramWebFallback(ctx)
-			} else if s.aiUnlock.Load() && s.isAIDegraded() {
-				s.RefreshAIUpstreamPeriodic(ctx)
+			} else {
+				if s.aiUnlock.Load() && s.isAIDegraded() {
+					s.RefreshAIUpstreamPeriodic(ctx)
+				}
+				if s.isTwitchDegraded() {
+					s.RefreshTwitchUpstreamPeriodic(ctx)
+				}
+				if s.isTelegramWebDegraded() {
+					s.RefreshTelegramWebFallback(ctx)
+				}
 			}
 		}
 	}

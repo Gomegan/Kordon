@@ -19,7 +19,7 @@ import (
 const (
 	maxActiveNATMappings            = 24
 	ecmpProbeCandidates             = 8
-	ecmpRobloxRaceCandidates        = 12
+	ecmpRobloxRaceCandidates        = 16
 	ecmpDiscordProbeCount           = 3
 	ecmpProbeSpacing                = 25 * time.Millisecond
 	ecmpGameProbeCount              = 4
@@ -30,6 +30,7 @@ const (
 	ecmpFirstReplyDrainWindow       = 550 * time.Millisecond
 	maxConcurrentGameProbes         = 3
 	ecmpStandbyTTL                  = 2 * time.Minute
+	ecmpStandbyRefreshAge           = 60 * time.Second
 	ecmpFallbackCooldown            = 3 * time.Minute
 	probeKindNone             uint8 = 0
 	probeKindDiscord          uint8 = 1
@@ -127,9 +128,10 @@ type ecmpManager struct {
 	pending          map[FlowTuple]*pendingFlow
 	probePorts       map[uint16]uint8
 	racePorts        map[natInKey]*firstReplyRace
-	standby          map[ecmpServerKey]*standbyPort
-	warming          map[ecmpServerKey]bool
-	fallbackUntil    map[ecmpServerKey]time.Time
+	standby            map[ecmpServerKey]*standbyPort
+	warming            map[ecmpServerKey]bool
+	lastStandbyAttempt map[ecmpServerKey]time.Time
+	fallbackUntil      map[ecmpServerKey]time.Time
 	loggedSrv        map[ecmpServerKey]time.Time
 	qosEntries       map[string]*activeNATEntry
 	qosWarming       map[string]bool
@@ -158,9 +160,10 @@ func newECMPManager(api *wdAPI, opts Options) *ecmpManager {
 		pending:       make(map[FlowTuple]*pendingFlow),
 		probePorts:    make(map[uint16]uint8),
 		racePorts:     make(map[natInKey]*firstReplyRace),
-		standby:       make(map[ecmpServerKey]*standbyPort),
-		warming:       make(map[ecmpServerKey]bool),
-		fallbackUntil: make(map[ecmpServerKey]time.Time),
+		standby:            make(map[ecmpServerKey]*standbyPort),
+		warming:            make(map[ecmpServerKey]bool),
+		lastStandbyAttempt: make(map[ecmpServerKey]time.Time),
+		fallbackUntil:      make(map[ecmpServerKey]time.Time),
 		loggedSrv:     make(map[ecmpServerKey]time.Time),
 		qosEntries:    make(map[string]*activeNATEntry),
 		qosWarming:    make(map[string]bool),
@@ -241,6 +244,7 @@ func (m *ecmpManager) Stop() {
 	m.active = make(map[FlowTuple]*activeNATEntry)
 	m.pending = make(map[FlowTuple]*pendingFlow)
 	m.standby = make(map[ecmpServerKey]*standbyPort)
+	m.lastStandbyAttempt = make(map[ecmpServerKey]time.Time)
 	m.probePorts = make(map[uint16]uint8)
 	m.racePorts = make(map[natInKey]*firstReplyRace)
 	m.qosEntries = make(map[string]*activeNATEntry)
@@ -373,6 +377,7 @@ func (m *ecmpManager) ReprobeActiveServers() (probed int, bestRTTMs int64) {
 	}
 	clear(m.fallbackUntil)
 	clear(m.loggedSrv)
+	clear(m.lastStandbyAttempt)
 	srvSet := make(map[ecmpServerKey]struct{})
 	for _, entry := range m.active {
 		if entry.isGame {
@@ -1022,7 +1027,7 @@ type firstReplyRace struct {
 }
 
 // StartFirstReplyRaceAndBind implements experimental First-Reply Live-Replay ECMP Smart-Port
-// for Roblox's encrypted RbxTransportRnaExp UDP join Packet #1: clones Packet #1 across up to 12
+// for Roblox's encrypted RbxTransportRnaExp UDP join Packet #1: clones Packet #1 across up to 16
 // strided reserved ports (43000..43127), promotes the FIRST replying port synchronously on inbound arrival,
 // rewrites dstPort back to flow.SrcPort, and silently drops late replies from the losing ports.
 func (m *ecmpManager) StartFirstReplyRaceAndBind(flow FlowTuple, ownerExe string, proto GameHandshakeProto, reqPayload []byte, pkt []byte, addr wdAddress, sendFn ecmpOutboundSender) bool {
@@ -1121,7 +1126,7 @@ func (m *ecmpManager) runFirstReplyRaceWaiter(race *firstReplyRace, origPkt []by
 		m.wg.Done()
 	}()
 
-	// Emit all 8 live race clones immediately with 0ms stagger and 1 lightweight TSPU fake per port.
+	// Emit all 16 live race clones immediately with 0ms stagger and 1 lightweight TSPU fake per port.
 	for _, c := range race.cands {
 		clone := make([]byte, len(origPkt))
 		copy(clone, origPkt)
@@ -2110,11 +2115,18 @@ func (m *ecmpManager) reapStale() {
 
 	// Expire standby sockets whose server has no active flows or exceeded TTL
 	activeSrvs := make(map[ecmpServerKey]bool, len(m.active))
+	activeDiscordSrvs := make(map[ecmpServerKey]bool, len(m.active))
 	activeMatchIPs := make(map[string]bool, len(m.active))
 	for _, entry := range m.active {
-		activeSrvs[ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort}] = true
+		srv := ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort}
+		activeSrvs[srv] = true
 		if entry.isGame && !entry.isQoS {
 			activeMatchIPs[entry.flow.DstIP] = true
+		} else if !entry.isGame {
+			idle := now.Sub(time.Unix(0, entry.lastSeen.Load()))
+			if idle < 30*time.Second {
+				activeDiscordSrvs[srv] = true
+			}
 		}
 	}
 	for dstIP, qe := range m.qosEntries {
@@ -2154,6 +2166,29 @@ func (m *ecmpManager) reapStale() {
 		}
 	}
 
+	// Silently refresh standby ECMP ports every 60s for active Discord calls so reconnects/screen-shares
+	// always land on a fresh verified branch in 0 ms without touching live audio sockets.
+	var toWarm []ecmpServerKey
+	if m.opts.IncludeDiscordVoice && m.opts.DiscordECMPPinning {
+		for srv := range activeDiscordSrvs {
+			if until, ok := m.fallbackUntil[srv]; ok && now.Before(until) {
+				continue
+			}
+			sb := m.standby[srv]
+			if sb == nil || now.Sub(sb.probedAt) >= ecmpStandbyRefreshAge {
+				if !m.warming[srv] && now.Sub(m.lastStandbyAttempt[srv]) >= ecmpStandbyRefreshAge {
+					m.lastStandbyAttempt[srv] = now
+					toWarm = append(toWarm, srv)
+				}
+			}
+		}
+	}
+	for srv, at := range m.lastStandbyAttempt {
+		if !activeSrvs[srv] && now.Sub(at) > 5*time.Minute {
+			delete(m.lastStandbyAttempt, srv)
+		}
+	}
+
 	var mappings []NATMapping
 	if changed {
 		m.publishSnapshotsLocked()
@@ -2166,5 +2201,8 @@ func (m *ecmpManager) reapStale() {
 	}
 	for _, c := range toClose {
 		_ = c.Close()
+	}
+	for _, srv := range toWarm {
+		m.scheduleStandbyWarm(srv, 0)
 	}
 }
