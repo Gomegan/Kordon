@@ -127,6 +127,7 @@ var nonGameExcludedProcesses = map[string]struct{}{
 	"discordcanary.exe":       {},
 	"discorddevelopment.exe":  {},
 	"discordsystemhelper.exe": {},
+	"discord_media.exe":       {},
 	// Valve SDR games (Dota 2, CS2): Steam Datagram Relay uses dynamic encrypted relays — never inject UDP fakes!
 	"dota2.exe":      {},
 	"cs2.exe":        {},
@@ -152,6 +153,7 @@ var nonGameExcludedProcesses = map[string]struct{}{
 	"services.exe":         {},
 	"dns.exe":              {},
 	"ambi.exe":             {},
+	"rf-vpn-runner.exe":    {},
 	"sing-box.exe":         {},
 	"xray.exe":             {},
 	"v2ray.exe":            {},
@@ -197,6 +199,8 @@ var nonGameExcludedProcesses = map[string]struct{}{
 	"easyanticheat.exe":           {},
 	"easyanticheat_eos.exe":       {},
 	"beservice.exe":               {},
+	"tslgame_be.exe":              {},
+	"zksvc.exe":                   {},
 }
 
 // IsExcludedNonGameProcess reports whether exeName (lowercase) belongs to a browser, torrent client,
@@ -212,7 +216,7 @@ func IsExcludedNonGameProcess(exeName string) bool {
 // IsDiscordProcess reports whether exeName belongs to Discord desktop/voice client.
 func IsDiscordProcess(exeName string) bool {
 	switch strings.ToLower(exeName) {
-	case "discord.exe", "discordptb.exe", "discordcanary.exe", "discorddevelopment.exe", "discordsystemhelper.exe":
+	case "discord.exe", "discordptb.exe", "discordcanary.exe", "discorddevelopment.exe", "discordsystemhelper.exe", "discord_media.exe":
 		return true
 	}
 	return false
@@ -234,11 +238,13 @@ func ClassifyDiscordUDPFlow(ownerExe string, dstPort uint16, includeDiscordVoice
 
 // Options configures optional protocol extensions inside the Handshake-Only Dynamic GameFilter.
 type Options struct {
-	IncludeGames        bool // intercept & punch game UDP flows (1024-65535) with ACTIVE_GAME_UDP
-	IncludeDiscordVoice bool // take over Discord Voice/Stream UDP (19294-19344, 50000-50100) with 0ms kernel cutoff
-	DiscordECMPPinning  bool // probe & pin Discord Voice/Stream flows to lowest-RTT, 0%-loss ECMP local UDP ports
-	GameECMPPinning     bool // probe & pin Tier-1 stateless game handshakes (RakNet/Unreal/STUN/DTLS-HVR) to fast ECMP ports
-	DSCPQoS             bool // auto-verified IPv4 DSCP QoS marking (EF=46 Discord Voice, CS4=32 Games)
+	IncludeGames        bool     // intercept & punch game UDP flows (1024-65535) with ACTIVE_GAME_UDP
+	IncludeDiscordVoice bool     // take over Discord Voice/Stream UDP (19294-19344, 50000-50100) with 0ms kernel cutoff
+	DiscordECMPPinning  bool     // probe & pin Discord Voice/Stream flows to lowest-RTT, 0%-loss ECMP local UDP ports
+	GameECMPPinning     bool     // probe & pin Tier-1 stateless game handshakes (RakNet/Unreal/STUN/DTLS-HVR) to fast ECMP ports
+	DSCPQoS             bool     // auto-verified IPv4 DSCP QoS marking (EF=46 Discord Voice, CS4=32 Games)
+	BoundIfIndex        uint32   // when > 0, pin WinDivert filters and probe sockets strictly to this physical NIC ifIdx
+	ExcludedServerIPs   []string // validated public IPv4 VPN server IPs passed straight through without fakes/ECMP
 }
 
 // NATMapping describes one active Discord ECMP Smart-Port SNAT/DNAT binding.
@@ -290,6 +296,9 @@ func BuildFilter(excludedFlows []FlowTuple) string {
 func BuildFilterWithOptions(excludedFlows []FlowTuple, opts Options) string {
 	var b strings.Builder
 	b.WriteString("outbound and ip and udp and not loopback and not impostor and ")
+	if opts.BoundIfIndex > 0 {
+		fmt.Fprintf(&b, "ifIdx == %d and ", opts.BoundIfIndex)
+	}
 	if opts.IncludeGames && opts.IncludeDiscordVoice {
 		// Full 1024-65535 UDP including Discord Voice (19294-19344, 50000-50100), skipping only SSDP(1900) & mDNS(5353)
 		b.WriteString("((udp.DstPort >= 1024 and udp.DstPort <= 1899) or (udp.DstPort >= 1901 and udp.DstPort <= 5352) or (udp.DstPort >= 5354 and udp.DstPort <= 65535))")
@@ -531,7 +540,11 @@ func BuildStaticECMPInboundFilter(opts Options) string {
 	if len(clauses) == 0 {
 		return ""
 	}
-	return "inbound and ip and udp and not loopback and not impostor and (" + strings.Join(clauses, " or ") + ")"
+	ifIdxPrefix := ""
+	if opts.BoundIfIndex > 0 {
+		ifIdxPrefix = fmt.Sprintf("ifIdx == %d and ", opts.BoundIfIndex)
+	}
+	return "inbound and ip and udp and not loopback and not impostor and " + ifIdxPrefix + "(" + strings.Join(clauses, " or ") + ")"
 }
 
 // GameHandshakeProto identifies cryptographically stateless Tier-1 UDP game handshakes that are
@@ -814,6 +827,19 @@ func IsDiscordDiscoveryPacket(pkt []byte) bool {
 	}
 	p := pkt[ihl+8 : ihl+8+74]
 	return p[0] == 0x00 && p[1] == 0x01 && p[2] == 0x00 && p[3] == 0x46
+}
+
+// IsOwnDiscordProbePacket reports whether pkt is a 74-byte Discord IP Discovery request carrying
+// Kordon's own ecmpProbeSSRCMagic ("KOR\0") tag so forwarded copies (e.g. exiting a TUN VPN)
+// can never trigger recursive ECMP Smart-Port probing.
+func IsOwnDiscordProbePacket(pkt []byte) bool {
+	if !IsDiscordDiscoveryPacket(pkt) {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	p := pkt[ihl+8 : ihl+8+74]
+	ssrc := binary.BigEndian.Uint32(p[4:8])
+	return (ssrc & ecmpProbeSSRCMask) == ecmpProbeSSRCMagic
 }
 
 // BuildDiscordDiscoveryRequest constructs a standard 74-byte Discord IP Discovery request.

@@ -31,6 +31,25 @@ func TestDetectActiveVPNIncludesSoftEtherAndDeduplicates(t *testing.T) {
 	}
 }
 
+func TestFilterCoexistingVPNs(t *testing.T) {
+	cases := []struct {
+		active string
+		coex   string
+		want   string
+	}{
+		{"Ambi VPN, sing-box TUN, Xray VPN", "Ambi VPN", ""},
+		{"Ambi VPN, sing-box TUN, WireGuard", "Ambi VPN", "WireGuard"},
+		{"Ambi VPN", "", "Ambi VPN"},
+		{"WireGuard", "Ambi VPN", "WireGuard"},
+		{"", "Ambi VPN", ""},
+	}
+	for _, tc := range cases {
+		if got := FilterCoexistingVPNs(tc.active, tc.coex); got != tc.want {
+			t.Errorf("FilterCoexistingVPNs(%q, %q) = %q, want %q", tc.active, tc.coex, got, tc.want)
+		}
+	}
+}
+
 func TestDetectConflictingServicesNativeSCM(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("windows only")

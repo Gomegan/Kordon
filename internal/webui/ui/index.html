@@ -347,6 +347,12 @@
     color: var(--err-text);
   }
 
+  .banner[data-tone="info"] {
+    border-color: var(--accent-border);
+    background: #1D232B;
+    color: var(--text);
+  }
+
   /* Fluent 2 Information InfoBar for dismissed update reminder */
   .update-bar {
     display: flex;
@@ -1887,7 +1893,7 @@
 
       <div class="sec-head">
         <span class="sec-label">Система</span>
-        <span class="page-sub" id="appVersion">v1.2.3</span>
+        <span class="page-sub" id="appVersion">v1.3.0</span>
       </div>
 
       <div class="card">
@@ -2370,6 +2376,15 @@ function renderBanner(st) {
     return;
   }
 
+  const coex = st.coexistence || {};
+  if (coex.active && coex.mode === 'tun') {
+    banner.classList.add('visible');
+    banner.dataset.tone = 'info';
+    title.textContent = 'Совместный режим с ' + (coex.app || 'VPN') + ' (TUN)';
+    text.textContent = 'Kordon изолирован на ' + (coex.bound_nic || 'физической сети') + ', системный DNS передан VPN, исключено ' + (coex.excluded_ips || 0) + ' IP серверов.';
+    return;
+  }
+
   banner.classList.remove('visible');
 }
 
@@ -2469,9 +2484,11 @@ function renderStatus(st) {
   const btnPower = $('btnPower');
   const pWrap = $('progressWrap');
 
-  $('ovProfileSub').textContent = net.interface_name
-    ? ('Сеть: ' + net.interface_name)
-    : 'Локальный профиль';
+  const coex = st.coexistence || {};
+  const netLabel = net.interface_name ? ('Сеть: ' + net.interface_name) : 'Локальный профиль';
+  $('ovProfileSub').textContent = coex.active
+    ? (netLabel + ' · ' + (coex.mode === 'tun' ? 'Ambi TUN' : 'Ambi прокси'))
+    : netLabel;
 
   if (st.synthesizing) {
     dot.dataset.tone = 'warn';
@@ -2507,7 +2524,7 @@ function renderStatus(st) {
     else if (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0) parts.push('ECMP Smart-Port: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь');
     else if (gf.running) parts.push('Игры и Discord: 0 мс');
     else parts.push('L3/L4 обход активен');
-    parts.push(st.local_dns_on ? (st.ipv6_guard_active ? 'DoH · IPv6-Guard' : 'DoH защищён') : 'DNS обычный');
+    parts.push(st.local_dns_on ? (st.ipv6_guard_active ? 'DoH · IPv6-Guard' : 'DoH защищён') : (coex.active && coex.dns_paused ? ('DNS у ' + (coex.app || 'VPN')) : 'DNS обычный'));
     if (!prof.disable_anti_drop_ech && prof.fallback_strategies && Object.keys(prof.fallback_strategies).length > 0) {
       parts.push('Самолечение');
     }
@@ -3357,7 +3374,7 @@ $('docForm').addEventListener('submit', async (e) => {
 function openUpdateDialog(info) {
   if (!info || !info.update_available) return;
   const dlg = $('updateDialog');
-  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.2.3';
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.3.0';
   const nextV = info.latest_version || '';
   $('updDlgTitle').textContent = 'Доступно обновление Kordon';
   $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
@@ -3402,7 +3419,7 @@ function renderUpdateState(st) {
 
   const rowDesc = $('updateRowDesc');
   const checkBtn = $('btnCheckUpdate');
-  const curV = upd.current_version || st.version || '1.2.3';
+  const curV = upd.current_version || st.version || '1.3.0';
 
   if (!upd.configured) {
     rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
@@ -3533,7 +3550,7 @@ $('btnCheckUpdate').addEventListener('click', async () => {
     }
     latestUpdate = info;
     if (!info.configured) {
-      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.2.3') + ' · Репозиторий обновлений не задан';
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.3.0') + ' · Репозиторий обновлений не задан';
       showToast('Автообновление не настроено в этой сборке');
     } else if (info.update_available) {
       promptedUpdateVersion = info.latest_version;

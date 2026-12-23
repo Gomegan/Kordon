@@ -76,8 +76,8 @@ func TestECMPProbeServerSelectsFastestZeroLossBranch(t *testing.T) {
 	results, tested := mgr.probeServer(ecmpServerKey{DstIP: "127.0.0.1", DstPort: srvPort})
 	defer closeProbeResults(results, -1, -1)
 
-	if tested != ecmpProbeCandidates {
-		t.Fatalf("expected %d candidates tested, got %d", ecmpProbeCandidates, tested)
+	if tested != ecmpDiscordProbeCandidates {
+		t.Fatalf("expected %d candidates tested, got %d", ecmpDiscordProbeCandidates, tested)
 	}
 	if len(results) == 0 {
 		t.Fatalf("expected surviving ECMP probe candidates, got 0")
@@ -727,5 +727,36 @@ func TestDiscordInboundSilenceAutoRepunchAndRecovery(t *testing.T) {
 	gameEntry.noteInbound(t0)
 	if _, _, ok := gameEntry.noteOutbound(t0 + int64(60*time.Second)); ok {
 		t.Fatalf("expected game NAT entry never to trigger Discord repunch")
+	}
+}
+
+func TestDiscordProbeDedupeAndConcurrencyCap(t *testing.T) {
+	m := &ecmpManager{
+		pending:        make(map[FlowTuple]*pendingFlow),
+		probingDiscord: make(map[ecmpServerKey]bool),
+		stopCh:         make(chan struct{}),
+	}
+	// Close stopCh so spawned runInitialProbe exits rapidly after cleanup
+	close(m.stopCh)
+
+	// Hold slot lock with fake in-flight servers to test dedupe + maxConcurrentDiscordProbes deterministically
+	m.stopped = false
+	m.mu.Lock()
+	srv1 := ecmpServerKey{DstIP: "198.51.100.1", DstPort: 19301}
+	m.probingDiscord[srv1] = true
+	m.activeDiscordProbes = 1
+	m.mu.Unlock()
+
+	if m.StartProbeAndBind(FlowTuple{SrcPort: 50001, DstIP: srv1.DstIP, DstPort: srv1.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
+		t.Fatalf("expected duplicate in-flight probe for same Discord server to be rejected")
+	}
+
+	m.mu.Lock()
+	m.activeDiscordProbes = maxConcurrentDiscordProbes
+	m.mu.Unlock()
+
+	srv2 := ecmpServerKey{DstIP: "198.51.100.2", DstPort: 19302}
+	if m.StartProbeAndBind(FlowTuple{SrcPort: 50002, DstIP: srv2.DstIP, DstPort: srv2.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
+		t.Fatalf("expected probe beyond maxConcurrentDiscordProbes=%d to be rejected", maxConcurrentDiscordProbes)
 	}
 }

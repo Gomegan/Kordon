@@ -15,16 +15,18 @@ import (
 	"time"
 
 	"kordon/internal/dns"
+	"kordon/internal/netif"
 )
 
 // HealthTarget is a single real-world endpoint verified through the active winws2 L3/L4 filter.
 type HealthTarget struct {
-	Class    ServiceClass `json:"class"`
-	Name     string       `json:"name"`
-	Host     string       `json:"host"`
-	Port     int          `json:"port"`
-	Path     string       `json:"path"`
-	Check32K bool         `json:"check_32k"`
+	Class     ServiceClass `json:"class"`
+	Name      string       `json:"name"`
+	Host      string       `json:"host"`
+	Port      int          `json:"port"`
+	Path      string       `json:"path"`
+	Check32K  bool         `json:"check_32k"`
+	Check128K bool         `json:"check_128k"`
 }
 
 // HealthResult is the live check outcome for one HealthTarget.
@@ -61,7 +63,7 @@ type SynthesisReport struct {
 // DefaultHealthTargets cover YouTube/GoogleVideo, Discord (Main+Gateway+CDN+Photos),
 // Cloudflare CDN (16-20KB + Edge), Fortnite/Epic, and real blocked foreign/16-20KB targets.
 var DefaultHealthTargets = []HealthTarget{
-	{Class: ClassYouTube, Name: "YouTube Web (>36KB)", Host: "www.youtube.com", Port: 443, Path: "/", Check32K: true},
+	{Class: ClassYouTube, Name: "YouTube Web (>128KB)", Host: "www.youtube.com", Port: 443, Path: "/", Check32K: true, Check128K: true},
 	{Class: ClassYouTube, Name: "GoogleVideo", Host: "redirector.googlevideo.com", Port: 443, Path: "/"},
 	{Class: ClassYouTube, Name: "YouTube Thumbnails", Host: "i.ytimg.com", Port: 443, Path: "/"},
 
@@ -70,7 +72,7 @@ var DefaultHealthTargets = []HealthTarget{
 	{Class: ClassDiscord, Name: "Discord CDN (>36KB)", Host: "cdn.discordapp.com", Port: 443, Path: "/assets/og_img_discord_home.png", Check32K: true},
 	{Class: ClassDiscord, Name: "Discord Photos (>36KB)", Host: "media.discordapp.net", Port: 443, Path: "/assets/og_img_discord_home.png", Check32K: true},
 
-	{Class: ClassCloudflare, Name: "Cloudflare 16-20KB", Host: "cdnjs.cloudflare.com", Port: 443, Path: "/ajax/libs/jquery/3.7.1/jquery.min.js", Check32K: true},
+	{Class: ClassCloudflare, Name: "Cloudflare 16-128KB", Host: "cdnjs.cloudflare.com", Port: 443, Path: "/ajax/libs/jquery/3.7.1/jquery.min.js", Check32K: true, Check128K: true},
 	{Class: ClassCloudflare, Name: "Cloudflare Edge", Host: "www.cloudflare.com", Port: 443, Path: "/"},
 	{Class: ClassCloudflare, Name: "X / Twitter (>24KB)", Host: "x.com", Port: 443, Path: "/home", Check32K: true},
 
@@ -81,7 +83,7 @@ var DefaultHealthTargets = []HealthTarget{
 	{Class: ClassGames, Name: "Roblox CDN / Images (>36KB)", Host: "sc0ak.rbxcdn.com", Port: 443, Path: "/test-50kb.png", Check32K: true},
 
 	{Class: ClassGeneral, Name: "Instagram (>36KB)", Host: "www.instagram.com", Port: 443, Path: "/", Check32K: true},
-	{Class: ClassGeneral, Name: "Wintun.net (16KB block)", Host: "www.wintun.net", Port: 443, Path: "/builds/wintun-0.14.1.zip", Check32K: true},
+	{Class: ClassGeneral, Name: "Wintun.net (128KB block)", Host: "www.wintun.net", Port: 443, Path: "/builds/wintun-0.14.1.zip", Check32K: true, Check128K: true},
 }
 
 var allSynthClasses = []ServiceClass{ClassYouTube, ClassDiscord, ClassCloudflare, ClassGames, ClassGeneral}
@@ -96,7 +98,8 @@ type Synthesizer struct {
 	IsGameRunning    func() string   // optional callback returning active game name so Watchdog stays silent mid-match
 	OnProfileApplied func(Profile)   // optional callback fired after Synthesize persists/applies a new best profile
 
-	running atomic.Bool
+	running          atomic.Bool
+	probeInsecureTLS bool // test-only hook for localhost self-signed TLS stall tests
 
 	mu            sync.RWMutex
 	progress      string
@@ -190,7 +193,7 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 	}
 
 	parallelOK := false
-	probeArgs, slotMap := BuildProbeWinwsArgs(s.Manager.EngineDir, Catalog)
+	probeArgs, slotMap := BuildProbeWinwsArgsWithIfIndex(s.Manager.EngineDir, Catalog, s.Manager.CoexistOptions().BoundIfIndex)
 	if stopProbe, perr := s.Manager.StartProbeProcess(probeArgs); perr == nil {
 		s.synthesizeParallel(ctx, slotMap, matrix)
 		stopProbe()
@@ -790,8 +793,13 @@ func (s *Synthesizer) probeOneFromSlotAttempts(ctx context.Context, t HealthTarg
 }
 
 func (s *Synthesizer) dialWithOptionalSlot(ctx context.Context, targetAddr string, slot int, slotCounter *uint32) (net.Conn, error) {
+	var boundIfIdx uint32
+	if s.Manager != nil {
+		boundIfIdx = s.Manager.CoexistOptions().BoundIfIndex
+	}
+	ctrl := netif.ControlBindPublicDial(boundIfIdx)
 	if slot < 0 || slotCounter == nil {
-		return (&net.Dialer{Timeout: 3000 * time.Millisecond}).DialContext(ctx, "tcp", targetAddr)
+		return (&net.Dialer{Timeout: 3000 * time.Millisecond, Control: ctrl}).DialContext(ctx, "tcp", targetAddr)
 	}
 
 	var lastErr error
@@ -804,6 +812,7 @@ func (s *Synthesizer) dialWithOptionalSlot(ctx context.Context, targetAddr strin
 		dialer := &net.Dialer{
 			Timeout:   3000 * time.Millisecond,
 			LocalAddr: &net.TCPAddr{IP: net.IPv4zero, Port: port},
+			Control:   ctrl,
 		}
 		conn, err := dialer.DialContext(ctx, "tcp4", targetAddr)
 		if err == nil {
@@ -856,8 +865,9 @@ func (s *Synthesizer) probeAttempt(ctx context.Context, t HealthTarget, slot int
 	defer tlsCancel()
 
 	tlsConn := tls.Client(rawConn, &tls.Config{
-		ServerName: t.Host,
-		MinVersion: tls.VersionTLS12,
+		ServerName:         t.Host,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: s.probeInsecureTLS,
 	})
 	_ = rawConn.SetDeadline(time.Now().Add(tlsTimeout))
 	if err := tlsConn.HandshakeContext(tlsCtx); err != nil {
@@ -873,26 +883,47 @@ func (s *Synthesizer) probeAttempt(ctx context.Context, t HealthTarget, slot int
 
 	need := 512
 	readWait := 2500 * time.Millisecond
-	if t.Check32K {
+	if t.Check128K {
+		need = 128 * 1024
+		readWait = 5500 * time.Millisecond
+	} else if t.Check32K {
 		need = 36 * 1024
 		readWait = 4500 * time.Millisecond
 	}
-	_ = rawConn.SetDeadline(time.Now().Add(readWait))
+	overallDeadline := time.Now().Add(readWait)
+	_ = rawConn.SetDeadline(overallDeadline)
 
 	buf := make([]byte, 8192)
 	total := 0
 	for total < need {
+		if t.Check128K {
+			stallLimit := time.Now().Add(3000 * time.Millisecond)
+			if stallLimit.Before(overallDeadline) {
+				_ = rawConn.SetDeadline(stallLimit)
+			} else {
+				_ = rawConn.SetDeadline(overallDeadline)
+			}
+		}
 		n, rerr := tlsConn.Read(buf)
 		total += n
 		if rerr == io.EOF {
+			if t.Check128K && total < 36*1024 {
+				res.BytesRead = total
+				res.Error = fmt.Sprintf("short body %dB", total)
+				return res
+			}
 			break
 		}
 		if rerr != nil {
-			if total >= 200 && !t.Check32K {
+			if total >= 200 && !t.Check32K && !t.Check128K {
 				break
 			}
 			res.BytesRead = total
-			res.Error = rerr.Error()
+			if t.Check128K && total >= 16*1024 && total < need {
+				res.Error = fmt.Sprintf("tspu 16-128KB stall at %dB", total)
+			} else {
+				res.Error = rerr.Error()
+			}
 			return res
 		}
 	}
@@ -981,7 +1012,7 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 	resolvedIP := dnsRes.IPs[0]
 	targetClass := classifyHostForStrategy(host, resolvedIP)
 
-	probeArgs, slotMap := BuildProbeWinwsArgs(s.Manager.EngineDir, Catalog)
+	probeArgs, slotMap := BuildProbeWinwsArgsWithIfIndex(s.Manager.EngineDir, Catalog, s.Manager.CoexistOptions().BoundIfIndex)
 	stopProbe, perr := s.Manager.StartProbeProcess(probeArgs)
 	if perr != nil {
 		return nil, fmt.Errorf("не удалось запустить изолированный тест стратегий: %v", perr)

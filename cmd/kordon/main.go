@@ -19,10 +19,12 @@ import (
 	"kordon/engine"
 	"kordon/internal/anticheat"
 	"kordon/internal/autostart"
+	"kordon/internal/coexist"
 	"kordon/internal/desktop"
 	"kordon/internal/dns"
 	"kordon/internal/l3engine"
 	"kordon/internal/logbuf"
+	"kordon/internal/netif"
 	"kordon/internal/nodriver"
 	"kordon/internal/tgbridge"
 	"kordon/internal/tray"
@@ -173,6 +175,46 @@ func main() {
 	var dnsBackup *l3engine.DNSBackup
 	var dnsMu sync.Mutex
 	var dnsServerListening atomic.Bool
+	var dnsPausedForVPN atomic.Bool
+	var physIfIdx atomic.Uint32
+	var physAliasMu sync.RWMutex
+	physAlias := ""
+	setPhysNIC := func(idx uint32, alias string) {
+		physIfIdx.Store(idx)
+		physAliasMu.Lock()
+		physAlias = alias
+		physAliasMu.Unlock()
+		resolver.SetBoundIfIndex(idx)
+	}
+	getPhysAlias := func() string {
+		physAliasMu.RLock()
+		defer physAliasMu.RUnlock()
+		return physAlias
+	}
+	initIfIdx, initAlias := netif.DetectPhysicalInterface()
+	setPhysNIC(initIfIdx, initAlias)
+
+	ambiPath := coexist.AmbiMarkerPath()
+	kordonMarkerPath := coexist.KordonMarkerPath()
+	ambiState, ambiOK := coexist.ReadAmbiState(ambiPath, nil)
+	if !ambiOK {
+		ambiState = nil
+	}
+	var ambiMu sync.RWMutex
+	currentAmbi := ambiState
+	var ambiServerIPs []string
+	if ambiState != nil {
+		ambiServerIPs = ambiState.ServerIPs
+		if ambiState.Mode == "tun" {
+			dnsPausedForVPN.Store(true)
+		}
+	}
+	if err := mgr.SetCoexistence(l3engine.CoexistOptions{
+		BoundIfIndex:      initIfIdx,
+		ExcludedServerIPs: ambiServerIPs,
+	}); err != nil {
+		log.Printf("[coexist] предупреждение при инициализации исключений VPN: %v", err)
+	}
 	var cleanupOnce sync.Once
 
 	noDriverProxy := nodriver.NewProxy()
@@ -233,20 +275,30 @@ func main() {
 	}
 
 	var userStopped atomic.Bool
+	var publishKordonMarker func()
 	pauseForAntiCheat := func(acName string) {
 		mgr.PauseForAntiCheat(acName)
 		enableNoDriverFallback()
+		if publishKordonMarker != nil {
+			publishKordonMarker()
+		}
 	}
 	resumeFromAntiCheat := func() {
 		disableNoDriverFallback()
 		if userStopped.Load() {
+			if publishKordonMarker != nil {
+				publishKordonMarker()
+			}
 			return
 		}
 		_ = mgr.ResumeFromAntiCheat()
+		if publishKordonMarker != nil {
+			publishKordonMarker()
+		}
 	}
 
 	enableSystemDNS := func() {
-		if !dnsServerListening.Load() {
+		if !dnsServerListening.Load() || dnsPausedForVPN.Load() {
 			return
 		}
 		dnsMu.Lock()
@@ -273,6 +325,22 @@ func main() {
 		defer dnsMu.Unlock()
 		return dnsBackup != nil
 	}
+	publishKordonMarker = func() {
+		if kordonMarkerPath == "" {
+			return
+		}
+		st := mgr.Status()
+		coex := mgr.CoexistOptions()
+		_ = coexist.WriteKordonState(kordonMarkerPath, coexist.KordonState{
+			Version:                coexist.SchemaVersion,
+			PID:                    uint32(os.Getpid()),
+			UpdatedAtUnix:          time.Now().Unix(),
+			IfIdxIsolated:          coex.BoundIfIndex > 0 && st.Running,
+			BoundNICIfIndex:        coex.BoundIfIndex,
+			DNSPaused:              !isLocalDNSOn(),
+			ExcludeServerIPsActive: len(coex.ExcludedServerIPs) > 0,
+		})
+	}
 
 	cleanup := func(fastShutdown bool) {
 		cleanupOnce.Do(func() {
@@ -282,6 +350,7 @@ func main() {
 				log.Println("[kordon] завершение работы: восстановление DNS, остановка winws2 и выгрузка WinDivert...")
 			}
 			// Always restore system DNS & WinINET proxy FIRST so an aggressive OS shutdown timeout can never leave 127.0.0.1 stuck!
+			coexist.RemoveKordonState(kordonMarkerPath)
 			disableNoDriverFallback()
 			tgBridge.Stop()
 			restoreSystemDNS()
@@ -311,7 +380,14 @@ func main() {
 	if len(acStatus.Conflicts) > 0 {
 		log.Printf("[warn] обнаружены конфликтующие службы: %v — остановите их для стабильной работы", acStatus.Conflicts)
 	}
-	if acStatus.ActiveVPN != "" {
+	if ambiState != nil {
+		dnsState := "активен"
+		if dnsPausedForVPN.Load() {
+			dnsState = "пауза под TUN"
+		}
+		log.Printf("[coexist] обнаружен Ambi VPN (режим=%s | исключено %d IP серверов | NIC %q idx=%d | DNS=%s)",
+			ambiState.Mode, len(ambiState.ServerIPs), getPhysAlias(), physIfIdx.Load(), dnsState)
+	} else if acStatus.ActiveVPN != "" {
 		log.Printf("[warn] обнаружен активный VPN (%s) — возможен конфликт с WinDivert", acStatus.ActiveVPN)
 	}
 
@@ -367,9 +443,11 @@ func main() {
 		enableSystemDNS()
 		if err := mgr.Start(); err != nil {
 			restoreSystemDNS()
+			publishKordonMarker()
 			return err
 		}
 		l3engine.FlushWindowsDNS()
+		publishKordonMarker()
 		return nil
 	}
 	stopProtection := func() {
@@ -377,6 +455,7 @@ func main() {
 		disableNoDriverFallback()
 		mgr.Stop()
 		restoreSystemDNS()
+		publishKordonMarker()
 	}
 	handleStopConflicts := func() ([]string, error) {
 		stopped, err := guard.StopConflictingServices()
@@ -419,6 +498,12 @@ func main() {
 		}
 		log.Println("[power] выход из сна — проверка DNS, маршрутов и ядра Kordon...")
 		time.Sleep(2500 * time.Millisecond)
+		if idx, alias := netif.DetectPhysicalInterface(); idx > 0 {
+			setPhysNIC(idx, alias)
+			curCoex := mgr.CoexistOptions()
+			curCoex.BoundIfIndex = idx
+			_ = mgr.SetCoexistence(curCoex)
+		}
 		if *enableDoHDNS && dnsServerListening.Load() {
 			restoreSystemDNS()
 			enableSystemDNS()
@@ -428,6 +513,8 @@ func main() {
 		if !st.PausedAntiCheat && !st.Running {
 			_ = mgr.Start()
 		}
+		publishKordonMarker()
+		go resolver.ProbeAndRankUpstreams(ctx)
 		if dnsSrv != nil {
 			go dnsSrv.ProbeIPv6Health(ctx)
 			if mgr.Profile().AIUnlockEnabled {
@@ -471,6 +558,27 @@ func main() {
 		TwitchStatusFunc:   dnsSrv.ActiveTwitchStatus,
 		IPv6GuardFunc:      dnsSrv.IPv6GuardActive,
 		NoDriverStatusFunc: noDriverProxy.Status,
+		CoexistStatusFunc: func() webui.CoexistStatus {
+			ambiMu.RLock()
+			cur := currentAmbi
+			ambiMu.RUnlock()
+			if cur == nil {
+				return webui.CoexistStatus{}
+			}
+			coex := mgr.CoexistOptions()
+			st := mgr.Status()
+			return webui.CoexistStatus{
+				Active:        true,
+				App:           "Ambi VPN",
+				Mode:          cur.Mode,
+				ProxyPort:     cur.ProxyPort,
+				ExcludedIPs:   len(coex.ExcludedServerIPs),
+				BoundNIC:      getPhysAlias(),
+				BoundIfIndex:  coex.BoundIfIndex,
+				IfIdxIsolated: coex.BoundIfIndex > 0 && st.Running,
+				DNSPaused:     !isLocalDNSOn(),
+			}
+		},
 		CheckAIFunc:        dnsSrv.CheckAIServices,
 		RefreshAIFunc:      dnsSrv.RotateAIUpstream,
 		Resolver:           resolver,
@@ -575,6 +683,47 @@ func main() {
 			log.Printf("[l3engine] предупреждение при старте: %v", startErr)
 		}
 	}
+	publishKordonMarker()
+	go resolver.ProbeAndRankUpstreams(ctx)
+	go coexist.WatchAmbi(ctx, ambiPath, ambiState, func(st *coexist.AmbiState) {
+		ambiMu.Lock()
+		currentAmbi = st
+		ambiMu.Unlock()
+		idx, alias := netif.DetectPhysicalInterface()
+		if idx > 0 {
+			setPhysNIC(idx, alias)
+		} else {
+			idx = physIfIdx.Load()
+		}
+		var ips []string
+		wantDNSPause := false
+		modeStr := "stopped"
+		if st != nil {
+			ips = st.ServerIPs
+			modeStr = st.Mode
+			wantDNSPause = st.Mode == "tun"
+		}
+		prevPause := dnsPausedForVPN.Swap(wantDNSPause)
+		if wantDNSPause && !prevPause {
+			restoreSystemDNS()
+			log.Printf("[coexist] Ambi перешёл в TUN — системный DNS возвращён ОС, WinDivert изолирован на NIC %q (idx=%d)", getPhysAlias(), idx)
+		} else if !wantDNSPause && prevPause && !userStopped.Load() && !mgr.Status().PausedAntiCheat {
+			enableSystemDNS()
+		}
+		if err := mgr.SetCoexistence(l3engine.CoexistOptions{
+			BoundIfIndex:      idx,
+			ExcludedServerIPs: ips,
+		}); err != nil {
+			log.Printf("[coexist] ошибка обновления исключений Ambi: %v", err)
+		}
+		if st != nil {
+			log.Printf("[coexist] обновлён профиль совместимости с Ambi (режим=%s | исключено %d IP | NIC %q idx=%d)",
+				modeStr, len(ips), getPhysAlias(), idx)
+		} else {
+			log.Printf("[coexist] Ambi остановлен — исключения VPN-серверов очищены")
+		}
+		publishKordonMarker()
+	})
 	// Launch initial AI & Twitch Smart-DoH discovery IMMEDIATELY in parallel (~1-2s)
 	// so Gemini never sits on an unverified /sorry/-flagged default while Smart Startup or parallel synthesis runs!
 	if dnsSrv != nil {
@@ -752,11 +901,19 @@ func main() {
 		if userStopped.Load() || mgr.Status().PausedAntiCheat {
 			return
 		}
+		if idx, alias := netif.DetectPhysicalInterface(); idx > 0 {
+			setPhysNIC(idx, alias)
+			curCoex := mgr.CoexistOptions()
+			curCoex.BoundIfIndex = idx
+			_ = mgr.SetCoexistence(curCoex)
+		}
 		// Rebind local DoH DNS to the newly active network adapter
 		if isLocalDNSOn() {
 			restoreSystemDNS()
 			enableSystemDNS()
 		}
+		publishKordonMarker()
+		go resolver.ProbeAndRankUpstreams(ctx)
 
 		if ent, ok := ispStore.Lookup(cur.Key); ok {
 			p := mgr.Profile()

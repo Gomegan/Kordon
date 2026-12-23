@@ -8,11 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"kordon/internal/netif"
 )
 
 const (
@@ -48,6 +53,7 @@ type Resolver struct {
 	cache       map[string]*ResolveResult
 	badIPs      map[string]time.Time // "host|ip" -> cooldown expiry
 	sysResolver *net.Resolver
+	boundIfIdx  atomic.Uint32
 }
 
 type dohUpstream struct {
@@ -58,25 +64,7 @@ type dohUpstream struct {
 
 // NewResolver initializes a DoH resolver with direct bootstrap IP endpoints.
 func NewResolver() *Resolver {
-	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   2500 * time.Millisecond,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 2500 * time.Millisecond,
-		MaxIdleConns:        16,
-		IdleConnTimeout:     60 * time.Second,
-		ForceAttemptHTTP2:   true,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-		},
-	}
-
-	return &Resolver{
-		client: &http.Client{
-			Transport: transport,
-			Timeout:   3500 * time.Millisecond,
-		},
+	r := &Resolver{
 		upstreams: []dohUpstream{
 			// Google DoH supports EDNS Client Subnet (ECS) so game GeoDNS (Epic/Fortnite, Steam, YouTube GGC)
 			// returns the physically closest EU datacenter (e.g. Frankfurt ~60ms instead of London ~110ms)!
@@ -86,8 +74,196 @@ func NewResolver() *Resolver {
 		},
 		robloxUpstreams: append([]dohUpstream(nil), robloxNoECSUpstreams...),
 		cache:           make(map[string]*ResolveResult),
-		badIPs:      make(map[string]time.Time),
-		sysResolver: net.DefaultResolver,
+		badIPs:          make(map[string]time.Time),
+		sysResolver:     net.DefaultResolver,
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{
+				Timeout:   2500 * time.Millisecond,
+				KeepAlive: 30 * time.Second,
+				Control:   netif.ControlBindPublicDial(r.boundIfIdx.Load()),
+			}
+			return d.DialContext(ctx, network, addr)
+		},
+		TLSHandshakeTimeout: 2500 * time.Millisecond,
+		MaxIdleConns:        16,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
+	}
+	r.client = &http.Client{
+		Transport: transport,
+		Timeout:   3500 * time.Millisecond,
+	}
+	return r
+}
+
+// SetBoundIfIndex pins outbound public DoH and UDP:53 lookups strictly to ifIdx (0 disables pinning).
+func (r *Resolver) SetBoundIfIndex(ifIdx uint32) {
+	if r == nil {
+		return
+	}
+	r.boundIfIdx.Store(ifIdx)
+}
+
+// BoundIfIndex returns the currently pinned physical NIC interface index (0 if unset).
+func (r *Resolver) BoundIfIndex() uint32 {
+	if r == nil {
+		return 0
+	}
+	return r.boundIfIdx.Load()
+}
+
+func (r *Resolver) dohUpstreamsSnapshot() []dohUpstream {
+	r.mu.RLock()
+	out := make([]dohUpstream, len(r.upstreams))
+	copy(out, r.upstreams)
+	r.mu.RUnlock()
+	return out
+}
+
+func isSinkholedOrInvalidPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 ||
+			(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+			(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+			v4[0] >= 240 {
+			return true
+		}
+	}
+	return false
+}
+
+// ProbeAndRankUpstreams probes all default DoH upstreams in parallel against example.com,
+// rejects dead/non-zero-rcode/sinkholed answers, keeps Google ECS first if within +80ms of
+// the fastest healthy upstream, and pushes dead/sinkholed upstreams strictly to the end.
+func (r *Resolver) ProbeAndRankUpstreams(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	orig := r.dohUpstreamsSnapshot()
+	if len(orig) <= 1 {
+		return
+	}
+	qA, err := encodeDNSQuery("example.com", TypeA)
+	if err != nil {
+		return
+	}
+
+	type probeRes struct {
+		idx    int
+		up     dohUpstream
+		ok     bool
+		latMs  int64
+		reason string
+	}
+	results := make([]probeRes, len(orig))
+	var wg sync.WaitGroup
+	for i, up := range orig {
+		wg.Add(1)
+		go func(idx int, u dohUpstream) {
+			defer wg.Done()
+			pCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			resp, derr := r.doDoHPost(pCtx, u.url, qA)
+			lat := max(int64(1), time.Since(start).Milliseconds())
+			pr := probeRes{idx: idx, up: u, latMs: lat}
+			if derr != nil || len(resp) < 12 {
+				pr.reason = "err"
+				results[idx] = pr
+				return
+			}
+			if resp[3]&0x0F != 0 {
+				pr.reason = fmt.Sprintf("rcode=%d", resp[3]&0x0F)
+				results[idx] = pr
+				return
+			}
+			ips, _, perr := decodeDNSResponse(resp)
+			if perr != nil || len(ips) == 0 {
+				pr.reason = "empty"
+				results[idx] = pr
+				return
+			}
+			for _, ip := range ips {
+				if isSinkholedOrInvalidPublicIP(ip) {
+					pr.reason = "sinkhole:" + ip.String()
+					results[idx] = pr
+					return
+				}
+			}
+			pr.ok = true
+			results[idx] = pr
+		}(i, up)
+	}
+	wg.Wait()
+
+	var fastestHealthy int64 = -1
+	anyBad := false
+	for _, pr := range results {
+		if pr.ok {
+			if fastestHealthy < 0 || pr.latMs < fastestHealthy {
+				fastestHealthy = pr.latMs
+			}
+		} else {
+			anyBad = true
+		}
+	}
+	if fastestHealthy < 0 {
+		// Keep original order if every probe failed (e.g. offline boot).
+		return
+	}
+
+	sort.SliceStable(results, func(i, j int) bool {
+		a, b := results[i], results[j]
+		if a.ok != b.ok {
+			return a.ok
+		}
+		if !a.ok {
+			return a.idx < b.idx
+		}
+		aGooglePref := a.up.name == "google" && a.latMs <= fastestHealthy+80
+		bGooglePref := b.up.name == "google" && b.latMs <= fastestHealthy+80
+		if aGooglePref != bGooglePref {
+			return aGooglePref
+		}
+		if a.latMs != b.latMs {
+			return a.latMs < b.latMs
+		}
+		return a.idx < b.idx
+	})
+
+	ranked := make([]dohUpstream, len(results))
+	changed := false
+	parts := make([]string, 0, len(results))
+	for i, pr := range results {
+		ranked[i] = pr.up
+		if pr.up.name != orig[i].name || pr.up.url != orig[i].url {
+			changed = true
+		}
+		if pr.ok {
+			parts = append(parts, fmt.Sprintf("%s=%dms", pr.up.name, pr.latMs))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s=FAIL(%s)", pr.up.name, pr.reason))
+		}
+	}
+
+	r.mu.Lock()
+	r.upstreams = ranked
+	r.mu.Unlock()
+
+	if changed || anyBad {
+		log.Printf("[dns] DoH проба: %s", strings.Join(parts, ", "))
 	}
 }
 
@@ -349,7 +525,7 @@ func (r *Resolver) upstreamsForHost(host string) []dohUpstream {
 		}
 		return robloxNoECSUpstreams
 	}
-	return r.upstreams
+	return r.dohUpstreamsSnapshot()
 }
 
 // trawsFallbackUpstreams returns Roblox CDN upstreams in reverse order so Google/Cloudflare

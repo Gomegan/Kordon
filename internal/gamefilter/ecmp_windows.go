@@ -14,11 +14,14 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"kordon/internal/netif"
 )
 
 const (
 	maxActiveNATMappings            = 24
 	ecmpProbeCandidates             = 8
+	ecmpDiscordProbeCandidates      = 12
 	ecmpRobloxRaceCandidates        = 16
 	ecmpDiscordProbeCount           = 3
 	ecmpProbeSpacing                = 25 * time.Millisecond
@@ -29,6 +32,7 @@ const (
 	ecmpFirstReplyTimeout           = 650 * time.Millisecond
 	ecmpFirstReplyDrainWindow       = 550 * time.Millisecond
 	maxConcurrentGameProbes         = 3
+	maxConcurrentDiscordProbes      = 4
 	ecmpStandbyTTL                  = 2 * time.Minute
 	ecmpStandbyRefreshAge           = 60 * time.Second
 	ecmpFallbackCooldown            = 3 * time.Minute
@@ -189,8 +193,10 @@ type ecmpManager struct {
 	qosEntries       map[string]*activeNATEntry
 	qosWarming       map[string]bool
 	qosLastUse       map[string]time.Time
-	gamePortCursor   uint32
-	activeGameProbes int
+	gamePortCursor      uint32
+	activeGameProbes    int
+	activeDiscordProbes int
+	probingDiscord      map[ecmpServerKey]bool
 
 	inMu     sync.Mutex
 	inHandle syscall.Handle
@@ -217,8 +223,9 @@ func newECMPManager(api *wdAPI, opts Options) *ecmpManager {
 		warming:            make(map[ecmpServerKey]bool),
 		lastStandbyAttempt: make(map[ecmpServerKey]time.Time),
 		fallbackUntil:      make(map[ecmpServerKey]time.Time),
-		loggedSrv:     make(map[ecmpServerKey]time.Time),
-		qosEntries:    make(map[string]*activeNATEntry),
+		loggedSrv:          make(map[ecmpServerKey]time.Time),
+		probingDiscord:     make(map[ecmpServerKey]bool),
+		qosEntries:         make(map[string]*activeNATEntry),
 		qosWarming:    make(map[string]bool),
 		qosLastUse:    make(map[string]time.Time),
 		inHandle:      syscall.InvalidHandle,
@@ -531,8 +538,9 @@ func (m *ecmpManager) TryAssignStandby(flow FlowTuple, ownerExe string) (*active
 // StartProbeAndBind starts a non-blocking ~110ms parallel ECMP probe for a brand-new Discord server,
 // buffering Packet #1 and flushing it through the cleanest ECMP port as soon as the probe resolves.
 func (m *ecmpManager) StartProbeAndBind(flow FlowTuple, ownerExe string, pkt []byte, addr wdAddress, sendFn ecmpOutboundSender) bool {
+	srv := ecmpServerKey{DstIP: flow.DstIP, DstPort: flow.DstPort}
 	m.mu.Lock()
-	if m.stopped {
+	if m.stopped || m.activeDiscordProbes >= maxConcurrentDiscordProbes || m.probingDiscord[srv] {
 		m.mu.Unlock()
 		return false
 	}
@@ -542,6 +550,8 @@ func (m *ecmpManager) StartProbeAndBind(flow FlowTuple, ownerExe string, pkt []b
 	}
 	cp := make([]byte, len(pkt))
 	copy(cp, pkt)
+	m.activeDiscordProbes++
+	m.probingDiscord[srv] = true
 	m.pending[flow] = &pendingFlow{
 		flow:      flow,
 		ownerExe:  ownerExe,
@@ -560,6 +570,14 @@ func (m *ecmpManager) StartProbeAndBind(flow FlowTuple, ownerExe string, pkt []b
 
 func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ecmpOutboundSender) {
 	srv := ecmpServerKey{DstIP: flow.DstIP, DstPort: flow.DstPort}
+	defer func() {
+		m.mu.Lock()
+		delete(m.probingDiscord, srv)
+		if m.activeDiscordProbes > 0 {
+			m.activeDiscordProbes--
+		}
+		m.mu.Unlock()
+	}()
 	results, totalTested := m.probeServer(srv)
 
 	m.mu.Lock()
@@ -1382,7 +1400,7 @@ func (m *ecmpManager) bindGameCandidateSockets(count int) []*probeCandidate {
 		if used[port] {
 			continue
 		}
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: int(port)})
+		conn, err := netif.ListenBoundUDP4(int(port), m.opts.BoundIfIndex)
 		if err != nil {
 			continue
 		}
@@ -1607,7 +1625,7 @@ collectLoop:
 	return good, len(cands)
 }
 
-// probeServer opens up to ecmpProbeCandidates local UDP sockets in parallel, sends 3 Discord
+// probeServer opens up to ecmpDiscordProbeCandidates local UDP sockets in parallel, sends 3 Discord
 // IP Discovery ("echo") requests on each, tolerates oversized 1200B QUIC replies without aborting,
 // and returns surviving candidates sorted best-first by reply count then (maxMs + jitterMs).
 // Caller owns closing the net.UDPConn of every returned probeResult!
@@ -1618,9 +1636,9 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 	}
 	remote := &net.UDPAddr{IP: dstIP, Port: int(srv.DstPort)}
 
-	cands := make([]*probeCandidate, 0, ecmpProbeCandidates)
-	for i := 0; i < ecmpProbeCandidates; i++ {
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	cands := make([]*probeCandidate, 0, ecmpDiscordProbeCandidates)
+	for i := 0; i < ecmpDiscordProbeCandidates; i++ {
+		conn, err := netif.ListenBoundUDP4(0, m.opts.BoundIfIndex)
 		if err != nil {
 			continue
 		}

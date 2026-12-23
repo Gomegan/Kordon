@@ -219,6 +219,7 @@ type vpnSpec struct {
 
 var knownVPNSpecs = []vpnSpec{
 	{exe: "ambi.exe", name: "Ambi VPN"},
+	{exe: "rf-vpn-runner.exe", name: "Ambi VPN"},
 	{exe: "sing-box.exe", name: "sing-box TUN"},
 	{exe: "xray.exe", name: "Xray VPN"},
 	{exe: "v2rayn.exe", name: "v2rayN"},
@@ -252,6 +253,26 @@ func detectActiveVPNFromMap(procs map[string]struct{}) string {
 		}
 	}
 	return strings.Join(active, ", ")
+}
+
+// FilterCoexistingVPNs removes VPN process labels that belong to an actively coordinated
+// coexistence client (such as Ambi VPN's sing-box TUN and Xray bridge) while preserving
+// any unrelated uncoordinated VPN warnings.
+func FilterCoexistingVPNs(activeVPN, coexApp string) string {
+	if activeVPN == "" || coexApp != "Ambi VPN" {
+		return activeVPN
+	}
+	var kept []string
+	for _, part := range strings.Split(activeVPN, ",") {
+		name := strings.TrimSpace(part)
+		switch name {
+		case "", "Ambi VPN", "sing-box TUN", "Xray VPN":
+			continue
+		default:
+			kept = append(kept, name)
+		}
+	}
+	return strings.Join(kept, ", ")
 }
 
 func findMatchingVPNServices(prefix string) []string {

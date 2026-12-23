@@ -1389,3 +1389,79 @@ func TestTwitchFastly199AndDegradedRecoveryFlags(t *testing.T) {
 		t.Fatalf("expected isTelegramWebDegraded()=false once primary or fallback succeeds")
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestProbeAndRankUpstreamsAntiSinkholeAndGoogleECS(t *testing.T) {
+	makeReply := func(ip net.IP) []byte {
+		q, _ := encodeDNSQuery("example.com", TypeA)
+		return buildSingleAResponse(q, ip, 120)
+	}
+
+	// Case 1: dead + sinkhole pushed to back, healthy Google within +80ms stays first over faster Quad9
+	r := NewResolver()
+	r.upstreams = []dohUpstream{
+		{name: "dead", url: "https://dead.test/dns-query"},
+		{name: "sinkhole", url: "https://sink.test/dns-query"},
+		{name: "quad9", url: "https://q9.test/dns-query"},
+		{name: "google", url: "https://g.test/dns-query"},
+	}
+	r.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "dead.test":
+			return nil, context.DeadlineExceeded
+		case "sink.test":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(127, 0, 0, 1))))}, nil
+		case "quad9.test", "q9.test":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(93, 184, 216, 34))))}, nil
+		case "g.test":
+			time.Sleep(30 * time.Millisecond)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(93, 184, 216, 34))))}, nil
+		}
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+	})}
+	r.ProbeAndRankUpstreams(context.Background())
+	got := r.dohUpstreamsSnapshot()
+	if got[0].name != "google" || got[1].name != "quad9" || got[2].name != "dead" || got[3].name != "sinkhole" {
+		t.Fatalf("unexpected ranking (case 1): %+v", got)
+	}
+
+	// Case 2: slow Google (> +80ms vs fastest healthy) yields to faster Cloudflare
+	r2 := NewResolver()
+	r2.upstreams = []dohUpstream{
+		{name: "google", url: "https://g.test/dns-query"},
+		{name: "cloudflare", url: "https://cf.test/dns-query"},
+		{name: "sink10", url: "https://s10.test/dns-query"},
+	}
+	r2.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "g.test":
+			time.Sleep(150 * time.Millisecond)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(93, 184, 216, 34))))}, nil
+		case "cf.test":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(93, 184, 216, 34))))}, nil
+		case "s10.test":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(10, 0, 0, 1))))}, nil
+		}
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+	})}
+	r2.ProbeAndRankUpstreams(context.Background())
+	got2 := r2.dohUpstreamsSnapshot()
+	if got2[0].name != "cloudflare" || got2[1].name != "google" || got2[2].name != "sink10" {
+		t.Fatalf("unexpected ranking (case 2): %+v", got2)
+	}
+
+	// Case 3: direct helper check for invalid/sinkholed IPs
+	for _, bad := range []string{"0.0.0.0", "127.0.0.1", "10.1.2.3", "192.168.0.1", "100.64.0.1", "198.18.0.1", "224.0.0.1"} {
+		if !isSinkholedOrInvalidPublicIP(net.ParseIP(bad)) {
+			t.Errorf("expected %s to be flagged as sinkholed/non-public", bad)
+		}
+	}
+	if isSinkholedOrInvalidPublicIP(net.ParseIP("93.184.216.34")) {
+		t.Errorf("expected 93.184.216.34 to be valid public IP")
+	}
+}

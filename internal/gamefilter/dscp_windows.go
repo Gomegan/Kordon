@@ -8,6 +8,8 @@ import (
 	"log"
 	"net"
 	"time"
+
+	"kordon/internal/netif"
 )
 
 const (
@@ -111,7 +113,7 @@ func (e *Engine) startDSCPProbeAsync(opts Options) {
 			targets = []string{"stun.cloudflare.com:3478", "stun.sipgate.net:3478", "stun.l.google.com:19302"}
 		}
 
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		conn, err := netif.ListenBoundUDP4(0, opts.BoundIfIndex)
 		if err != nil {
 			e.applyDSCPVerdict(stopCh, dscpVerdict{status: "unverified"}, dscpProbeStats{}, dscpProbeStats{}, dscpProbeStats{}, "")
 			return

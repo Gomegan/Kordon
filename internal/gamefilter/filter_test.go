@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -101,11 +102,11 @@ func TestBuildFakeUDPPacketMatchesWinDivertChecksums(t *testing.T) {
 }
 
 func TestPortOwnerResolverAndNonGameExclusion(t *testing.T) {
-	if !IsExcludedNonGameProcess("chrome.exe") || !IsExcludedNonGameProcess("qBittorrent.exe") || !IsExcludedNonGameProcess("Discord.exe") || !IsExcludedNonGameProcess("discorddevelopment.exe") {
+	if !IsExcludedNonGameProcess("chrome.exe") || !IsExcludedNonGameProcess("qBittorrent.exe") || !IsExcludedNonGameProcess("Discord.exe") || !IsExcludedNonGameProcess("discorddevelopment.exe") || !IsExcludedNonGameProcess("discord_media.exe") {
 		t.Fatalf("expected browsers/torrents/discord to be excluded from GameFilter")
 	}
-	if !IsDiscordProcess("discorddevelopment.exe") {
-		t.Fatalf("expected IsDiscordProcess(discorddevelopment.exe)=true")
+	if !IsDiscordProcess("discorddevelopment.exe") || !IsDiscordProcess("discord_media.exe") {
+		t.Fatalf("expected IsDiscordProcess(discorddevelopment.exe and discord_media.exe)=true")
 	}
 	if !IsExcludedNonGameProcess("dota2.exe") || !IsExcludedNonGameProcess("cs2.exe") {
 		t.Fatalf("expected Valve SDR games (dota2.exe, cs2.exe) to be excluded from GameFilter UDP fake injection")
@@ -761,6 +762,8 @@ func TestClassifyDiscordUDPFlowDoesNotHijackRobloxPort50029(t *testing.T) {
 		{"chrome.exe", 50010, true, false},
 		{"discord.exe", 50029, true, true},
 		{"discorddevelopment.exe", 19304, true, true},
+		{"discord_media.exe", 19327, true, true},
+		{"discord_media.exe", 19327, false, true},
 		{"discord.exe", 19304, false, true},
 		{"", 50029, true, true},
 		{"", 50029, false, false},
@@ -769,6 +772,71 @@ func TestClassifyDiscordUDPFlowDoesNotHijackRobloxPort50029(t *testing.T) {
 	for _, tc := range cases {
 		if got := ClassifyDiscordUDPFlow(tc.exe, tc.port, tc.include); got != tc.want {
 			t.Errorf("ClassifyDiscordUDPFlow(%q, %d, %v) = %v, want %v", tc.exe, tc.port, tc.include, got, tc.want)
+		}
+	}
+}
+
+func TestIsOwnDiscordProbePacketAndExclusions(t *testing.T) {
+	wrapUDP := func(payload []byte) []byte {
+		pkt := make([]byte, 28+len(payload))
+		pkt[0] = 0x45
+		pkt[2] = byte(len(pkt) >> 8)
+		pkt[3] = byte(len(pkt))
+		pkt[8] = 64
+		pkt[9] = 17
+		copy(pkt[12:16], []byte{192, 168, 0, 100})
+		copy(pkt[16:20], []byte{104, 29, 136, 193})
+		pkt[20], pkt[21] = 0xD0, 0x00
+		pkt[22], pkt[23] = 0x4B, 0x65 // 19301
+		udpLen := 8 + len(payload)
+		pkt[24] = byte(udpLen >> 8)
+		pkt[25] = byte(udpLen)
+		copy(pkt[28:], payload)
+		return pkt
+	}
+
+	own := wrapUDP(BuildDiscordDiscoveryRequest(ecmpProbeSSRCMagic | 0x42))
+	if !IsOwnDiscordProbePacket(own) {
+		t.Fatalf("expected Kordon KOR\\0 discovery packet to be recognized as own probe")
+	}
+	client := wrapUDP(BuildDiscordDiscoveryRequest(0x00001234))
+	if IsOwnDiscordProbePacket(client) {
+		t.Fatalf("expected regular Discord discovery packet NOT to match own probe magic")
+	}
+
+	for _, exe := range []string{"rf-vpn-runner.exe", "tslgame_be.exe", "zksvc.exe", "beservice.exe", "ambi.exe"} {
+		if !IsExcludedNonGameProcess(exe) {
+			t.Errorf("expected %q to be excluded in GameFilter", exe)
+		}
+	}
+	if IsExcludedNonGameProcess("tslgame.exe") {
+		t.Fatalf("tslgame.exe must NOT be excluded from GameFilter")
+	}
+}
+
+func TestBuildFiltersWithBoundIfIndexCompile(t *testing.T) {
+	opts := Options{
+		IncludeGames:        true,
+		IncludeDiscordVoice: true,
+		DiscordECMPPinning:  true,
+		GameECMPPinning:     true,
+		BoundIfIndex:        3,
+	}
+	outFilter := BuildFilterWithOptions(nil, opts)
+	if !strings.Contains(outFilter, "ifIdx == 3 and ") {
+		t.Fatalf("expected outbound filter to contain ifIdx == 3: %s", outFilter)
+	}
+	inFilter := BuildStaticECMPInboundFilter(opts)
+	if !strings.Contains(inFilter, "ifIdx == 3 and ") {
+		t.Fatalf("expected inbound filter to contain ifIdx == 3: %s", inFilter)
+	}
+	dllPath := `..\..\engine\bin\WinDivert.dll`
+	if _, err := os.Stat(dllPath); err == nil {
+		if err := CompileFilter(dllPath, outFilter); err != nil {
+			t.Fatalf("WinDivert rejected outbound ifIdx filter %q: %v", outFilter, err)
+		}
+		if err := CompileFilter(dllPath, inFilter); err != nil {
+			t.Fatalf("WinDivert rejected inbound ifIdx filter %q: %v", inFilter, err)
 		}
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"kordon/internal/netif"
 )
 
 var (
@@ -52,13 +54,28 @@ type primaryAdapterInfo struct {
 // (and IPv6 DNS to ::1 when IPv6 is bound on the adapter to prevent ISP IPv6 DNS leaks),
 // persisting the pre-change configuration to backupPath before modifying Windows settings.
 func EnableLocalDNS(backupPath string) (*DNSBackup, error) {
-	ps := `
+	prefIdx, _ := netif.DetectPhysicalInterface()
+	ps := fmt.Sprintf(`
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
-if (-not $rt) { exit 1 }
-$idx = [int]$rt.InterfaceIndex
-$alias = [string]$rt.InterfaceAlias
-$guid = (Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue).InterfaceGuid
+$prefIdx = %d
+$idx = 0
+$alias = ''
+$guid = $null
+if ($prefIdx -gt 0) {
+    $ad = Get-NetAdapter -InterfaceIndex $prefIdx -ErrorAction SilentlyContinue
+    if ($ad -and $ad.Status -eq 'Up') {
+        $idx = [int]$ad.ifIndex
+        $alias = [string]$ad.Name
+        $guid = $ad.InterfaceGuid
+    }
+}
+if ($idx -le 0) {
+    $rt = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notmatch 'tun|wintun|wireguard|warp|vpn|rfvpn|sing|tailscale|zerotier|radmin|tap|vethernet|wsl|hyper-v|docker' } | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1
+    if (-not $rt) { exit 1 }
+    $idx = [int]$rt.InterfaceIndex
+    $alias = [string]$rt.InterfaceAlias
+    $guid = (Get-NetAdapter -InterfaceIndex $idx -ErrorAction SilentlyContinue).InterfaceGuid
+}
 $v4 = ''
 $v6 = ''
 if ($guid) {
@@ -66,7 +83,7 @@ if ($guid) {
     $v6 = [string](Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$guid" -Name 'NameServer' -ErrorAction SilentlyContinue).NameServer
 }
 [PSCustomObject]@{index=$idx; alias=$alias; v4=$v4; v6=$v6} | ConvertTo-Json -Compress
-`
+`, prefIdx)
 	cmd := exec.Command("powershell", "-NoProfile", "-Command", ps)
 	hideWindow(cmd)
 	out, err := cmd.Output()

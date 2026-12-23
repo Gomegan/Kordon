@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"strings"
 	"time"
+
+	"kordon/internal/netif"
 )
 
 // NetworkSignature identifies the currently active Windows network/ISP connection using
@@ -65,10 +66,7 @@ func DetectNetworkSignature() NetworkSignature {
 	}
 
 	// Ignore VPN virtual TUN interfaces so turning on a VPN temporarily isn't cached as an ISP profile
-	lowerIface := strings.ToLower(ifaceName)
-	if strings.Contains(lowerIface, "tun") || strings.Contains(lowerIface, "wintun") ||
-		strings.Contains(lowerIface, "wireguard") || strings.Contains(lowerIface, "warp") ||
-		strings.Contains(lowerIface, "vpn") {
+	if netif.IsVirtualOrVPNInterface(ifaceName) {
 		return NetworkSignature{
 			InterfaceName: ifaceName,
 			LocalIP:       v4.String(),

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"kordon/internal/coexist"
 )
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
@@ -29,6 +31,28 @@ const (
 	// ProbeWinwsRawFilter restricts the ephemeral probe winws2.exe strictly to ProbePortBase..ProbePortMax.
 	ProbeWinwsRawFilter = "(tcp and ((outbound and tcp.SrcPort >= 41000 and tcp.SrcPort <= 42999) or (inbound and tcp.DstPort >= 41000 and tcp.DstPort <= 42999)))"
 )
+
+// CoexistOptions configures physical-NIC isolation and VPN server IP exclusions for winws2 & GameFilter.
+type CoexistOptions struct {
+	BoundIfIndex      uint32
+	ExcludedServerIPs []string
+}
+
+// BuildMainWinwsRawFilter wraps MainWinwsRawFilter with physical-NIC ifIdx isolation when boundIfIdx > 0.
+func BuildMainWinwsRawFilter(boundIfIdx uint32) string {
+	if boundIfIdx == 0 {
+		return MainWinwsRawFilter
+	}
+	return fmt.Sprintf("(ifIdx == %d and not loopback and %s)", boundIfIdx, MainWinwsRawFilter)
+}
+
+// BuildProbeWinwsRawFilter wraps ProbeWinwsRawFilter with physical-NIC ifIdx isolation when boundIfIdx > 0.
+func BuildProbeWinwsRawFilter(boundIfIdx uint32) string {
+	if boundIfIdx == 0 {
+		return ProbeWinwsRawFilter
+	}
+	return fmt.Sprintf("(ifIdx == %d and not loopback and %s)", boundIfIdx, ProbeWinwsRawFilter)
+}
 
 // cloudflareIPSet contains official Cloudflare IPv4 + IPv6 CIDRs for dedicated CDN strategy routing.
 const cloudflareIPSet = `# Official Cloudflare IPv4 & IPv6 prefixes
@@ -373,6 +397,9 @@ func EnsureUserLists(engineDir string, p Profile) error {
 	if err := writeIfMissing("ipset-exclude-user.txt", "203.0.113.113/32\n"); err != nil {
 		return err
 	}
+	if err := writeIfMissing("ipset-exclude-coex.txt", "203.0.113.114/32\n"); err != nil {
+		return err
+	}
 
 	// Official Cloudflare IPv4 + IPv6 prefix list for dedicated CloudflareCDN strategy routing
 	if err := os.WriteFile(filepath.Join(listsDir, "ipset-cloudflare.txt"), []byte(cloudflareIPSet), 0o644); err != nil {
@@ -446,6 +473,9 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		"pvp.net",
 		"rgpub.io",
 		"rdatasrv.net",
+		// BattlEye anti-cheat attestation & CDN (never desync TLS — prevents Query Timeout kicks in PUBG)
+		"battleye.com",
+		"battleye.b-cdn.net",
 	}
 	if p.GamesStrategy == "direct_none" {
 		exclBase = append(exclBase,
@@ -457,6 +487,9 @@ func EnsureUserLists(engineDir string, p Profile) error {
 			"roblox.com",
 			"rbxcdn.com",
 			"roblox-poc.global.ssl.fastly.net",
+			"pubg.com",
+			"playbattlegrounds.com",
+			"krafton.com",
 		)
 	}
 	if p.TwitchUnlockEnabled {
@@ -670,10 +703,58 @@ func appendClassChain(args []string, classKey, primaryID string, fallbacks []str
 	return args
 }
 
+// EnsureCoexistIPSet writes validated public VPN server IPs (e.g. from Ambi coexistence.json)
+// into lists/ipset-exclude-coex.txt so winws2 never desynchronizes active VPN transports.
+// Writes a TEST-NET-3 placeholder when empty so winws2 never fails on an empty/missing file.
+func EnsureCoexistIPSet(engineDir string, serverIPs []string) error {
+	listsDir := filepath.Join(engineDir, "lists")
+	if err := os.MkdirAll(listsDir, 0o755); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(serverIPs))
+	lines := make([]string, 0, len(serverIPs)+1)
+	lines = append(lines, "# Kordon coexistence VPN server exclusions (auto-managed)")
+	for _, raw := range serverIPs {
+		ip, ok := coexist.IsValidPublicUnicastIP(raw)
+		if !ok {
+			continue
+		}
+		norm := ip.String()
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		if ip.To4() != nil {
+			lines = append(lines, norm+"/32")
+		} else {
+			lines = append(lines, norm+"/128")
+		}
+	}
+	if len(lines) == 1 {
+		lines = append(lines, "203.0.113.114/32")
+	}
+	dst := filepath.Join(listsDir, "ipset-exclude-coex.txt")
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(dst, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
+	}
+	return nil
+}
+
 // BuildWinwsArgs synthesizes the complete command-line arguments for winws2.exe from a Profile.
 // Each service/CDN class (YouTube, Discord TCP+Photos, Cloudflare CDN, Games, General) gets its own
 // tailored zapret2 pipeline with optional Anti-RST-Drop + per-host Top-3 circular self-healing.
 func BuildWinwsArgs(engineDir string, p Profile) []string {
+	return BuildWinwsArgsWithCoexist(engineDir, p, CoexistOptions{})
+}
+
+// BuildWinwsArgsWithCoexist builds winws2.exe arguments with optional physical-NIC ifIdx isolation
+// and coexistence VPN server IP exclusions.
+func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions) []string {
 	listsDir := filepath.Join(engineDir, "lists")
 	luaDir := filepath.Join(engineDir, "lua")
 
@@ -703,7 +784,7 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		"--wf-priority=0",
 		"--wf-tcp-out=" + wfTCP,
 		"--wf-udp-out=" + wfUDP,
-		"--wf-raw-filter=" + MainWinwsRawFilter,
+		"--wf-raw-filter=" + BuildMainWinwsRawFilter(coex.BoundIfIndex),
 	}
 
 	// YouTube WS (official zapret2 v1.0.9 wssize_fixer + cold-start wssize_first_retry)
@@ -743,6 +824,7 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 		"--template=i",
 		"--ipset-exclude="+filepath.Join(listsDir, "ipset-exclude.txt"),
 		"--ipset-exclude="+filepath.Join(listsDir, "ipset-exclude-user.txt"),
+		"--ipset-exclude="+filepath.Join(listsDir, "ipset-exclude-coex.txt"),
 		"--new",
 		"--template=h",
 		"--hostlist-exclude="+filepath.Join(listsDir, "list-exclude.txt"),
@@ -1046,6 +1128,11 @@ func BuildWinwsArgs(engineDir string, p Profile) []string {
 // strategies simultaneously using source-port multiplexing in [ProbePortBase..ProbePortMax].
 // Returns (args, slotMap) where "direct_none" is always slot 0 and non-direct strategies are 1..N.
 func BuildProbeWinwsArgs(engineDir string, catalog []StrategySpec) ([]string, map[string]int) {
+	return BuildProbeWinwsArgsWithIfIndex(engineDir, catalog, 0)
+}
+
+// BuildProbeWinwsArgsWithIfIndex builds parallel probe winws2.exe args scoped to boundIfIdx when > 0.
+func BuildProbeWinwsArgsWithIfIndex(engineDir string, catalog []StrategySpec, boundIfIdx uint32) ([]string, map[string]int) {
 	luaDir := filepath.Join(engineDir, "lua")
 	slotMap := make(map[string]int, len(catalog))
 
@@ -1053,7 +1140,7 @@ func BuildProbeWinwsArgs(engineDir string, catalog []StrategySpec) ([]string, ma
 		"--wf-priority=100",
 		"--wf-dup-check=0",
 		"--wf-tcp-out=80,443,2053,2083,2087,2096,8443",
-		"--wf-raw-filter=" + ProbeWinwsRawFilter,
+		"--wf-raw-filter=" + BuildProbeWinwsRawFilter(boundIfIdx),
 		"--blob=zero4:0x00000000",
 		"--lua-init=@" + filepath.Join(luaDir, "blobs.lua"),
 		"--lua-init=@" + filepath.Join(luaDir, "zapret-lib.lua"),

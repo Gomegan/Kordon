@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"kordon/internal/coexist"
 	"kordon/internal/gamefilter"
 )
 
@@ -55,6 +56,7 @@ type Manager struct {
 	probeSeq     uint64
 	gameFilter   *gamefilter.Engine
 	activeGFOpts gamefilter.Options
+	coex         CoexistOptions
 	running      bool
 	profile    Profile
 	startedAt  time.Time
@@ -92,13 +94,78 @@ func (m *Manager) Profile() Profile {
 	return m.profile.Clone()
 }
 
+// CoexistOptions returns a copy of the active physical-NIC isolation and VPN server exclusion settings.
+func (m *Manager) CoexistOptions() CoexistOptions {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := CoexistOptions{BoundIfIndex: m.coex.BoundIfIndex}
+	if len(m.coex.ExcludedServerIPs) > 0 {
+		out.ExcludedServerIPs = append([]string(nil), m.coex.ExcludedServerIPs...)
+	}
+	return out
+}
+
+func normalizeCoexistOptions(in CoexistOptions) CoexistOptions {
+	out := CoexistOptions{BoundIfIndex: in.BoundIfIndex}
+	if len(in.ExcludedServerIPs) == 0 {
+		return out
+	}
+	seen := make(map[string]struct{}, len(in.ExcludedServerIPs))
+	ips := make([]string, 0, len(in.ExcludedServerIPs))
+	for _, raw := range in.ExcludedServerIPs {
+		ip, ok := coexist.IsValidPublicUnicastIP(raw)
+		if !ok {
+			continue
+		}
+		norm := ip.String()
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		ips = append(ips, norm)
+	}
+	slices.Sort(ips)
+	out.ExcludedServerIPs = ips
+	return out
+}
+
+// SetCoexistence updates physical-NIC ifIdx isolation and excluded VPN server IPs.
+// When only ExcludedServerIPs changes while running, GameFilter is updated lock-free with
+// zero interruption to Discord Voice or active game matches (only winws2 reloads ipset-exclude-coex.txt).
+func (m *Manager) SetCoexistence(next CoexistOptions) error {
+	next = normalizeCoexistOptions(next)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ifIdxChanged := m.coex.BoundIfIndex != next.BoundIfIndex
+	ipsChanged := !slices.Equal(m.coex.ExcludedServerIPs, next.ExcludedServerIPs)
+
+	if err := EnsureCoexistIPSet(m.EngineDir, next.ExcludedServerIPs); err != nil {
+		return err
+	}
+	m.coex = next
+	if m.gameFilter != nil {
+		m.gameFilter.SetExcludedServerIPs(next.ExcludedServerIPs)
+	}
+	if !m.running || (!ifIdxChanged && !ipsChanged) {
+		return nil
+	}
+	return m.startLocked(m.profile, ifIdxChanged)
+}
+
 func gameFilterOptionsForProfile(p Profile) gamefilter.Options {
+	return gameFilterOptionsForProfileWithCoexist(p, CoexistOptions{})
+}
+
+func gameFilterOptionsForProfileWithCoexist(p Profile, coex CoexistOptions) gamefilter.Options {
 	return gamefilter.Options{
 		IncludeGames:        p.GameFilterMode == "handshake",
 		IncludeDiscordVoice: p.DiscordVoiceMode == "zero_ping",
 		DiscordECMPPinning:  p.DiscordVoiceMode == "zero_ping" && !p.DiscordECMPDisabled,
 		GameECMPPinning:     p.GameFilterMode == "handshake" && !p.GameECMPDisabled,
 		DSCPQoS:             !p.DSCPQoSDisabled,
+		BoundIfIndex:        coex.BoundIfIndex,
+		ExcludedServerIPs:   append([]string(nil), coex.ExcludedServerIPs...),
 	}
 }
 
@@ -150,21 +217,28 @@ func winwsProfileChanged(prev, next Profile) bool {
 }
 
 func gameFilterSyncNeeded(activeOpts gamefilter.Options, gfRunning bool, next Profile) bool {
-	nextOpts := gameFilterOptionsForProfile(next)
+	return gameFilterSyncNeededWithCoexist(activeOpts, gfRunning, next, CoexistOptions{
+		BoundIfIndex: activeOpts.BoundIfIndex,
+	})
+}
+
+func gameFilterSyncNeededWithCoexist(activeOpts gamefilter.Options, gfRunning bool, next Profile, coex CoexistOptions) bool {
+	nextOpts := gameFilterOptionsForProfileWithCoexist(next, coex)
 	wantRun := nextOpts.IncludeGames || nextOpts.IncludeDiscordVoice
-	// DSCPQoS updates seamlessly at runtime via SetDSCPQoS without restarting WinDivert/ECMP.
+	// DSCPQoS and ExcludedServerIPs update seamlessly at runtime without restarting WinDivert/ECMP.
 	return activeOpts.IncludeGames != nextOpts.IncludeGames ||
 		activeOpts.IncludeDiscordVoice != nextOpts.IncludeDiscordVoice ||
 		activeOpts.DiscordECMPPinning != nextOpts.DiscordECMPPinning ||
 		activeOpts.GameECMPPinning != nextOpts.GameECMPPinning ||
+		activeOpts.BoundIfIndex != nextOpts.BoundIfIndex ||
 		wantRun != gfRunning
 }
 
-func (m *Manager) syncGameFilterLocked(p Profile) {
+func (m *Manager) syncGameFilterLocked(p Profile, coex CoexistOptions) {
 	if m.gameFilter == nil {
 		return
 	}
-	opts := gameFilterOptionsForProfile(p)
+	opts := gameFilterOptionsForProfileWithCoexist(p, coex)
 	if opts.IncludeGames || opts.IncludeDiscordVoice {
 		if gerr := m.gameFilter.StartWithOptions(m.EngineDir, opts); gerr != nil {
 			log.Printf("[gamefilter] предупреждение при запуске Handshake-Only фильтра: %v", gerr)
@@ -195,11 +269,11 @@ func (m *Manager) UpdateProfile(p Profile) error {
 
 	needWinws := winwsProfileChanged(prev, p)
 	gfRunning := m.gameFilter != nil && m.gameFilter.Stats().Running
-	needGF := gameFilterSyncNeeded(m.activeGFOpts, gfRunning, p)
+	needGF := gameFilterSyncNeededWithCoexist(m.activeGFOpts, gfRunning, p, m.coex)
 
 	if !needWinws && !needGF {
 		if gfRunning && m.gameFilter != nil {
-			if nextOpts := gameFilterOptionsForProfile(p); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
+			if nextOpts := gameFilterOptionsForProfileWithCoexist(p, m.coex); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
 				m.gameFilter.SetDSCPQoS(nextOpts.DSCPQoS)
 				m.activeGFOpts.DSCPQoS = nextOpts.DSCPQoS
 			}
@@ -208,14 +282,14 @@ func (m *Manager) UpdateProfile(p Profile) error {
 	}
 	if needWinws {
 		if !needGF && gfRunning && m.gameFilter != nil {
-			if nextOpts := gameFilterOptionsForProfile(p); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
+			if nextOpts := gameFilterOptionsForProfileWithCoexist(p, m.coex); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
 				m.gameFilter.SetDSCPQoS(nextOpts.DSCPQoS)
 				m.activeGFOpts.DSCPQoS = nextOpts.DSCPQoS
 			}
 		}
 		return m.startLocked(p, needGF)
 	}
-	m.syncGameFilterLocked(p)
+	m.syncGameFilterLocked(p, m.coex)
 	return nil
 }
 
@@ -231,9 +305,9 @@ func (m *Manager) ApplyProfileAndEnsureRunning(p Profile) error {
 
 	m.profile = p.Clone()
 	gfRunning := m.gameFilter != nil && m.gameFilter.Stats().Running
-	needGF := gameFilterSyncNeeded(m.activeGFOpts, gfRunning, p)
+	needGF := gameFilterSyncNeededWithCoexist(m.activeGFOpts, gfRunning, p, m.coex)
 	if !needGF && gfRunning && m.gameFilter != nil {
-		if nextOpts := gameFilterOptionsForProfile(p); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
+		if nextOpts := gameFilterOptionsForProfileWithCoexist(p, m.coex); m.activeGFOpts.DSCPQoS != nextOpts.DSCPQoS {
 			m.gameFilter.SetDSCPQoS(nextOpts.DSCPQoS)
 			m.activeGFOpts.DSCPQoS = nextOpts.DSCPQoS
 		}
@@ -361,13 +435,17 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 		m.lastError = err.Error()
 		return err
 	}
+	if err := EnsureCoexistIPSet(m.EngineDir, m.coex.ExcludedServerIPs); err != nil {
+		m.lastError = err.Error()
+		return err
+	}
 
 	// Ensure TCP timestamps are enabled on Windows so tcp_ts=-600000 / tcp_ts_up work reliably.
 	ensureTCPTimestamps()
 
 	binDir := filepath.Join(m.EngineDir, "bin")
 	winwsExe := filepath.Join(binDir, "winws2.exe")
-	args := BuildWinwsArgs(m.EngineDir, p)
+	args := BuildWinwsArgsWithCoexist(m.EngineDir, p, m.coex)
 
 	var lastStartErr error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -451,10 +529,10 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 			}
 			continue
 		case <-time.After(400 * time.Millisecond):
-			log.Printf("[l3engine] winws2.exe запущен (PID=%d | HIGH priority | YT=%s | Discord=%s | CF=%s | Games=%s | General=%s | Brain=%v | GameUDP=%s)",
-				cmd.Process.Pid, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy, !p.DisableAntiDropECH, p.GameFilterMode)
+			log.Printf("[l3engine] winws2.exe запущен (PID=%d | HIGH priority | YT=%s | Discord=%s | CF=%s | Games=%s | General=%s | Brain=%v | GameUDP=%s | ifIdx=%d | coexIPs=%d)",
+				cmd.Process.Pid, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy, !p.DisableAntiDropECH, p.GameFilterMode, m.coex.BoundIfIndex, len(m.coex.ExcludedServerIPs))
 			if syncGameFilter {
-				m.syncGameFilterLocked(p)
+				m.syncGameFilterLocked(p, m.coex)
 			}
 			return nil
 		}

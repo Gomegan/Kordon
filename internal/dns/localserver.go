@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"kordon/internal/netif"
 )
 
 type aiUpstreamCandidate struct {
@@ -803,7 +805,7 @@ func (s *LocalServer) probeTwitchUDP(ctx context.Context, udpAddr string) (strin
 	if err != nil {
 		return "", 0, err.Error(), false
 	}
-	respWire, err := forwardRawUDP(qA, udpAddr)
+	respWire, err := forwardRawUDP(qA, udpAddr, s.boundIfIdx())
 	if err != nil {
 		return "", 0, "UDP: " + err.Error(), false
 	}
@@ -1136,7 +1138,7 @@ func (s *LocalServer) probeGeminiUDP(ctx context.Context, udpAddr, avoidIP strin
 	if err != nil {
 		return "", 0, false
 	}
-	respWire, err := forwardRawUDP(qA, udpAddr)
+	respWire, err := forwardRawUDP(qA, udpAddr, s.boundIfIdx())
 	if err != nil {
 		return "", 0, false
 	}
@@ -2009,7 +2011,7 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 
 	// Keep Russian and local domains fast and CDN-local via Yandex DNS (77.88.8.8)
 	if isRussianOrLocal(qname) {
-		if resp, err := forwardRawUDP(query, s.ruUpstream); err == nil {
+		if resp, err := forwardRawUDP(query, s.ruUpstream, s.boundIfIdx()); err == nil {
 			s.putCached(qname, qtype, resp, false)
 			return resp, true
 		}
@@ -2054,7 +2056,7 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 			var resp []byte
 			var err error
 			if strings.HasPrefix(activeURL, "udp://") {
-				resp, err = forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://"))
+				resp, err = forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://"), s.boundIfIdx())
 			} else {
 				resp, err = s.Resolver.doDoHPost(aiCtx, activeURL, dohQuery)
 			}
@@ -2121,7 +2123,7 @@ aiFallbackDoH:
 			}
 			twCtx, twCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 			if strings.HasPrefix(activeURL, "udp://") {
-				if resp, err := forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://")); err == nil {
+				if resp, err := forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://"), s.boundIfIdx()); err == nil {
 					twCancel()
 					if !twChecked {
 						s.putCachedTTL(qname, qtype, resp, true, 5)
@@ -2142,7 +2144,7 @@ aiFallbackDoH:
 			}
 			twCancel()
 			for _, udpAddr := range twitchUDPFallbacks {
-				if resp, err := forwardRawUDP(query, udpAddr); err == nil {
+				if resp, err := forwardRawUDP(query, udpAddr, s.boundIfIdx()); err == nil {
 					s.putCached(qname, qtype, resp, true)
 					return resp, true
 				}
@@ -2329,15 +2331,22 @@ aiFallbackDoH:
 	}
 
 	// Fallback to Yandex DNS if DoH temporarily unreachable (short 15s TTL so poisoned/fallback entries never stick).
-	if resp, err := forwardRawUDP(query, s.ruUpstream); err == nil {
+	if resp, err := forwardRawUDP(query, s.ruUpstream, s.boundIfIdx()); err == nil {
 		s.putCachedTTL(qname, qtype, resp, false, 15)
 		return resp, true
 	}
 	return nil, false
 }
 
-func forwardRawUDP(query []byte, upstream string) ([]byte, error) {
-	c, err := net.DialTimeout("udp4", upstream, 2*time.Second)
+func (s *LocalServer) boundIfIdx() uint32 {
+	if s == nil || s.Resolver == nil {
+		return 0
+	}
+	return s.Resolver.BoundIfIndex()
+}
+
+func forwardRawUDP(query []byte, upstream string, ifIdx uint32) ([]byte, error) {
+	c, err := netif.DialBoundUDP4(upstream, 2*time.Second, ifIdx)
 	if err != nil {
 		return nil, err
 	}

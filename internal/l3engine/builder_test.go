@@ -1,13 +1,19 @@
 package l3engine
 
 import (
+	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"kordon/internal/dns"
 	"kordon/internal/gamefilter"
 )
 
@@ -1201,5 +1207,142 @@ func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	}
 	if loaded := LoadProfile(newPath); loaded.YouTubeWSMode != "ws-disorder" {
 		t.Fatalf("expected v12 explicit ws-disorder profile to stay ws-disorder, got %q", loaded.YouTubeWSMode)
+	}
+}
+
+func TestCoexistFiltersIPSetAndPUBGExclusions(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	p.GamesStrategy = "direct_none"
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists(direct_none): %v", err)
+	}
+	exclDirect, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	for _, dom := range []string{"battleye.com", "battleye.b-cdn.net", "pubg.com", "playbattlegrounds.com", "krafton.com"} {
+		if !strings.Contains(string(exclDirect), dom) {
+			t.Errorf("direct_none kordon-ru-exclude.txt missing %q", dom)
+		}
+	}
+
+	p.GamesStrategy = "fake_ts_up"
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists(fake_ts_up): %v", err)
+	}
+	exclBypass, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	for _, dom := range []string{"battleye.com", "battleye.b-cdn.net"} {
+		if !strings.Contains(string(exclBypass), dom) {
+			t.Errorf("bypass mode must still exclude anti-cheat %q", dom)
+		}
+	}
+	for _, dom := range []string{"pubg.com", "playbattlegrounds.com", "krafton.com"} {
+		if strings.Contains(string(exclBypass), dom) {
+			t.Errorf("bypass mode should NOT exclude PUBG lobby domain %q", dom)
+		}
+	}
+
+	// EnsureCoexistIPSet writes placeholder when empty, validated /32 & /128 when populated
+	if err := EnsureCoexistIPSet(dir, nil); err != nil {
+		t.Fatalf("EnsureCoexistIPSet(nil): %v", err)
+	}
+	emptySet, err := os.ReadFile(filepath.Join(dir, "lists", "ipset-exclude-coex.txt"))
+	if err != nil || !strings.Contains(string(emptySet), "203.0.113.114/32") {
+		t.Fatalf("expected placeholder IP in ipset-exclude-coex.txt, got %q err=%v", string(emptySet), err)
+	}
+	if err := EnsureCoexistIPSet(dir, []string{"130.49.189.21", "127.0.0.1", "evil.example", "2001:4860:4860::8888"}); err != nil {
+		t.Fatalf("EnsureCoexistIPSet(populated): %v", err)
+	}
+	popSet, err := os.ReadFile(filepath.Join(dir, "lists", "ipset-exclude-coex.txt"))
+	if err != nil {
+		t.Fatalf("read ipset-exclude-coex.txt: %v", err)
+	}
+	if !strings.Contains(string(popSet), "130.49.189.21/32") || !strings.Contains(string(popSet), "2001:4860:4860::8888/128") ||
+		strings.Contains(string(popSet), "127.0.0.1") || strings.Contains(string(popSet), "evil.example") {
+		t.Fatalf("unexpected ipset-exclude-coex.txt contents: %q", string(popSet))
+	}
+
+	args := BuildWinwsArgsWithCoexist(dir, p, CoexistOptions{BoundIfIndex: 3, ExcludedServerIPs: []string{"130.49.189.21"}})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--wf-raw-filter=(ifIdx == 3 and not loopback and ") {
+		t.Fatalf("expected ifIdx == 3 and not loopback raw filter, got: %s", joined)
+	}
+	if !strings.Contains(joined, "ipset-exclude-coex.txt") {
+		t.Fatalf("expected ipset-exclude-coex.txt in winws2 args")
+	}
+
+	probeArgs, _ := BuildProbeWinwsArgsWithIfIndex(dir, Catalog, 3)
+	if !strings.Contains(strings.Join(probeArgs, " "), "--wf-raw-filter=(ifIdx == 3 and not loopback and ") {
+		t.Fatalf("expected probe args to scope to ifIdx == 3")
+	}
+
+	dllPath := filepath.Join("..", "..", "engine", "bin", "WinDivert.dll")
+	if _, err := os.Stat(dllPath); err == nil {
+		if err := gamefilter.CompileFilter(dllPath, BuildMainWinwsRawFilter(3)); err != nil {
+			t.Fatalf("BuildMainWinwsRawFilter(3) failed WinDivert compile: %v", err)
+		}
+		if err := gamefilter.CompileFilter(dllPath, BuildProbeWinwsRawFilter(3)); err != nil {
+			t.Fatalf("BuildProbeWinwsRawFilter(3) failed WinDivert compile: %v", err)
+		}
+	}
+}
+
+func TestProbe128KStallDetection(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl, _ := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/ok128k":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(make([]byte, 140*1024))
+		case "/ok80k":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(make([]byte, 80*1024))
+		case "/stall20k":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(make([]byte, 20*1024))
+			if fl != nil {
+				fl.Flush()
+			}
+			time.Sleep(4 * time.Second)
+		}
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Synthesizer{
+		Resolver:         dns.NewResolver(),
+		probeInsecureTLS: true,
+	}
+	ctx := context.Background()
+
+	res128 := s.probeAttempt(ctx, HealthTarget{Class: ClassGeneral, Host: host, Port: port, Path: "/ok128k", Check32K: true, Check128K: true}, -1, nil)
+	if !res128.OK || res128.BytesRead < 128*1024 {
+		t.Fatalf("expected /ok128k to pass >=128KB, got %+v", res128)
+	}
+
+	res80 := s.probeAttempt(ctx, HealthTarget{Class: ClassCloudflare, Host: host, Port: port, Path: "/ok80k", Check32K: true, Check128K: true}, -1, nil)
+	if !res80.OK || res80.BytesRead < 36*1024 {
+		t.Fatalf("expected /ok80k clean EOF to pass, got %+v", res80)
+	}
+
+	resStall := s.probeAttempt(ctx, HealthTarget{Class: ClassGeneral, Host: host, Port: port, Path: "/stall20k", Check32K: true, Check128K: true}, -1, nil)
+	if resStall.OK || !strings.Contains(resStall.Error, "stall") {
+		t.Fatalf("expected /stall20k to fail with stall error, got %+v", resStall)
 	}
 }

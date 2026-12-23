@@ -5,8 +5,10 @@ package gamefilter
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -228,6 +230,7 @@ type Engine struct {
 	dscpProbing   bool
 	dscpStopCh    chan struct{}
 	dscpWG        sync.WaitGroup
+	excludedIPs   atomic.Pointer[map[string]struct{}]
 }
 
 // NewEngine creates an idle Handshake-Only Dynamic GameFilter engine.
@@ -287,6 +290,7 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	e.handleRW.Unlock()
 	e.ecmp = ecmpMgr
 	e.lastOpts = opts
+	e.SetExcludedServerIPs(opts.ExcludedServerIPs)
 	e.running = true
 	e.stopping.Store(false)
 	e.lastError = ""
@@ -308,13 +312,35 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	e.loopDone = done
 	e.mu.Unlock()
 
-	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_discord=%v | ecmp_game=%v | dscp_qos=%v | cutoff в ядре после %d пакетов)",
-		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning, ecmpMgr != nil && opts.IncludeGames && opts.GameECMPPinning, opts.DSCPQoS, CutoffAfterPackets)
+	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_discord=%v | ecmp_game=%v | dscp_qos=%v | ifIdx=%d | cutoff в ядре после %d пакетов)",
+		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning, ecmpMgr != nil && opts.IncludeGames && opts.GameECMPPinning, opts.DSCPQoS, opts.BoundIfIndex, CutoffAfterPackets)
 	go e.runLoop(api, h, ecmpMgr, opts, gameBlob, discordBlob, quicBlob, done)
 	if opts.DSCPQoS {
 		e.startDSCPProbeAsync(opts)
 	}
 	return nil
+}
+
+// SetExcludedServerIPs atomically updates the set of public IPv4 VPN server IPs that GameFilter
+// must pass straight through with zero fakes, ECMP probing, or DSCP changes (zero handle restart).
+func (e *Engine) SetExcludedServerIPs(ips []string) {
+	if len(ips) == 0 {
+		e.excludedIPs.Store(nil)
+		return
+	}
+	m := make(map[string]struct{}, len(ips))
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw)).To4()
+		if ip == nil {
+			continue
+		}
+		m[ip.String()] = struct{}{}
+	}
+	if len(m) == 0 {
+		e.excludedIPs.Store(nil)
+		return
+	}
+	e.excludedIPs.Store(&m)
 }
 
 // SetDSCPQoS toggles IPv4 DSCP QoS marking at runtime without restarting WinDivert or ECMP.
@@ -563,6 +589,12 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		}
 
 		dstIPStr := dstIP.String()
+		if excl := e.excludedIPs.Load(); excl != nil {
+			if _, skip := (*excl)[dstIPStr]; skip {
+				api.sendPacket(curH, pkt, &addr)
+				continue
+			}
+		}
 		key := FlowTuple{SrcPort: srcPort, DstIP: dstIPStr, DstPort: dstPort}
 
 		// 2. Lock-free hot path for already-pinned Discord ECMP Smart-Port flows!
@@ -595,8 +627,15 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			}
 		}
 
+		// Never touch forwarded copies of Kordon's own "KOR\0" Discord IP Discovery probe packets
+		// (prevents recursive ECMP Smart-Port amplification when a TUN VPN is active).
+		if IsOwnDiscordProbePacket(pkt) {
+			api.sendPacket(curH, pkt, &addr)
+			continue
+		}
+
 		ownerExe := ownerRes.OwnerExe(srcPort)
-		isDiscord := ClassifyDiscordUDPFlow(ownerExe, dstPort, opts.IncludeDiscordVoice)
+		isDiscord := ClassifyDiscordUDPFlow(ownerExe, dstPort, opts.IncludeDiscordVoice && (ownerExe != "" || !ownerRes.HasData()))
 		if isDiscord && !opts.IncludeDiscordVoice {
 			api.sendPacket(curH, pkt, &addr)
 			continue
@@ -606,7 +645,9 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// pin to a pre-warmed (0 ms) or freshly probed (~110 ms) clean ECMP local port!
 		// Mid-call RTP streams (already connected before Kordon started) are intentionally NOT
 		// remapped so existing calls experience zero audio interruption.
-		if ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning && ecmpMgr.Available() && isDiscord && IsDiscordVoicePort(dstPort) && IsDiscordDiscoveryPacket(pkt) && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
+		if ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning && ecmpMgr.Available() &&
+			(IsDiscordProcess(ownerExe) || (ownerExe == "" && !ownerRes.HasData())) &&
+			IsDiscordVoicePort(dstPort) && IsDiscordDiscoveryPacket(pkt) && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
 			if entry, ok := ecmpMgr.TryAssignStandby(key, ownerExe); ok {
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
 				api.calcPacketChecksums(pkt, &addr)

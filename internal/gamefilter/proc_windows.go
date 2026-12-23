@@ -37,9 +37,16 @@ func newPortOwnerResolver() *portOwnerResolver {
 	}
 }
 
+// HasData reports whether at least one successful GetExtendedUdpTable snapshot populated port ownership data.
+func (r *portOwnerResolver) HasData() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.portToExe) > 0
+}
+
 // OwnerExe returns the lowercase executable name owning the given local IPv4 UDP port
 // (or empty string if unknown / ephemeral socket already closed). Refreshes via zero-spawn
-// Win32 GetExtendedUdpTable + cached CreateToolhelp32Snapshot (<0.1ms on cache hit, 15ms miss cooldown).
+// Win32 GetExtendedUdpTable + cached CreateToolhelp32Snapshot (<0.1ms on cache hit, 2ms miss cooldown).
 func (r *portOwnerResolver) OwnerExe(srcPort uint16) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -50,8 +57,8 @@ func (r *portOwnerResolver) OwnerExe(srcPort uint16) string {
 		return exe
 	}
 	if !ok {
-		// On cache miss (brand-new socket), refresh immediately with a tight 15ms burst guard.
-		if now.Sub(r.lastMissRefresh) >= 15*time.Millisecond {
+		// On cache miss (brand-new socket), refresh immediately with a tight 2ms burst guard.
+		if now.Sub(r.lastMissRefresh) >= 2*time.Millisecond {
 			r.refreshLocked(now)
 			r.lastRefresh = now
 			r.lastMissRefresh = now

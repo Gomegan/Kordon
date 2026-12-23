@@ -30,6 +30,19 @@ import (
 //go:embed ui/*
 var embeddedUI embed.FS
 
+// CoexistStatus describes active coordinated VPN coexistence (e.g. Ambi VPN v1 marker) for Web UI / API.
+type CoexistStatus struct {
+	Active        bool   `json:"active"`
+	App           string `json:"app,omitempty"`
+	Mode          string `json:"mode,omitempty"`
+	ProxyPort     uint16 `json:"proxy_port,omitempty"`
+	ExcludedIPs   int    `json:"excluded_ips,omitempty"`
+	BoundNIC      string `json:"bound_nic,omitempty"`
+	BoundIfIndex  uint32 `json:"bound_ifindex,omitempty"`
+	IfIdxIsolated bool   `json:"ifidx_isolated,omitempty"`
+	DNSPaused     bool   `json:"dns_paused,omitempty"`
+}
+
 // Server exposes Kordon's embedded Web UI and REST control API for the L3/L4 engine.
 type Server struct {
 	ListenAddr       string
@@ -40,6 +53,7 @@ type Server struct {
 	TwitchStatusFunc   func() dns.AIProviderStatus
 	IPv6GuardFunc      func() bool
 	NoDriverStatusFunc func() nodriver.StatusSnapshot
+	CoexistStatusFunc  func() CoexistStatus
 	CheckAIFunc        func(context.Context) []dns.AIServiceCheck
 	RefreshAIFunc      func(context.Context)
 	Resolver           *dns.Resolver
@@ -205,13 +219,25 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.NetThrottleStatusFunc != nil {
 		netThrottleSt = s.NetThrottleStatusFunc()
 	}
+	var coexSt CoexistStatus
+	if s.CoexistStatusFunc != nil {
+		coexSt = s.CoexistStatusFunc()
+	}
+	var acSt anticheat.Status
+	if s.Guard != nil {
+		acSt = s.Guard.Status()
+		if coexSt.Active {
+			acSt.ActiveVPN = anticheat.FilterCoexistingVPNs(acSt.ActiveVPN, coexSt.App)
+		}
+	}
 	synthStep, synthTotal := s.Synthesizer.ProgressStep()
 	payload := map[string]any{
 		"version":            updater.CurrentVersion,
 		"update_configured":  updater.IsConfigured(),
 		"update":             updateSnap,
 		"engine":             s.Manager.Status(),
-		"anticheat":          s.Guard.Status(),
+		"anticheat":          acSt,
+		"coexistence":        coexSt,
 		"nodriver":           noDrv,
 		"tg_bridge":          tgBridgeSt,
 		"net_throttle":       netThrottleSt,
@@ -953,6 +979,13 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 	}
 	st := s.Manager.Status()
 	ac := s.Guard.Status()
+	var coexSt CoexistStatus
+	if s.CoexistStatusFunc != nil {
+		coexSt = s.CoexistStatusFunc()
+		if coexSt.Active {
+			ac.ActiveVPN = anticheat.FilterCoexistingVPNs(ac.ActiveVPN, coexSt.App)
+		}
+	}
 	netSig := l3engine.DetectNetworkSignature()
 	health, healthAt := s.Synthesizer.LastHealth()
 	localDNS := s.LocalDNSOn
@@ -1002,6 +1035,10 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 			nt.Enabled, nt.RebootRequired, nt.Managed, nt.CurrentValue)
 	}
 	fmt.Fprintf(&b, "Conflicts=%v ActiveVPN=%q ActiveGame=%q\n", ac.Conflicts, ac.ActiveVPN, ac.ActiveGame)
+	if coexSt.Active {
+		fmt.Fprintf(&b, "Coexistence: active=%v app=%q mode=%q ips=%d nic=%q(idx=%d) dns_paused=%v\n",
+			coexSt.Active, coexSt.App, coexSt.Mode, coexSt.ExcludedIPs, coexSt.BoundNIC, coexSt.BoundIfIndex, coexSt.DNSPaused)
+	}
 
 	if len(health) > 0 {
 		fmt.Fprintf(&b, "\n--- Health (%s) ---\n", healthAt.Format("15:04:05"))

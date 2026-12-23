@@ -105,7 +105,7 @@ func TestEmbeddedUIMatchesBackendJSONContracts(t *testing.T) {
 		"p.host", "p.ping_ms", "p.tg_link", "p.fake_tls", "s.ping_ms",
 		"/api/vpns/stop", "/api/site/probe", "/api/ecmp/reprobe", "/api/export/router", "disable_nodriver_fallback",
 		"st.update", "updateDialog", "uninstallDialog", "/api/update/apply", "res.relaunching",
-		"/api/tgbridge/config", "/api/yt/probe", "/api/yt/clusters", "add_exclude_app", "pin_strategy", "unpin_strategy", "st.tg_bridge",
+		"/api/tgbridge/config", "/api/yt/probe", "/api/yt/clusters", "add_exclude_app", "pin_strategy", "unpin_strategy", "st.tg_bridge", "st.coexistence",
 	} {
 		if !strings.Contains(html, mustContain) {
 			t.Errorf("ui/index.html missing expected backend JSON/API contract %q", mustContain)
@@ -304,5 +304,49 @@ func TestNetThrottleAPIEndpointAndStatus(t *testing.T) {
 	}
 	if !statusPayload.NetThrottle.Enabled || !statusPayload.NetThrottle.RebootRequired || statusPayload.NetThrottle.CurrentValue != l3engine.NetThrottleDisabledValue {
 		t.Fatalf("unexpected net_throttle in /api/status: %+v", statusPayload.NetThrottle)
+	}
+}
+
+func TestHandleStatusExposesCoexistenceAndFiltersAmbiVPN(t *testing.T) {
+	dir := t.TempDir()
+	mgr := l3engine.NewManager(dir, filepath.Join(dir, "profile.json"))
+	srv := &Server{
+		Manager:     mgr,
+		Synthesizer: l3engine.NewSynthesizer(mgr, nil),
+		Guard:       anticheat.NewGuard(),
+		CoexistStatusFunc: func() CoexistStatus {
+			return CoexistStatus{
+				Active:        true,
+				App:           "Ambi VPN",
+				Mode:          "proxy_only",
+				ProxyPort:     17808,
+				ExcludedIPs:   32,
+				BoundNIC:      "Ethernet",
+				BoundIfIndex:  3,
+				IfIdxIsolated: true,
+			}
+		},
+	}
+
+	rec := httptest.NewRecorder()
+	srv.handleStatus(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Coexistence CoexistStatus    `json:"coexistence"`
+		AntiCheat   anticheat.Status `json:"anticheat"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if !payload.Coexistence.Active || payload.Coexistence.App != "Ambi VPN" || payload.Coexistence.Mode != "proxy_only" || payload.Coexistence.ExcludedIPs != 32 {
+		t.Fatalf("unexpected coexistence in /api/status: %+v", payload.Coexistence)
+	}
+	if strings.Contains(payload.AntiCheat.ActiveVPN, "Ambi VPN") || strings.Contains(payload.AntiCheat.ActiveVPN, "sing-box TUN") || strings.Contains(payload.AntiCheat.ActiveVPN, "Xray VPN") {
+		t.Fatalf("expected coordinated Ambi VPN labels filtered out of active_vpn, got %q", payload.AntiCheat.ActiveVPN)
+	}
+	if got := anticheat.FilterCoexistingVPNs("Ambi VPN, sing-box TUN, WireGuard", payload.Coexistence.App); got != "WireGuard" {
+		t.Fatalf("expected unrelated WireGuard warning preserved, got %q", got)
 	}
 }
