@@ -950,8 +950,8 @@ func TestEpicGamesAndP0P1ProfileRouterISPExcludes(t *testing.T) {
 }
 
 func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
-	if CurrentSynthVersion != 12 {
-		t.Fatalf("expected CurrentSynthVersion == 12 to auto-upgrade old profiles to disabled YouTubeWS & clean EU GGC tie-break, got %d", CurrentSynthVersion)
+	if CurrentSynthVersion != 13 {
+		t.Fatalf("expected CurrentSynthVersion == 13 to auto-upgrade old profiles with EU GGC synthesis & 3-tier YouTube tie-break, got %d", CurrentSynthVersion)
 	}
 
 	// 1. Default GamesStrategy=direct_none: roblox.com & rbxcdn.com MUST be in kordon-ru-exclude.txt
@@ -1157,6 +1157,7 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 
 func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	tied := []ClassScore{
+		{StrategyID: "fakedsplit_clean", Passed: 6, Total: 6, AvgLatencyMs: 200},
 		{StrategyID: "fake_clone_autottl", Passed: 6, Total: 6, AvgLatencyMs: 291},
 		{StrategyID: "fake_ts_up", Passed: 6, Total: 6, AvgLatencyMs: 310},
 		{StrategyID: "fake_autottl_disorder", Passed: 6, Total: 6, AvgLatencyMs: 427},
@@ -1183,12 +1184,12 @@ func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	}
 
 	higherPass := []ClassScore{
-		{StrategyID: "fake_ts_sferum", Passed: 4, Total: 6, AvgLatencyMs: 120},
-		{StrategyID: "fake_clone_autottl", Passed: 6, Total: 6, AvgLatencyMs: 350},
+		{StrategyID: "fake_sochi_disorder", Passed: 6, Total: 8, AvgLatencyMs: 120},
+		{StrategyID: "fakedsplit_clean", Passed: 8, Total: 8, AvgLatencyMs: 350},
 	}
 	gotHigher := pickTopForClass(ClassYouTube, higherPass, "fake_ts_up", 2)
-	if len(gotHigher) == 0 || gotHigher[0] != "fake_clone_autottl" {
-		t.Fatalf("expected strictly higher Passed (fake_clone_autottl 6/6) to win #1, got %v", gotHigher)
+	if len(gotHigher) == 0 || gotHigher[0] != "fakedsplit_clean" {
+		t.Fatalf("expected strictly higher Passed (fakedsplit_clean 8/8) to win #1, got %v", gotHigher)
 	}
 
 	// Verify LoadProfile auto-migrates legacy v1..v11 "ws-disorder" -> "disabled",
@@ -1207,6 +1208,54 @@ func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	}
 	if loaded := LoadProfile(newPath); loaded.YouTubeWSMode != "ws-disorder" {
 		t.Fatalf("expected v12 explicit ws-disorder profile to stay ws-disorder, got %q", loaded.YouTubeWSMode)
+	}
+}
+
+func TestBuildSynthesisTargetsAppendsLiveEUGGCNodesAndSkipsBlocked(t *testing.T) {
+	ctx := context.Background()
+	resolveMock := func(_ context.Context, host string) ([]net.IP, error) {
+		switch host {
+		case "rr3---sn-5go7yner.googlevideo.com":
+			return []net.IP{net.IPv4(74, 125, 110, 168)}, nil
+		case "rr1---sn-4g5e6nze.googlevideo.com":
+			return nil, os.ErrNotExist
+		case "rr2---sn-4g5e6nze.googlevideo.com":
+			return []net.IP{net.IPv4(173, 194, 187, 199)}, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	got := buildSynthesisTargets(ctx, nil, resolveMock)
+	if len(got) != len(DefaultHealthTargets)+2 {
+		t.Fatalf("expected %d synthesis targets (+2 EU GGC), got %d", len(DefaultHealthTargets)+2, len(got))
+	}
+	var found5go, found4g5 bool
+	for _, tgt := range got[len(DefaultHealthTargets):] {
+		if tgt.Class != ClassYouTube || tgt.Path != "/generate_204" {
+			t.Errorf("unexpected extra EU GGC target metadata: %+v", tgt)
+		}
+		if tgt.Host == "rr3---sn-5go7yner.googlevideo.com" {
+			found5go = true
+		}
+		if tgt.Host == "rr2---sn-4g5e6nze.googlevideo.com" {
+			found4g5 = true
+		}
+	}
+	if !found5go || !found4g5 {
+		t.Fatalf("expected rr3---sn-5go7yner and fallback rr2---sn-4g5e6nze appended (5go=%v 4g5=%v)", found5go, found4g5)
+	}
+
+	gotBlocked := buildSynthesisTargets(ctx, []string{"sn-5go7yner"}, resolveMock)
+	if len(gotBlocked) != len(DefaultHealthTargets)+1 || gotBlocked[len(gotBlocked)-1].Host != "rr2---sn-4g5e6nze.googlevideo.com" {
+		t.Fatalf("expected sn-5go7yner skipped when blocked, got extra=%+v", gotBlocked[len(DefaultHealthTargets):])
+	}
+
+	gotFail := buildSynthesisTargets(ctx, nil, func(context.Context, string) ([]net.IP, error) {
+		return nil, os.ErrNotExist
+	})
+	if len(gotFail) != len(DefaultHealthTargets) {
+		t.Fatalf("expected DefaultHealthTargets unchanged when resolve fails, got %d vs %d", len(gotFail), len(DefaultHealthTargets))
 	}
 }
 

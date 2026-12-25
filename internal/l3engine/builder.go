@@ -16,7 +16,7 @@ import (
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
 // meaningfully changes so saved profiles created by older versions automatically re-synthesize once.
-const CurrentSynthVersion = 12
+const CurrentSynthVersion = 13
 
 // Ephemeral source-port band reserved for Kordon's parallel zero-restart synthesis probe process.
 // Strictly below Windows' default dynamic ephemeral range (49152..65535).

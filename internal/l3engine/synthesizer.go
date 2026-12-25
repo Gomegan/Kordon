@@ -215,15 +215,29 @@ func (s *Synthesizer) Synthesize(parentCtx context.Context) (*SynthesisReport, e
 		ClassGeneral:    {},
 	}
 
+	var resolveForSynth func(context.Context, string) ([]net.IP, error)
+	if s.Resolver != nil {
+		resolveForSynth = func(rCtx context.Context, host string) ([]net.IP, error) {
+			res, err := s.Resolver.Resolve(rCtx, host, false)
+			if err != nil || res == nil {
+				return nil, err
+			}
+			return res.IPs, nil
+		}
+	}
+	synthTargets := buildSynthesisTargets(ctx, baseProfile.BlockedYTClusters, resolveForSynth)
+
 	// Pre-resolve DNS via DoH once so probes measure pure L3/L4 bypass effectiveness & speed.
-	for _, t := range DefaultHealthTargets {
-		_, _ = s.Resolver.Resolve(ctx, t.Host, false)
+	if s.Resolver != nil {
+		for _, t := range synthTargets {
+			_, _ = s.Resolver.Resolve(ctx, t.Host, false)
+		}
 	}
 
 	parallelOK := false
 	probeArgs, slotMap := BuildProbeWinwsArgsWithIfIndex(s.Manager.EngineDir, Catalog, s.Manager.CoexistOptions().BoundIfIndex)
 	if stopProbe, perr := s.Manager.StartProbeProcess(probeArgs); perr == nil {
-		s.synthesizeParallel(ctx, slotMap, matrix)
+		s.synthesizeParallel(ctx, slotMap, synthTargets, matrix)
 		stopProbe()
 		parallelOK = ctx.Err() == nil
 	} else if errors.Is(perr, ErrPausedAntiCheat) || s.Manager.Status().PausedAntiCheat {
@@ -240,7 +254,7 @@ func (s *Synthesizer) Synthesize(parentCtx context.Context) (*SynthesisReport, e
 		for _, cls := range allSynthClasses {
 			matrix[cls] = nil
 		}
-		if err := s.synthesizeSequential(ctx, baseProfile, matrix); err != nil {
+		if err := s.synthesizeSequential(ctx, baseProfile, synthTargets, matrix); err != nil {
 			return nil, err
 		}
 	}
@@ -363,7 +377,62 @@ func (s *Synthesizer) Synthesize(parentCtx context.Context) (*SynthesisReport, e
 	return rep, nil
 }
 
-func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string]int, matrix map[ServiceClass][]ClassScore) {
+var synthYouTubeGGCGroups = [][]string{
+	{"rr3---sn-5go7yner.googlevideo.com", "rr2---sn-5go7yner.googlevideo.com"},
+	{"rr1---sn-4g5e6nze.googlevideo.com", "rr2---sn-4g5e6nze.googlevideo.com"},
+}
+
+func buildSynthesisTargets(ctx context.Context, blockedClusters []string, resolveFn func(context.Context, string) ([]net.IP, error)) []HealthTarget {
+	out := append([]HealthTarget(nil), DefaultHealthTargets...)
+	if resolveFn == nil {
+		return out
+	}
+
+	blockedSet := make(map[string]bool, len(blockedClusters))
+	for _, raw := range blockedClusters {
+		if cid := dns.NormalizeYTClusterID(raw); cid != "" {
+			blockedSet[cid] = true
+		} else if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+			blockedSet[norm] = true
+		}
+	}
+
+	for _, group := range synthYouTubeGGCGroups {
+		for _, host := range group {
+			cluster := dns.GoogleVideoClusterPrefix(host)
+			if cluster != "" && blockedSet[cluster] {
+				continue
+			}
+			rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			ips, err := resolveFn(rCtx, host)
+			cancel()
+			if err != nil {
+				continue
+			}
+			hasPublicV4 := false
+			for _, ip := range ips {
+				v4 := ip.To4()
+				if v4 != nil && !v4.IsLoopback() && !v4.IsPrivate() && !v4.IsUnspecified() {
+					hasPublicV4 = true
+					break
+				}
+			}
+			if hasPublicV4 {
+				out = append(out, HealthTarget{
+					Class: ClassYouTube,
+					Name:  "YouTube EU Video CDN",
+					Host:  host,
+					Port:  443,
+					Path:  "/generate_204",
+				})
+				break
+			}
+		}
+	}
+	return out
+}
+
+func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string]int, synthTargets []HealthTarget, matrix map[ServiceClass][]ClassScore) {
 	type stratJob struct {
 		idx     int
 		spec    StrategySpec
@@ -376,9 +445,9 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 		if !ok {
 			continue
 		}
-		tgts := DefaultHealthTargets
+		tgts := synthTargets
 		if spec.ID == "direct_none" {
-			tgts = filterTargets(DefaultHealthTargets, ClassGames)
+			tgts = filterTargets(synthTargets, ClassGames)
 		}
 		jobs = append(jobs, stratJob{idx: i, spec: spec, slot: slot, targets: tgts})
 	}
@@ -456,7 +525,7 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 	}
 }
 
-func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Profile, matrix map[ServiceClass][]ClassScore) error {
+func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Profile, synthTargets []HealthTarget, matrix map[ServiceClass][]ClassScore) error {
 	for i, spec := range Catalog {
 		if s.ShouldStop != nil && s.ShouldStop() {
 			return ErrSynthStopped
@@ -470,7 +539,7 @@ func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Prof
 		if spec.ID == "direct_none" {
 			s.setProgressStep(len(Catalog)-1, len(Catalog), "Проверка прямого доступа для игр...")
 			s.Manager.StopWinwsOnly()
-			gameTargets := filterTargets(DefaultHealthTargets, ClassGames)
+			gameTargets := filterTargets(synthTargets, ClassGames)
 			r1 := s.probeTargetsWithAttempts(ctx, gameTargets, 3, true)
 			r2 := s.probeTargetsWithAttempts(ctx, gameTargets, 3, true)
 			matrix[ClassGames] = append(matrix[ClassGames], scoreClassPair(ClassGames, spec.ID, r1, r2, true))
@@ -497,8 +566,8 @@ func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Prof
 			return err
 		}
 
-		r1 := s.probeTargets(ctx, DefaultHealthTargets)
-		r2 := s.probeTargets(ctx, DefaultHealthTargets)
+		r1 := s.probeTargets(ctx, synthTargets)
+		r2 := s.probeTargets(ctx, synthTargets)
 		for _, cls := range allSynthClasses {
 			matrix[cls] = append(matrix[cls], scoreClassPair(cls, spec.ID, r1, r2, false))
 		}
@@ -658,21 +727,20 @@ func isCleanCFStrategy(id string) bool {
 	return id != "fake_rst_disorder"
 }
 
-// isHopIndependentYTStrategy reports whether a YouTube strategy relies on hop-count-independent
-// TCP-level fooling (negative tcp_seq+ack / tcp_ts=-600000) rather than fragile AutoTTL, badsum,
-// TCP MD5, SYN payload, fakeless splits, or fake_ts_up (tcp_seq=+1000 + tcp_ts_up + seqovl=600,
-// which triggers 4s handshake stalls on remote EU GGC nodes like 74.125.* and 173.194.*).
-// All deprioritized strategies can still win #1 whenever their Passed score is strictly higher.
-func isHopIndependentYTStrategy(id string) bool {
+// ytStrategyTier ranks hop-independent YouTube strategies on Passed ties (lower is better):
+//   Tier 0: fake_sochi_disorder, fake_seqack_disorder (tcp_seq=-10000 + tcp_ack=-66000 + zero4 + multidisorder;
+//           proven reliable across both RU and strict EU GGC 74.125.* nodes without relying on TCP timestamps).
+//   Tier 1: fakeddisorder_ts, fake_ts_sferum (tcp_ts=-600000 + multidisorder/seqovl).
+//   Tier 2: all other strategies (including in-order fakedsplit_clean, fake_ts_up, AutoTTL/badsum/MD5/syndata).
+// Any strategy with a strictly higher Passed score still wins #1 unconditionally.
+func ytStrategyTier(id string) int {
 	switch id {
-	case "fake_ts_sferum",
-		"fake_seqack_disorder",
-		"fake_sochi_disorder",
-		"fakedsplit_clean",
-		"fakeddisorder_ts":
-		return true
+	case "fake_sochi_disorder", "fake_seqack_disorder":
+		return 0
+	case "fakeddisorder_ts", "fake_ts_sferum":
+		return 1
 	default:
-		return false
+		return 2
 	}
 }
 
@@ -706,9 +774,9 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 			return a.Passed > b.Passed
 		}
 		if a.Passed > 0 && preferHopIndependentYT {
-			ah, bh := isHopIndependentYTStrategy(a.StrategyID), isHopIndependentYTStrategy(b.StrategyID)
-			if ah != bh {
-				return ah
+			at, bt := ytStrategyTier(a.StrategyID), ytStrategyTier(b.StrategyID)
+			if at != bt {
+				return at < bt
 			}
 		}
 		if a.Passed > 0 && preferDirect {
