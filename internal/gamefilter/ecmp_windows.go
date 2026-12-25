@@ -33,6 +33,7 @@ const (
 	ecmpFirstReplyDrainWindow       = 550 * time.Millisecond
 	maxConcurrentGameProbes         = 3
 	maxConcurrentDiscordProbes      = 4
+	maxDiscordWaitersPerServer      = 4
 	ecmpStandbyTTL                  = 2 * time.Minute
 	ecmpStandbyRefreshAge           = 60 * time.Second
 	ecmpFallbackCooldown            = 3 * time.Minute
@@ -138,6 +139,7 @@ type pendingFlow struct {
 	flow      FlowTuple
 	ownerExe  string
 	pkts      []pendingPacket
+	sendFn    ecmpOutboundSender
 	startedAt time.Time
 }
 
@@ -197,6 +199,8 @@ type ecmpManager struct {
 	activeGameProbes    int
 	activeDiscordProbes int
 	probingDiscord      map[ecmpServerKey]bool
+	pendingWaiters      map[ecmpServerKey][]FlowTuple
+	probeServerHook     func(srv ecmpServerKey) ([]probeResult, int)
 
 	inMu     sync.Mutex
 	inHandle syscall.Handle
@@ -225,6 +229,7 @@ func newECMPManager(api *wdAPI, opts Options) *ecmpManager {
 		fallbackUntil:      make(map[ecmpServerKey]time.Time),
 		loggedSrv:          make(map[ecmpServerKey]time.Time),
 		probingDiscord:     make(map[ecmpServerKey]bool),
+		pendingWaiters:     make(map[ecmpServerKey][]FlowTuple),
 		qosEntries:         make(map[string]*activeNATEntry),
 		qosWarming:    make(map[string]bool),
 		qosLastUse:    make(map[string]time.Time),
@@ -246,7 +251,11 @@ func newECMPManager(api *wdAPI, opts Options) *ecmpManager {
 	// Avoids every runtime WFP transaction and prevents FWP_E_IN_USE (0x8032000A) mid-game!
 	if api != nil {
 		if inFilter := BuildStaticECMPInboundFilter(opts); inFilter != "" {
-			if h, err := api.openHandle(inFilter, -102); err != nil {
+			if h, err := openWinDivertWithRetry(
+				func() (syscall.Handle, error) { return api.openHandle(inFilter, -102) },
+				nil,
+				time.Sleep,
+			); err != nil {
 				log.Printf("[gamefilter] ECMP Smart-Port: не удалось открыть статический inbound-фильтр (%v) — откат на Zero-Ping", err)
 			} else {
 				done := make(chan struct{})
@@ -303,6 +312,7 @@ func (m *ecmpManager) Stop() {
 	}
 	m.active = make(map[FlowTuple]*activeNATEntry)
 	m.pending = make(map[FlowTuple]*pendingFlow)
+	m.pendingWaiters = make(map[ecmpServerKey][]FlowTuple)
 	m.standby = make(map[ecmpServerKey]*standbyPort)
 	m.lastStandbyAttempt = make(map[ecmpServerKey]time.Time)
 	m.probePorts = make(map[uint16]uint8)
@@ -537,14 +547,41 @@ func (m *ecmpManager) TryAssignStandby(flow FlowTuple, ownerExe string) (*active
 
 // StartProbeAndBind starts a non-blocking ~110ms parallel ECMP probe for a brand-new Discord server,
 // buffering Packet #1 and flushing it through the cleanest ECMP port as soon as the probe resolves.
+// Sibling sockets targeting the same server during an active probe queue as waiters (zero duplicate probes)
+// and receive runner-up clean ports atomically when the single probe finishes.
 func (m *ecmpManager) StartProbeAndBind(flow FlowTuple, ownerExe string, pkt []byte, addr wdAddress, sendFn ecmpOutboundSender) bool {
 	srv := ecmpServerKey{DstIP: flow.DstIP, DstPort: flow.DstPort}
 	m.mu.Lock()
-	if m.stopped || m.activeDiscordProbes >= maxConcurrentDiscordProbes || m.probingDiscord[srv] {
+	if m.stopped {
 		m.mu.Unlock()
 		return false
 	}
 	if _, already := m.pending[flow]; already {
+		m.mu.Unlock()
+		return false
+	}
+	if m.probingDiscord[srv] {
+		if len(m.pendingWaiters[srv]) >= maxDiscordWaitersPerServer {
+			m.mu.Unlock()
+			return false
+		}
+		if m.pendingWaiters == nil {
+			m.pendingWaiters = make(map[ecmpServerKey][]FlowTuple)
+		}
+		cp := make([]byte, len(pkt))
+		copy(cp, pkt)
+		m.pending[flow] = &pendingFlow{
+			flow:      flow,
+			ownerExe:  ownerExe,
+			pkts:      []pendingPacket{{pkt: cp, addr: addr}},
+			sendFn:    sendFn,
+			startedAt: time.Now(),
+		}
+		m.pendingWaiters[srv] = append(m.pendingWaiters[srv], flow)
+		m.mu.Unlock()
+		return true
+	}
+	if m.activeDiscordProbes >= maxConcurrentDiscordProbes {
 		m.mu.Unlock()
 		return false
 	}
@@ -556,6 +593,7 @@ func (m *ecmpManager) StartProbeAndBind(flow FlowTuple, ownerExe string, pkt []b
 		flow:      flow,
 		ownerExe:  ownerExe,
 		pkts:      []pendingPacket{{pkt: cp, addr: addr}},
+		sendFn:    sendFn,
 		startedAt: time.Now(),
 	}
 	m.wg.Add(1)
@@ -578,103 +616,177 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 		}
 		m.mu.Unlock()
 	}()
-	results, totalTested := m.probeServer(srv)
+	var (
+		results     []probeResult
+		totalTested int
+	)
+	if m.probeServerHook != nil {
+		results, totalTested = m.probeServerHook(srv)
+	} else {
+		results, totalTested = m.probeServer(srv)
+	}
 
+	type assignedWaiter struct {
+		pf    *pendingFlow
+		entry *activeNATEntry
+	}
+
+	flushFallback := func(pf *pendingFlow) {
+		if pf == nil {
+			return
+		}
+		fn := pf.sendFn
+		if fn == nil {
+			fn = sendFn
+		}
+		if fn == nil {
+			return
+		}
+		for _, pp := range pf.pkts {
+			fn(pp.pkt, pp.addr, false, 3)
+		}
+	}
+
+	// Keep flow (and waiters) in m.pending until promotion into m.active commits atomically under m.mu
+	// so zero packets ever leak between pending deletion and active visibility.
 	m.mu.Lock()
 	pf := m.pending[flow]
 	delete(m.pending, flow)
+	waiterFlows := m.pendingWaiters[srv]
+	delete(m.pendingWaiters, srv)
+	var waiterPFs []*pendingFlow
+	for _, wf := range waiterFlows {
+		if wpf := m.pending[wf]; wpf != nil {
+			delete(m.pending, wf)
+			waiterPFs = append(waiterPFs, wpf)
+		}
+	}
 	stopped := m.stopped
-	m.mu.Unlock()
-
 	if pf == nil || stopped {
+		m.mu.Unlock()
 		closeProbeResults(results, -1, -1)
 		return
 	}
 
 	// Graceful fallback if server did not reply to Discord IP Discovery probes
 	if len(results) == 0 {
-		m.mu.Lock()
 		m.fallbackUntil[srv] = time.Now().Add(ecmpFallbackCooldown)
 		shouldLog := m.shouldLogServerLocked(srv)
 		m.mu.Unlock()
 		if shouldLog {
 			log.Printf("[gamefilter] ECMP Smart-Port: %s:%d не ответил на эхо-зонд — штатный Zero-Ping 0 мс", srv.DstIP, srv.DstPort)
 		}
-		for _, pp := range pf.pkts {
-			sendFn(pp.pkt, pp.addr, false, 3)
+		flushFallback(pf)
+		for _, wpf := range waiterPFs {
+			flushFallback(wpf)
 		}
 		return
 	}
 
+	now := time.Now()
 	winner := results[0]
-	var runnerUp *probeResult
-	if len(results) >= 2 && results[1].replies >= 2 && results[1].scoreMs <= winner.scoreMs+25 {
-		runnerUp = &results[1]
-	}
-
-	// Close all unused candidate sockets right away
-	keepA := 0
-	keepB := -1
-	if runnerUp != nil {
-		keepB = 1
-	}
-	closeProbeResults(results, keepA, keepB)
+	kept := make(map[int]bool, len(waiterPFs)+2)
+	kept[0] = true
 
 	entry := &activeNATEntry{
 		flow:        flow,
 		mappedPort:  winner.cand.port,
 		reserveConn: winner.cand.conn,
 		probeRTTMs:  winner.avgMs,
-		createdAt:   time.Now(),
+		createdAt:   now,
 	}
-	entry.lastSeen.Store(time.Now().UnixNano())
-
-	m.mu.Lock()
-	if m.stopped {
-		m.mu.Unlock()
-		_ = winner.cand.conn.Close()
-		if runnerUp != nil {
-			_ = runnerUp.cand.conn.Close()
-		}
-		return
-	}
+	entry.lastSeen.Store(now.UnixNano())
 	evicted := m.insertActiveLocked(entry)
-	if runnerUp != nil {
+
+	nextIdx := 1
+	var assignedWaiters []assignedWaiter
+	var fallbackWaiters []*pendingFlow
+	for _, wpf := range waiterPFs {
+		if nextIdx < len(results) && results[nextIdx].replies >= 2 && results[nextIdx].scoreMs <= winner.scoreMs+35 {
+			wr := results[nextIdx]
+			kept[nextIdx] = true
+			nextIdx++
+			wEntry := &activeNATEntry{
+				flow:        wpf.flow,
+				mappedPort:  wr.cand.port,
+				reserveConn: wr.cand.conn,
+				probeRTTMs:  wr.avgMs,
+				createdAt:   now,
+			}
+			wEntry.lastSeen.Store(now.UnixNano())
+			evicted = append(evicted, m.insertActiveLocked(wEntry)...)
+			assignedWaiters = append(assignedWaiters, assignedWaiter{pf: wpf, entry: wEntry})
+		} else {
+			fallbackWaiters = append(fallbackWaiters, wpf)
+		}
+	}
+
+	standbyAssigned := false
+	if nextIdx < len(results) && results[nextIdx].replies >= 2 && results[nextIdx].scoreMs <= winner.scoreMs+25 {
+		sr := results[nextIdx]
+		kept[nextIdx] = true
 		if old := m.standby[srv]; old != nil && old.conn != nil {
 			evicted = append(evicted, old.conn)
 		}
 		m.standby[srv] = &standbyPort{
-			port:     runnerUp.cand.port,
-			conn:     runnerUp.cand.conn,
-			rttMs:    runnerUp.avgMs,
-			probedAt: time.Now(),
+			port:     sr.cand.port,
+			conn:     sr.cand.conn,
+			rttMs:    sr.avgMs,
+			probedAt: now,
 		}
+		standbyAssigned = true
 	}
+
 	mappings := m.snapshotMappingsLocked()
 	shouldLog := m.shouldLogServerLocked(srv)
 	m.mu.Unlock()
 
-	if err := m.syncInboundFilter(mappings); err != nil {
-		log.Printf("[gamefilter] ECMP Smart-Port: ошибка inbound-фильтра для %s (%v) — откат на Zero-Ping", flow, err)
-		m.removeMapping(flow)
-		for _, pp := range pf.pkts {
-			sendFn(pp.pkt, pp.addr, false, 3)
-		}
-		return
-	}
+	closeProbeResultsSet(results, kept)
 	for _, c := range evicted {
 		_ = c.Close()
 	}
 
-	// Flush all buffered initial packets rewritten to winner's clean ECMP port!
-	for i, pp := range pf.pkts {
-		RewriteUDPSrcPort(pp.pkt, entry.mappedPort)
-		m.api.calcPacketChecksums(pp.pkt, &pp.addr)
-		reps := 0
-		if i == 0 {
-			reps = 3
+	if err := m.syncInboundFilter(mappings); err != nil {
+		log.Printf("[gamefilter] ECMP Smart-Port: ошибка inbound-фильтра для %s (%v) — откат на Zero-Ping", flow, err)
+		m.removeMapping(flow)
+		flushFallback(pf)
+		for _, aw := range assignedWaiters {
+			m.removeMapping(aw.pf.flow)
+			flushFallback(aw.pf)
 		}
-		sendFn(pp.pkt, pp.addr, false, reps)
+		for _, wpf := range fallbackWaiters {
+			flushFallback(wpf)
+		}
+		return
+	}
+
+	flushAssigned := func(p *pendingFlow, e *activeNATEntry) {
+		fn := p.sendFn
+		if fn == nil {
+			fn = sendFn
+		}
+		if fn == nil {
+			return
+		}
+		for i, pp := range p.pkts {
+			RewriteUDPSrcPort(pp.pkt, e.mappedPort)
+			if m.api != nil {
+				m.api.calcPacketChecksums(pp.pkt, &pp.addr)
+			}
+			reps := 0
+			if i == 0 {
+				reps = 3
+			}
+			fn(pp.pkt, pp.addr, false, reps)
+		}
+	}
+
+	flushAssigned(pf, entry)
+	for _, aw := range assignedWaiters {
+		flushAssigned(aw.pf, aw.entry)
+	}
+	for _, wpf := range fallbackWaiters {
+		flushFallback(wpf)
 	}
 
 	if shouldLog {
@@ -691,11 +803,16 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 		if ownerExe != "" {
 			procTag = "[" + ownerExe + "] "
 		}
-		log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (%d мс, 0%% потерь | ответило %d/%d, разброс %d..%d мс)",
-			procTag, srv.DstIP, srv.DstPort, entry.mappedPort, winner.avgMs, len(results), totalTested, minMs, maxMs)
+		if len(assignedWaiters) > 0 {
+			log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (+%d сокет(а) на резервных ветках | %d мс, 0%% потерь | ответило %d/%d, разброс %d..%d мс)",
+				procTag, srv.DstIP, srv.DstPort, entry.mappedPort, len(assignedWaiters), winner.avgMs, len(results), totalTested, minMs, maxMs)
+		} else {
+			log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (%d мс, 0%% потерь | ответило %d/%d, разброс %d..%d мс)",
+				procTag, srv.DstIP, srv.DstPort, entry.mappedPort, winner.avgMs, len(results), totalTested, minMs, maxMs)
+		}
 	}
 
-	if runnerUp == nil {
+	if !standbyAssigned {
 		m.scheduleStandbyWarm(srv, 2*time.Second)
 	}
 }
@@ -814,19 +931,16 @@ func (m *ecmpManager) runGameInitialProbe(flow FlowTuple, ownerExe string, proto
 	srv := ecmpServerKey{DstIP: flow.DstIP, DstPort: flow.DstPort}
 	results, totalTested := m.probeGameServer(srv, proto, reqPayload)
 
-	m.mu.Lock()
-	pf := m.pending[flow]
-	delete(m.pending, flow)
-	stopped := m.stopped
-	m.mu.Unlock()
-
-	if pf == nil || stopped {
-		closeProbeResults(results, -1, -1)
-		return
-	}
-
+	// Keep flow in m.pending until promotion into m.active commits atomically under m.mu.
 	if len(results) == 0 {
 		m.mu.Lock()
+		pf := m.pending[flow]
+		delete(m.pending, flow)
+		stopped := m.stopped
+		if pf == nil || stopped {
+			m.mu.Unlock()
+			return
+		}
 		m.fallbackUntil[srv] = time.Now().Add(ecmpFallbackCooldown)
 		shouldLog := m.shouldLogServerLocked(srv)
 		m.mu.Unlock()
@@ -870,7 +984,9 @@ func (m *ecmpManager) runGameInitialProbe(flow FlowTuple, ownerExe string, proto
 	entry.lastSeen.Store(time.Now().UnixNano())
 
 	m.mu.Lock()
-	if m.stopped {
+	pf := m.pending[flow]
+	delete(m.pending, flow)
+	if pf == nil || m.stopped {
 		m.mu.Unlock()
 		_ = winner.cand.conn.Close()
 		return
@@ -1879,6 +1995,17 @@ func closeProbeResults(results []probeResult, keepIdxA, keepIdxB int) {
 	}
 }
 
+func closeProbeResultsSet(results []probeResult, keep map[int]bool) {
+	for i, r := range results {
+		if keep[i] {
+			continue
+		}
+		if r.cand != nil && r.cand.conn != nil {
+			_ = r.cand.conn.Close()
+		}
+	}
+}
+
 func (m *ecmpManager) insertActiveLocked(entry *activeNATEntry) []*net.UDPConn {
 	var evicted []*net.UDPConn
 	if old, exists := m.active[entry.flow]; exists && old != entry {
@@ -2018,10 +2145,22 @@ func (m *ecmpManager) syncInboundFilter(mappings []NATMapping) error {
 // arriving on an already-promoted NAT port are silently dropped so Discord never sees them.
 func (m *ecmpManager) runInboundLoop(h syscall.Handle, done chan struct{}) {
 	defer func() {
-		m.api.closeHandle(h)
+		m.inMu.Lock()
+		if m.inHandle == h {
+			m.inHandle = syscall.InvalidHandle
+			m.inDone = nil
+		}
+		m.inMu.Unlock()
+		if m.api != nil {
+			m.api.closeHandle(h)
+		}
 		close(done)
 		m.wg.Done()
 	}()
+
+	if m.api == nil {
+		return
+	}
 
 	buf := make([]byte, 65536)
 	for {

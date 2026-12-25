@@ -1893,7 +1893,7 @@
 
       <div class="sec-head">
         <span class="sec-label">Система</span>
-        <span class="page-sub" id="appVersion">v1.3.0</span>
+        <span class="page-sub" id="appVersion">v1.4.0</span>
       </div>
 
       <div class="card">
@@ -1970,8 +1970,8 @@
         <h1 class="page-title">Журнал работы</h1>
         <div class="action-row-acts">
           <button type="button" class="text-link" id="btnLogBottom">В конец</button>
-          <button type="button" class="text-link" id="btnDiagReport">Отчёт</button>
-          <button type="button" class="btn btn-sm" id="btnCopyLog">Скопировать</button>
+          <button type="button" class="text-link" id="btnCopyLog">Только лог</button>
+          <button type="button" class="btn btn-sm" id="btnDiagReport">Скопировать отчёт</button>
         </div>
       </div>
       <pre class="log-box" id="logBox">Загрузка журнала…</pre>
@@ -2517,10 +2517,12 @@ function renderStatus(st) {
     btnPower.disabled = busyPower;
   } else if (eng.running) {
     pWrap.classList.remove('visible');
-    dot.dataset.tone = 'ok';
+    const gfFailed = !gf.running && !!gf.last_error;
+    dot.dataset.tone = gfFailed ? 'warn' : 'ok';
     title.textContent = 'Защита активна';
     const parts = [];
     if (ac.active_game) parts.push('Игра: ' + ac.active_game + ' (0 мс)');
+    else if (gfFailed) parts.push('Фильтр игр/Discord не запущен (перезапустите защиту)');
     else if (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0) parts.push('ECMP Smart-Port: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь');
     else if (gf.running) parts.push('Игры и Discord: 0 мс');
     else parts.push('L3/L4 обход активен');
@@ -2553,7 +2555,9 @@ function renderStatus(st) {
   // Dynamic concise subtitles
   const gameEcmpActive = gf.game_ecmp_mapped_flows > 0 && gf.game_ecmp_best_rtt_ms > 0;
   const dcEcmpActive = gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0;
-  if (gameEcmpActive && dcEcmpActive) {
+  if (eng.running && !gf.running && gf.last_error) {
+    $('descGames').textContent = 'Ошибка фильтра игр/Discord (' + gf.last_error + ') — нажмите «Приостановить» и «Включить защиту»';
+  } else if (gameEcmpActive && dcEcmpActive) {
     $('descGames').textContent = 'Игры ECMP: ' + gf.game_ecmp_best_rtt_ms + ' мс · Discord: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
   } else if (gameEcmpActive) {
     $('descGames').textContent = 'Игры: чистый маршрут ECMP · ' + gf.game_ecmp_best_rtt_ms + ' мс · 0% потерь';
@@ -3180,7 +3184,7 @@ $('docForm').addEventListener('submit', async (e) => {
 
   try {
     const d = await postJSON('/api/site/diagnose', { host });
-    const tone = d.verdict === 'OK' ? 'ok' : (d.verdict === 'IP_BLACKHOLE' || d.verdict === 'DNS_FAIL' || d.verdict === 'GEO_BLOCK') ? 'err' : 'warn';
+    const tone = d.verdict === 'OK' ? 'ok' : (d.verdict === 'IP_BLACKHOLE' || d.verdict === 'DNS_FAIL' || d.verdict === 'DNS_NRPT_CONFLICT' || d.verdict === 'GEO_BLOCK') ? 'err' : 'warn';
     out.className = 'diag-box';
     out.dataset.tone = tone;
     out.innerHTML = '';
@@ -3193,6 +3197,7 @@ $('docForm').addEventListener('submit', async (e) => {
     const pieces = [];
     if (d.resolved_ip) pieces.push('DoH IP ' + d.resolved_ip);
     if (d.dns_poisoned) pieces.push('Подмена DNS (системный: ' + (d.system_ip || '?') + ')');
+    if (d.nrpt_conflict) pieces.push('NRPT перехват: ' + d.nrpt_conflict);
     if (d.tcp_ms) pieces.push('TCP ' + d.tcp_ms + ' мс');
     if (d.tls_ms) pieces.push('TLS ' + d.tls_ms + ' мс');
     if (d.bytes_read) pieces.push(Math.round(d.bytes_read / 1024) + ' КБ');
@@ -3238,14 +3243,14 @@ $('docForm').addEventListener('submit', async (e) => {
         await pollStatus();
       });
     }
-    if (d.host && !d.in_quic_drop && d.verdict !== 'IP_BLACKHOLE' && d.verdict !== 'DNS_FAIL') {
+    if (d.host && !d.in_quic_drop && d.verdict !== 'IP_BLACKHOLE' && d.verdict !== 'DNS_FAIL' && d.verdict !== 'DNS_NRPT_CONFLICT') {
       addActBtn('Отключить QUIC', async () => {
         await postJSON('/api/site/action', { host: d.host, action: 'add_quic_drop' });
         showToast('QUIC отключён для ' + d.host);
         await pollStatus();
       });
     }
-    if (d.host && d.verdict !== 'IP_BLACKHOLE' && d.verdict !== 'DNS_FAIL' && d.verdict !== 'GEO_BLOCK') {
+    if (d.host && d.verdict !== 'IP_BLACKHOLE' && d.verdict !== 'DNS_FAIL' && d.verdict !== 'DNS_NRPT_CONFLICT' && d.verdict !== 'GEO_BLOCK') {
       const probeBox = document.createElement('div');
       probeBox.className = 'ai-results';
       probeBox.hidden = true;
@@ -3374,7 +3379,7 @@ $('docForm').addEventListener('submit', async (e) => {
 function openUpdateDialog(info) {
   if (!info || !info.update_available) return;
   const dlg = $('updateDialog');
-  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.3.0';
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.4.0';
   const nextV = info.latest_version || '';
   $('updDlgTitle').textContent = 'Доступно обновление Kordon';
   $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
@@ -3419,7 +3424,7 @@ function renderUpdateState(st) {
 
   const rowDesc = $('updateRowDesc');
   const checkBtn = $('btnCheckUpdate');
-  const curV = upd.current_version || st.version || '1.3.0';
+  const curV = upd.current_version || st.version || '1.4.0';
 
   if (!upd.configured) {
     rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
@@ -3550,7 +3555,7 @@ $('btnCheckUpdate').addEventListener('click', async () => {
     }
     latestUpdate = info;
     if (!info.configured) {
-      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.3.0') + ' · Репозиторий обновлений не задан';
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.4.0') + ' · Репозиторий обновлений не задан';
       showToast('Автообновление не настроено в этой сборке');
     } else if (info.update_available) {
       promptedUpdateVersion = info.latest_version;

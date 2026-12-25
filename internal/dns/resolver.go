@@ -32,7 +32,16 @@ const (
 
 	maxResolverCacheEntries = 4096
 	maxResolverBadIPs       = 2048
+
+	twitchCleanCacheTTL     = 25 * time.Minute
+	twitchCleanCacheMaxSize = 128
+	twitchCleanReplyTTL     = 30
 )
+
+type twitchCleanEntry struct {
+	ips       []net.IP
+	expiresAt time.Time
+}
 
 // ResolveResult holds resolved IPs and optional ECH config from HTTPS RR (Type 65).
 type ResolveResult struct {
@@ -45,13 +54,15 @@ type ResolveResult struct {
 // Resolver is a built-in DoH + ECH (Type 65) + IP-rotation resolver.
 // It avoids ISP DNS poisoning by connecting directly to bootstrap DoH IPs.
 type Resolver struct {
-	client          *http.Client
-	upstreams       []dohUpstream
-	robloxUpstreams []dohUpstream
+	client             *http.Client
+	upstreams          []dohUpstream
+	robloxUpstreams    []dohUpstream
+	twitchCDNUpstreams []dohUpstream
 
 	mu          sync.RWMutex
 	cache       map[string]*ResolveResult
 	badIPs      map[string]time.Time // "host|ip" -> cooldown expiry
+	twitchClean map[string]twitchCleanEntry
 	sysResolver *net.Resolver
 	boundIfIdx  atomic.Uint32
 }
@@ -72,10 +83,12 @@ func NewResolver() *Resolver {
 			{name: "quad9", url: "https://9.9.9.9/dns-query", serverName: "dns.quad9.net"},
 			{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
 		},
-		robloxUpstreams: append([]dohUpstream(nil), robloxNoECSUpstreams...),
-		cache:           make(map[string]*ResolveResult),
-		badIPs:          make(map[string]time.Time),
-		sysResolver:     net.DefaultResolver,
+		robloxUpstreams:    append([]dohUpstream(nil), robloxNoECSUpstreams...),
+		twitchCDNUpstreams: append([]dohUpstream(nil), defaultTwitchCDNUpstreams...),
+		cache:              make(map[string]*ResolveResult),
+		badIPs:             make(map[string]time.Time),
+		twitchClean:        make(map[string]twitchCleanEntry),
+		sysResolver:        net.DefaultResolver,
 	}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -101,12 +114,28 @@ func NewResolver() *Resolver {
 	return r
 }
 
-// SetBoundIfIndex pins outbound public DoH and UDP:53 lookups strictly to ifIdx (0 disables pinning).
+// CloseIdleConnections evicts pooled HTTP/2 DoH connections (called after NIC switches or sleep resume).
+func (r *Resolver) CloseIdleConnections() {
+	if r == nil || r.client == nil {
+		return
+	}
+	if tr, ok := r.client.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+// SetBoundIfIndex pins outbound public DoH and UDP:53 lookups strictly to ifIdx (0 disables pinning)
+// and evicts stale pooled HTTP/2 connections whenever the bound NIC changes.
 func (r *Resolver) SetBoundIfIndex(ifIdx uint32) {
 	if r == nil {
 		return
 	}
-	r.boundIfIdx.Store(ifIdx)
+	if prev := r.boundIfIdx.Swap(ifIdx); prev != ifIdx {
+		r.mu.Lock()
+		clear(r.twitchClean)
+		r.mu.Unlock()
+		r.CloseIdleConnections()
+	}
 }
 
 // BoundIfIndex returns the currently pinned physical NIC interface index (0 if unset).
@@ -512,12 +541,142 @@ func filterNonUnspecifiedIPs(ips []net.IP) []net.IP {
 	return out
 }
 
-// upstreamsForHost returns clean No-ECS DoH upstreams for Meta (ControlD p0 -> Cloudflare -> Quad9 -> Google)
-// and Roblox CDN (Quad9 -> ControlD p0 -> Cloudflare -> Google) so they avoid blackholed Meta POPs and
-// empty-A rbxcdn.com RU-ECS responses, while keeping Google ECS first for games and YouTube GeoDNS.
+var defaultTwitchCDNUpstreams = []dohUpstream{
+	// ControlD p0 & Quad9 steer *.cloudfront.hls.ttvnw.net to clean CloudFront blocks (3.164.*, 3.174.*)
+	// at 3-6 MB/s instead of throttled legacy blocks (13.249.*, 65.9.*, 143.204.*, 108.157.214.*).
+	{name: "controld", url: "https://76.76.2.11/p0", serverName: "freedns.controld.com"},
+	{name: "controld2", url: "https://76.76.10.11/p0", serverName: "freedns.controld.com"},
+	{name: "quad9", url: "https://9.9.9.9/dns-query", serverName: "dns.quad9.net"},
+	{name: "cloudflare", url: "https://1.1.1.1/dns-query", serverName: "cloudflare-dns.com"},
+	{name: "google", url: "https://8.8.8.8/dns-query", serverName: "dns.google"},
+}
+
+func isTwitchVideoCDNDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return strings.HasSuffix(h, ".hls.ttvnw.net")
+}
+
+// isThrottledTwitchCloudFrontIP flags legacy AWS CloudFront IPv4 prefixes proven severely throttled
+// on Russian ISPs during live 1080p60 HLS fetches (while preserving fast 108.157.229.*, 3.164.*, 3.174.*).
+func isThrottledTwitchCloudFrontIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return (v4[0] == 13 && v4[1] == 249) ||
+		(v4[0] == 65 && v4[1] == 9) ||
+		(v4[0] == 143 && v4[1] == 204) ||
+		(v4[0] == 108 && v4[1] == 157 && v4[2] == 214)
+}
+
+func allThrottledTwitchCloudFrontIPs(ips []net.IP) bool {
+	if len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if !isThrottledTwitchCloudFrontIP(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func filterCleanTwitchCloudFrontIPs(ips []net.IP) []net.IP {
+	out := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil || ip.IsUnspecified() {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || isThrottledTwitchCloudFrontIP(v4) {
+			continue
+		}
+		cp := make(net.IP, len(v4))
+		copy(cp, v4)
+		out = append(out, cp)
+	}
+	return out
+}
+
+func (r *Resolver) rememberTwitchCleanIPs(host string, ips []net.IP) {
+	if r == nil {
+		return
+	}
+	clean := filterCleanTwitchCloudFrontIPs(ips)
+	if len(clean) == 0 {
+		return
+	}
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	r.mu.Lock()
+	if r.twitchClean == nil {
+		r.twitchClean = make(map[string]twitchCleanEntry)
+	}
+	if len(r.twitchClean) >= twitchCleanCacheMaxSize {
+		for k, ent := range r.twitchClean {
+			if !now.Before(ent.expiresAt) {
+				delete(r.twitchClean, k)
+			}
+		}
+		if len(r.twitchClean) >= twitchCleanCacheMaxSize {
+			for k := range r.twitchClean {
+				delete(r.twitchClean, k)
+				if len(r.twitchClean) <= twitchCleanCacheMaxSize/2 {
+					break
+				}
+			}
+		}
+	}
+	r.twitchClean[key] = twitchCleanEntry{
+		ips:       clean,
+		expiresAt: now.Add(twitchCleanCacheTTL),
+	}
+	r.mu.Unlock()
+}
+
+func (r *Resolver) getTwitchCleanIPs(host string) []net.IP {
+	if r == nil {
+		return nil
+	}
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if key == "" {
+		return nil
+	}
+	now := time.Now()
+	r.mu.RLock()
+	ent, ok := r.twitchClean[key]
+	r.mu.RUnlock()
+	if !ok || !now.Before(ent.expiresAt) || len(ent.ips) == 0 {
+		return nil
+	}
+	out := make([]net.IP, len(ent.ips))
+	for i, ip := range ent.ips {
+		cp := make(net.IP, len(ip))
+		copy(cp, ip)
+		out[i] = cp
+	}
+	return out
+}
+
+// upstreamsForHost returns clean No-ECS DoH upstreams for Meta (ControlD p0 -> Cloudflare -> Quad9 -> Google),
+// Twitch HLS video CDNs (ControlD p0 -> Quad9 -> Cloudflare -> Google), and Roblox CDN (Quad9 -> ControlD p0 -> Cloudflare -> Google)
+// so they avoid blackholed Meta POPs, throttled legacy CloudFront blocks, and empty-A rbxcdn.com RU-ECS responses,
+// while keeping Google ECS first for games and YouTube GeoDNS.
 func (r *Resolver) upstreamsForHost(host string) []dohUpstream {
 	if isMetaDomain(host) {
 		return metaNoECSUpstreams
+	}
+	if isTwitchVideoCDNDomain(host) {
+		if len(r.twitchCDNUpstreams) > 0 {
+			return r.twitchCDNUpstreams
+		}
+		return defaultTwitchCDNUpstreams
 	}
 	if isRobloxCDNDomain(host) {
 		if len(r.robloxUpstreams) > 0 {
@@ -586,6 +745,7 @@ func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []
 	}
 
 	metaHost := isMetaDomain(host)
+	twitchCDNHost := isTwitchVideoCDNDomain(host)
 	var fallbackRes *ResolveResult
 	var lastErr error
 	for _, up := range upstreams {
@@ -648,13 +808,25 @@ func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []
 			ExpiresAt:  time.Now().Add(time.Duration(ttl) * time.Second),
 			Source:     "doh:" + up.name,
 		}
-		if metaHost && allBlackholedMetaIPs(ips) {
+		if (metaHost && allBlackholedMetaIPs(ips)) || (twitchCDNHost && allThrottledTwitchCloudFrontIPs(ips)) {
 			if fallbackRes == nil {
 				fallbackRes = res
 			}
 			continue
 		}
+		if twitchCDNHost {
+			r.rememberTwitchCleanIPs(host, ips)
+		}
 		return res, nil
+	}
+	if twitchCDNHost {
+		if clean := r.getTwitchCleanIPs(host); len(clean) > 0 {
+			return &ResolveResult{
+				IPs:       clean,
+				ExpiresAt: time.Now().Add(twitchCleanReplyTTL * time.Second),
+				Source:    "doh:twitch-clean-cache",
+			}, nil
+		}
 	}
 	if fallbackRes != nil {
 		return fallbackRes, nil

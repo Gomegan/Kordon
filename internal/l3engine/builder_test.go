@@ -1346,3 +1346,64 @@ func TestProbe128KStallDetection(t *testing.T) {
 		t.Fatalf("expected /stall20k to fail with stall error, got %+v", resStall)
 	}
 }
+
+func TestAllWinwsProfilesImportCoexIPSetExclude(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultProfile()
+	p.YouTubeWSMode = "ws-disorder"
+	p.DiscordVoiceMode = "boost"
+	p.PinnedStrategies = map[string]string{"example.org": "fake_ts_up"}
+	p.GamesStrategy = "fake_ts_up"
+	p.ExcludeApps = []string{"foo.exe"}
+	if err := EnsureUserLists(dir, p); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+
+	args := BuildWinwsArgs(dir, p)
+	// Split on --new into profile segments; skip templates and AppExcludeTCP/AppExcludeUDP.
+	var segments [][]string
+	var cur []string
+	for _, a := range args {
+		if a == "--new" {
+			segments = append(segments, cur)
+			cur = nil
+			continue
+		}
+		cur = append(cur, a)
+	}
+	if len(cur) > 0 {
+		segments = append(segments, cur)
+	}
+
+	seenTemplateH := false
+	checked := 0
+	for _, seg := range segments {
+		name := ""
+		hasImportI := false
+		hasImportH := false
+		for _, tok := range seg {
+			if tok == "--template=h" {
+				seenTemplateH = true
+			}
+			if strings.HasPrefix(tok, "--name=") {
+				name = strings.TrimPrefix(tok, "--name=")
+			}
+			if tok == "--import=i" {
+				hasImportI = true
+			}
+			if tok == "--import=h" {
+				hasImportH = true
+			}
+		}
+		if !seenTemplateH || name == "" || name == "AppExcludeTCP" || name == "AppExcludeUDP" {
+			continue
+		}
+		checked++
+		if !hasImportI && !hasImportH {
+			t.Errorf("winws2 profile %q is missing --import=i / --import=h (bypasses ipset-exclude-coex.txt)", name)
+		}
+	}
+	if checked < 8 {
+		t.Fatalf("expected >=8 active winws2 profiles checked, got %d", checked)
+	}
+}

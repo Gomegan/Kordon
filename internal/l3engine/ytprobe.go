@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"kordon/internal/dns"
+	"kordon/internal/netif"
 )
 
 // YouTubeNodeResult records the measured throughput of a single YouTube GGC cache node.
@@ -123,7 +124,11 @@ func ExtractGoogleVideoURLs(body string) []string {
 }
 
 func newYTProbeHTTPClient(resolver *dns.Resolver, timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	var boundIfIdx uint32
+	if resolver != nil {
+		boundIfIdx = resolver.BoundIfIndex()
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, Control: netif.ControlBindPublicDial(boundIfIdx)}
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{

@@ -3,10 +3,12 @@
 package gamefilter
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -129,6 +131,9 @@ func (a *wdAPI) openHandle(filter string, priority int16) (syscall.Handle, error
 	)
 	h := syscall.Handle(r1)
 	if h == syscall.InvalidHandle || h == 0 {
+		if errno, ok := lastErr.(syscall.Errno); ok {
+			return syscall.InvalidHandle, fmt.Errorf("WinDivertOpen failed (code %d): %w", uint32(errno), errno)
+		}
 		return syscall.InvalidHandle, fmt.Errorf("WinDivertOpen failed: %v", lastErr)
 	}
 	// Maximize kernel packet queue so sudden bursts during handshake never drop
@@ -136,6 +141,66 @@ func (a *wdAPI) openHandle(filter string, priority int16) (syscall.Handle, error
 	_, _, _ = a.setParam.Call(uintptr(h), wdParamQueueTime, 2000)
 	_, _, _ = a.setParam.Call(uintptr(h), wdParamQueueSize, 33554432)
 	return h, nil
+}
+
+func isRetryableWinDivertOpenErr(err error) (retryable bool, isDisabled bool) {
+	if err == nil {
+		return false, false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch uint32(errno) {
+		case 1058: // ERROR_SERVICE_DISABLED
+			return true, true
+		case 2, 5, 31, 170, 1056, 1060, 1062, 1072:
+			return true, false
+		default:
+			return false, false
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "service cannot be started") || strings.Contains(msg, "disabled") {
+		return true, true
+	}
+	if strings.Contains(msg, "marked for deletion") {
+		return true, false
+	}
+	return false, false
+}
+
+func ensureWinDivertServiceDemandStart() {
+	cmd := exec.Command("sc", "config", "WinDivert", "start=", "demand")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
+	_ = cmd.Run()
+}
+
+func openWinDivertWithRetry(openFn func() (syscall.Handle, error), repairDisabledFn func(), sleepFn func(time.Duration)) (syscall.Handle, error) {
+	backoffs := []time.Duration{400 * time.Millisecond, 800 * time.Millisecond}
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		h, err := openFn()
+		if err == nil {
+			return h, nil
+		}
+		lastErr = err
+		retryable, isDisabled := isRetryableWinDivertOpenErr(err)
+		if !retryable || attempt == len(backoffs) {
+			break
+		}
+		if isDisabled && repairDisabledFn != nil {
+			log.Printf("[gamefilter] служба WinDivert отключена (code 1058) — восстановление типа запуска demand и повтор #%d...", attempt+1)
+			repairDisabledFn()
+		} else {
+			log.Printf("[gamefilter] временный сбой WinDivertOpen (%v) — повтор #%d через %d мс...", err, attempt+1, backoffs[attempt].Milliseconds())
+		}
+		if sleepFn != nil {
+			sleepFn(backoffs[attempt])
+		}
+	}
+	return syscall.InvalidHandle, lastErr
 }
 
 func (a *wdAPI) recvPacket(h syscall.Handle, buf []byte, addr *wdAddress) (int, bool) {
@@ -272,7 +337,11 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	quicBlob := loadBlob("quic_initial_www_google_com_2.bin")
 
 	initFilter := BuildFilterWithOptions(nil, opts)
-	h, err := api.openHandle(initFilter, -100)
+	h, err := openWinDivertWithRetry(
+		func() (syscall.Handle, error) { return api.openHandle(initFilter, -100) },
+		ensureWinDivertServiceDemandStart,
+		time.Sleep,
+	)
 	if err != nil {
 		e.setError(err.Error())
 		return err
@@ -538,6 +607,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 	lastPrune := time.Now()
 	var swapBackoffUntil time.Time
 	var lastSwapWarnAt time.Time
+	consecutiveRecvErrs := 0
 
 	asyncSender := func(pkt []byte, addr wdAddress, isGame bool, fakeRepeats int) {
 		e.sendFromAsyncProbe(api, pkt, addr, gameBlob, discordBlob, quicBlob, isGame, fakeRepeats)
@@ -550,8 +620,15 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			if e.stopping.Load() {
 				return
 			}
+			consecutiveRecvErrs++
+			time.Sleep(5 * time.Millisecond)
+			if consecutiveRecvErrs >= 200 {
+				log.Printf("[gamefilter] WinDivertRecv завершился серией ошибок (%d подряд) — остановка цикла фильтра", consecutiveRecvErrs)
+				return
+			}
 			continue
 		}
+		consecutiveRecvErrs = 0
 
 		pkt := buf[:n]
 		_, dstIP, srcPort, dstPort, _, valid := ParseIPv4UDP(pkt)
@@ -635,6 +712,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		}
 
 		ownerExe := ownerRes.OwnerExe(srcPort)
+		if ownerExe == "" && opts.IncludeDiscordVoice && IsDiscordVoicePort(dstPort) && IsDiscordDiscoveryPacket(pkt) {
+			// Bypass the 2ms miss cooldown strictly on rare 74-byte IP Discovery packets
+			// so a sibling discord_media.exe socket opened <2ms later still enters ECMP Smart-Port.
+			ownerExe = ownerRes.OwnerExeFresh(srcPort)
+		}
 		isDiscord := ClassifyDiscordUDPFlow(ownerExe, dstPort, opts.IncludeDiscordVoice && (ownerExe != "" || !ownerRes.HasData()))
 		if isDiscord && !opts.IncludeDiscordVoice {
 			api.sendPacket(curH, pkt, &addr)

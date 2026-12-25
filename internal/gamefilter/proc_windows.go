@@ -70,6 +70,22 @@ func (r *portOwnerResolver) OwnerExe(srcPort uint16) string {
 	return r.portToExe[srcPort]
 }
 
+// OwnerExeFresh bypasses the 2ms miss-refresh cooldown when a brand-new Discord IP Discovery socket
+// appears immediately after a sibling socket miss, ensuring the 2nd socket is never misclassified.
+func (r *portOwnerResolver) OwnerExeFresh(srcPort uint16) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := time.Now()
+	if exe, ok := r.portToExe[srcPort]; ok && now.Sub(r.lastRefresh) < 2*time.Second {
+		return exe
+	}
+	r.refreshLocked(now)
+	r.lastRefresh = now
+	r.lastMissRefresh = now
+	return r.portToExe[srcPort]
+}
+
 func (r *portOwnerResolver) refreshLocked(now time.Time) {
 	portToPID := queryUDPv4PortOwners()
 	if len(portToPID) == 0 {

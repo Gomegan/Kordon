@@ -62,6 +62,7 @@ type Status struct {
 type Bridge struct {
 	Resolver *dns.Resolver
 
+	lifecycleMu sync.Mutex
 	mu          sync.RWMutex
 	running     bool
 	cfg         Config
@@ -125,6 +126,9 @@ func (b *Bridge) Start(cfg Config) (Status, error) {
 	}
 	cfg.Secret = cleanHex
 
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+
 	b.mu.Lock()
 	if b.running && b.cfg == cfg {
 		st := b.statusLocked()
@@ -134,7 +138,7 @@ func (b *Bridge) Start(cfg Config) (Status, error) {
 	b.mu.Unlock()
 
 	// Stop existing listener if reconfiguring
-	b.Stop()
+	b.stopLockedLifecycle()
 
 	bindHost := DefaultHost
 	if cfg.LANEnabled {
@@ -190,6 +194,12 @@ func (b *Bridge) Start(cfg Config) (Status, error) {
 
 // Stop shuts down the local Telegram bridge cleanly.
 func (b *Bridge) Stop() {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.stopLockedLifecycle()
+}
+
+func (b *Bridge) stopLockedLifecycle() {
 	b.mu.Lock()
 	if !b.running {
 		b.mu.Unlock()
@@ -625,12 +635,17 @@ func (b *Bridge) relayLoop(ctx context.Context, client net.Conn, ws *wsConn, cct
 		}
 	}()
 
+	alreadyDone := false
 	select {
 	case <-ctx.Done():
 	case <-done:
+		alreadyDone = true
 	}
 	close(stopPing)
 	_ = ws.Close()
 	_ = client.Close()
 	<-done
+	if !alreadyDone {
+		<-done
+	}
 }

@@ -20,3 +20,5 @@ func (m *Manager) Show() {
 func (m *Manager) Close() {}
 
 func (m *Manager) CloseAndWait(time.Duration) {}
+
+func RunWindowProcess(title, rawURL, dataPath string, parentPID int) int { return 1 }

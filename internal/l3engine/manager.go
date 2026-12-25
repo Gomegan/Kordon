@@ -2,6 +2,7 @@ package l3engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os/exec"
@@ -315,11 +316,25 @@ func (m *Manager) ApplyProfileAndEnsureRunning(p Profile) error {
 	return m.startLocked(p, needGF)
 }
 
+// ErrPausedAntiCheat is returned whenever automatic start, profile apply, or synthesis
+// is blocked because Kordon is paused for an active kernel anti-cheat.
+var ErrPausedAntiCheat = errors.New("движок на паузе из-за активного античита")
+
 // Start launches winws2.exe (at HIGH_PRIORITY_CLASS) and, when GameFilterMode=="handshake",
-// Kordon's Handshake-Only Dynamic GameFilter.
+// Kordon's Handshake-Only Dynamic GameFilter. Refuses atomically while paused for anti-cheat.
 func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.startLocked(m.profile, true)
+}
+
+// ForceStart explicitly clears an anti-cheat pause (used only on intentional manual user Start)
+// and launches winws2.exe + GameFilter.
+func (m *Manager) ForceStart() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pausedAC = false
+	m.pausedBy = ""
 	return m.startLocked(m.profile, true)
 }
 
@@ -329,8 +344,9 @@ func (m *Manager) Start() error {
 func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 	m.mu.Lock()
 	if m.pausedAC {
+		by := m.pausedBy
 		m.mu.Unlock()
-		return nil, fmt.Errorf("параллельный зонд заблокирован паузой античита")
+		return nil, fmt.Errorf("%w (%s)", ErrPausedAntiCheat, by)
 	}
 	engDir := m.EngineDir
 	prof := m.profile.Clone()
@@ -378,9 +394,10 @@ func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 
 	m.mu.Lock()
 	if m.pausedAC {
+		by := m.pausedBy
 		m.mu.Unlock()
 		killOnly()
-		return nil, fmt.Errorf("параллельный зонд остановлен паузой античита")
+		return nil, fmt.Errorf("%w (%s)", ErrPausedAntiCheat, by)
 	}
 	m.probeSeq++
 	mySeq := m.probeSeq
@@ -426,6 +443,9 @@ func (m *Manager) StartWithProfile(p Profile) error {
 }
 
 func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
+	if m.pausedAC {
+		return fmt.Errorf("%w (%s)", ErrPausedAntiCheat, m.pausedBy)
+	}
 	m.stopLocked(syncGameFilter)
 
 	// Elevate Kordon's own scheduling priority so GameFilter & DoH DNS never get starved by games.
@@ -473,8 +493,6 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 		m.running = true
 		m.startedAt = time.Now()
 		m.lastError = ""
-		m.pausedAC = false
-		m.pausedBy = ""
 
 		// Single owner of cmd.Wait(): closes done BEFORE acquiring m.mu so stopLocked never deadlocks
 		// and never races on Process.Wait().

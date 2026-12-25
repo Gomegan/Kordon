@@ -350,3 +350,46 @@ func TestHandleStatusExposesCoexistenceAndFiltersAmbiVPN(t *testing.T) {
 		t.Fatalf("expected unrelated WireGuard warning preserved, got %q", got)
 	}
 }
+
+func TestDiagnosticsReportIncludesTGBridgeNRPTAndRedactsSecret(t *testing.T) {
+	dir := t.TempDir()
+	mgr := l3engine.NewManager(dir, filepath.Join(dir, "profile.json"))
+	prof := mgr.Profile()
+	const secret = "supersecretvalue1234567890abcdef"
+	prof.TGBridgeSecret = secret
+	prof.FallbackStrategies = map[l3engine.ServiceClass][]string{
+		l3engine.ClassYouTube: {"fake_seqack_disorder", "fake_ts_up"},
+	}
+	if err := mgr.UpdateProfile(prof); err != nil {
+		t.Fatalf("UpdateProfile: %v", err)
+	}
+
+	tb := tgbridge.New(nil)
+	srv := &Server{
+		Manager:     mgr,
+		Synthesizer: l3engine.NewSynthesizer(mgr, nil),
+		Guard:       anticheat.NewGuard(),
+		TGBridge:    tb,
+	}
+
+	rec := httptest.NewRecorder()
+	srv.handleDiagnosticsReport(rec, httptest.NewRequest(http.MethodPost, "/api/diagnostics/report", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/diagnostics/report HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Report string `json:"report"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode report JSON: %v", err)
+	}
+	for _, must := range []string{"TGBridge:", "NRPT:", "Fallbacks:", "WinINETProxy:"} {
+		if !strings.Contains(resp.Report, must) {
+			t.Errorf("expected diagnostics report to contain %q, got:\n%s", must, resp.Report)
+		}
+	}
+	if strings.Contains(resp.Report, secret) {
+		t.Fatalf("diagnostics report leaked TGBridgeSecret!")
+	}
+}

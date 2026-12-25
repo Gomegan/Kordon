@@ -23,7 +23,7 @@ import (
 )
 
 // CurrentVersion is the semantic version of this Kordon binary.
-const CurrentVersion = "1.3.0"
+const CurrentVersion = "1.4.0"
 
 // ReleaseRepo is the GitHub "owner/repo" slug queried for updates (override at build time with:
 // -ldflags "-X kordon/internal/updater.ReleaseRepo=owner/repo"). Empty disables network checks cleanly.
@@ -117,9 +117,11 @@ func checkLatestFromURL(ctx context.Context, apiURL string) (*UpdateInfo, error)
 	}
 
 	if sumsURL != "" && exeName != "" {
-		if sum, err := fetchExpectedSHA256(reqCtx, client, sumsURL, exeName); err == nil {
-			info.SHA256 = sum
+		sum, err := fetchExpectedSHA256(reqCtx, client, sumsURL, exeName)
+		if err != nil {
+			return nil, fmt.Errorf("fetch SHA256SUMS.txt: %w", err)
 		}
+		info.SHA256 = sum
 	}
 	return info, nil
 }
@@ -164,7 +166,18 @@ func parseSHA256Sums(content, targetName string) (string, error) {
 
 const maxUpdateBytes int64 = 100 << 20
 
-var errSHA256Mismatch = errors.New("SHA-256 mismatch")
+var (
+	errSHA256Mismatch = errors.New("SHA-256 mismatch")
+	errSHA256Missing  = errors.New("отсутствует или повреждена контрольная сумма SHA-256 релиза")
+)
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
 
 var (
 	parallelChunkSize      int64 = 1 << 20 // 1 MiB per HTTP Range chunk
@@ -188,6 +201,9 @@ func DownloadAndVerify(ctx context.Context, info *UpdateInfo, destPath string) e
 	defer cancel()
 
 	expectedSHA := strings.ToLower(strings.TrimSpace(info.SHA256))
+	if !isValidSHA256Hex(expectedSHA) {
+		return errSHA256Missing
+	}
 	tmp := destPath + ".part"
 	startTime := time.Now()
 
@@ -311,12 +327,14 @@ func streamResponseToVerifiedFile(r io.Reader, expectedSHA, tmp, destPath string
 		_ = os.Remove(tmp)
 		return closeErr
 	}
-	if expectedSHA != "" {
-		got := hex.EncodeToString(h.Sum(nil))
-		if got != expectedSHA {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("%w: got %s, want %s", errSHA256Mismatch, got, expectedSHA)
-		}
+	if !isValidSHA256Hex(expectedSHA) {
+		_ = os.Remove(tmp)
+		return errSHA256Missing
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != expectedSHA {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: got %s, want %s", errSHA256Mismatch, got, expectedSHA)
 	}
 	if err := os.Rename(tmp, destPath); err != nil {
 		_ = os.Remove(tmp)
@@ -509,12 +527,14 @@ func downloadParallelRange(ctx context.Context, finalURL string, totalSize int64
 		_ = os.Remove(tmp)
 		return cerr
 	}
-	if expectedSHA != "" {
-		got := hex.EncodeToString(h.Sum(nil))
-		if got != expectedSHA {
-			_ = os.Remove(tmp)
-			return fmt.Errorf("%w: got %s, want %s", errSHA256Mismatch, got, expectedSHA)
-		}
+	if !isValidSHA256Hex(expectedSHA) {
+		_ = os.Remove(tmp)
+		return errSHA256Missing
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != expectedSHA {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("%w: got %s, want %s", errSHA256Mismatch, got, expectedSHA)
 	}
 	if err := os.Rename(tmp, destPath); err != nil {
 		_ = os.Remove(tmp)

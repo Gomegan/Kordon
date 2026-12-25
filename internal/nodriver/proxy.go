@@ -453,6 +453,11 @@ func (p *Proxy) handlePlainHTTP(ctx context.Context, client net.Conn, br *bufio.
 		return
 	}
 	defer up.Close()
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = up.Close()
+		_ = client.Close()
+	})
+	defer stopClose()
 	if tc, ok := up.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}

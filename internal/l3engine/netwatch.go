@@ -67,6 +67,31 @@ func DetectNetworkSignature() NetworkSignature {
 
 	// Ignore VPN virtual TUN interfaces so turning on a VPN temporarily isn't cached as an ISP profile
 	if netif.IsVirtualOrVPNInterface(ifaceName) {
+		if ifIdx, _ := netif.DetectPhysicalInterface(); ifIdx != 0 {
+			if iface, err := net.InterfaceByIndex(int(ifIdx)); err == nil {
+				if addrs, err := iface.Addrs(); err == nil {
+					for _, a := range addrs {
+						ipNet, ok := a.(*net.IPNet)
+						if !ok || ipNet.IP == nil {
+							continue
+						}
+						ip4 := ipNet.IP.To4()
+						if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+							continue
+						}
+						ones, _ := ipNet.Mask.Size()
+						masked := ip4.Mask(ipNet.Mask)
+						pSubnet := fmt.Sprintf("%s/%d", masked.String(), ones)
+						return NetworkSignature{
+							InterfaceName: iface.Name,
+							LocalIP:       ip4.String(),
+							Subnet:        pSubnet,
+							Key:           fmt.Sprintf("%s|%s", iface.Name, pSubnet),
+						}
+					}
+				}
+			}
+		}
 		return NetworkSignature{
 			InterfaceName: ifaceName,
 			LocalIP:       v4.String(),
@@ -103,7 +128,12 @@ func WatchNetworkChanges(ctx context.Context, isGameRunning func() string, onCha
 				continue
 			}
 			if last.Key == "" {
+				log.Printf("[netwatch] сеть поднялась после офлайн-старта: %s", cur.Key)
+				prev := last
 				last = cur
+				if onChanged != nil {
+					onChanged(prev, cur)
+				}
 				continue
 			}
 			if cur.Key != last.Key {

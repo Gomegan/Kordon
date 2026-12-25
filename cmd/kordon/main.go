@@ -51,7 +51,17 @@ func main() {
 	consoleMode := flag.Bool("console", false, "Run attached to terminal without tray icon or desktop window")
 	openUI := flag.Bool("open-ui", false, "Open the Kordon window on startup (default in desktop mode)")
 	relaunchWait := flag.Bool("relaunch", false, "Internal: wait briefly for previous instance to exit during self-update")
+	uiWindowMode := flag.Bool("ui-window", false, "Internal: run isolated WebView2 desktop UI window")
+	uiURLFlag := flag.String("ui-url", "", "Internal: loopback Web UI URL for -ui-window")
+	uiDataFlag := flag.String("ui-data", "", "Internal: WebView2 data dir for -ui-window")
+	uiTitleFlag := flag.String("ui-title", "Kordon", "Internal: window title for -ui-window")
+	uiParentPIDFlag := flag.Int("ui-parent-pid", 0, "Internal: parent Kordon PID for -ui-window")
 	flag.Parse()
+
+	if *uiWindowMode {
+		detachConsole()
+		os.Exit(desktop.RunWindowProcess(*uiTitleFlag, *uiURLFlag, *uiDataFlag, *uiParentPIDFlag))
+	}
 
 	if *restoreDNSOnly {
 		_ = nodriver.RestoreSavedProxy(*proxyBackupPath)
@@ -169,8 +179,12 @@ func main() {
 		}
 	}
 
-	// Crash-recovery: if PC lost power during a zero-driver anti-cheat pause, immediately restore WinINET proxy!
+	// Crash-recovery: if PC lost power during a zero-driver anti-cheat pause or active DoH DNS session,
+	// immediately restore WinINET proxy and any persisted DNS backup before anything else runs!
 	_ = nodriver.RestoreSavedProxy(*proxyBackupPath)
+	if l3engine.RestoreSavedDNSIfPresent(*dnsBackupPath) {
+		log.Printf("[dns] восстановлен сохранённый бэкап DNS после предыдущего аварийного завершения")
+	}
 
 	var dnsBackup *l3engine.DNSBackup
 	var dnsMu sync.Mutex
@@ -246,6 +260,13 @@ func main() {
 		if mgr.Profile().DisableNoDriverFallback {
 			return
 		}
+		ambiMu.RLock()
+		ambiCur := currentAmbi
+		ambiMu.RUnlock()
+		if ambiCur != nil && (ambiCur.Mode == "sysproxy" || ambiCur.Mode == "tun") {
+			log.Printf("[nodriver] активен Ambi VPN (режим=%s) — системный WinINET-прокси не изменяется во избежание конфликта", ambiCur.Mode)
+			return
+		}
 		proxyMu.Lock()
 		defer proxyMu.Unlock()
 		addr, err := noDriverProxy.Start(nodriver.DefaultListenAddr, mgr.Profile().ExcludeDomains)
@@ -262,7 +283,7 @@ func main() {
 			}
 		}
 	}
-	disableNoDriverFallback := func() {
+	restoreNoDriverProxyRegistry := func() {
 		proxyMu.Lock()
 		defer proxyMu.Unlock()
 		if proxyBackup != nil {
@@ -271,32 +292,13 @@ func main() {
 		} else {
 			_ = nodriver.RestoreSavedProxy(*proxyBackupPath)
 		}
+	}
+	disableNoDriverFallback := func() {
+		restoreNoDriverProxyRegistry()
 		noDriverProxy.Stop()
 	}
 
-	var userStopped atomic.Bool
-	var publishKordonMarker func()
-	pauseForAntiCheat := func(acName string) {
-		mgr.PauseForAntiCheat(acName)
-		enableNoDriverFallback()
-		if publishKordonMarker != nil {
-			publishKordonMarker()
-		}
-	}
-	resumeFromAntiCheat := func() {
-		disableNoDriverFallback()
-		if userStopped.Load() {
-			if publishKordonMarker != nil {
-				publishKordonMarker()
-			}
-			return
-		}
-		_ = mgr.ResumeFromAntiCheat()
-		if publishKordonMarker != nil {
-			publishKordonMarker()
-		}
-	}
-
+	var dnsIPv6Listening atomic.Bool
 	enableSystemDNS := func() {
 		if !dnsServerListening.Load() || dnsPausedForVPN.Load() {
 			return
@@ -306,7 +308,7 @@ func main() {
 		if dnsBackup != nil {
 			return
 		}
-		if backup, berr := l3engine.EnableLocalDNS(*dnsBackupPath); berr != nil {
+		if backup, berr := l3engine.EnableLocalDNSWithOptions(*dnsBackupPath, dnsIPv6Listening.Load()); berr != nil {
 			log.Printf("[dns] предупреждение: не удалось переключить системный DNS (%v)", berr)
 		} else {
 			dnsBackup = backup
@@ -324,6 +326,33 @@ func main() {
 		dnsMu.Lock()
 		defer dnsMu.Unlock()
 		return dnsBackup != nil
+	}
+
+	var userStopped atomic.Bool
+	synth.ShouldStop = func() bool { return userStopped.Load() }
+	var publishKordonMarker func()
+	pauseForAntiCheat := func(acName string) {
+		mgr.PauseForAntiCheat(acName)
+		enableNoDriverFallback()
+		if publishKordonMarker != nil {
+			publishKordonMarker()
+		}
+	}
+	resumeFromAntiCheat := func() {
+		disableNoDriverFallback()
+		if userStopped.Load() {
+			if publishKordonMarker != nil {
+				publishKordonMarker()
+			}
+			return
+		}
+		_ = mgr.ResumeFromAntiCheat()
+		if *enableDoHDNS && dnsServerListening.Load() && !dnsPausedForVPN.Load() && !isLocalDNSOn() {
+			enableSystemDNS()
+		}
+		if publishKordonMarker != nil {
+			publishKordonMarker()
+		}
 	}
 	publishKordonMarker = func() {
 		if kordonMarkerPath == "" {
@@ -349,11 +378,29 @@ func main() {
 			} else {
 				log.Println("[kordon] завершение работы: восстановление DNS, остановка winws2 и выгрузка WinDivert...")
 			}
-			// Always restore system DNS & WinINET proxy FIRST so an aggressive OS shutdown timeout can never leave 127.0.0.1 stuck!
+			// Always restore system DNS & WinINET proxy FIRST before any blocking wg.Wait(),
+			// so an aggressive OS shutdown timeout can never leave 127.0.0.1 or a local proxy stuck!
 			coexist.RemoveKordonState(kordonMarkerPath)
-			disableNoDriverFallback()
-			tgBridge.Stop()
+			synth.Cancel()
 			restoreSystemDNS()
+			restoreNoDriverProxyRegistry()
+			stopWithCap := func(fn func(), cap time.Duration) {
+				if !fastShutdown {
+					fn()
+					return
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					fn()
+				}()
+				select {
+				case <-done:
+				case <-time.After(cap):
+				}
+			}
+			stopWithCap(noDriverProxy.Stop, 500*time.Millisecond)
+			stopWithCap(tgBridge.Stop, 500*time.Millisecond)
 			if fastShutdown {
 				winMgr.Close()
 			} else {
@@ -421,24 +468,45 @@ func main() {
 		dnsSrv.IsBusy = func() bool { return startupBusy.Load() || synth.IsSynthesizing() }
 		dnsSrv.IsGameRunning = guard.ActiveGame
 		dnsSrv.OnCacheFlushed = l3engine.FlushWindowsDNS
-		dnsReady := make(chan error, 1)
+		dnsReady := make(chan dns.LocalServerReady, 1)
 		go func() {
-			if err := dnsSrv.ListenAndServe(ctx); err != nil {
-				dnsReady <- err
-			}
+			_ = dnsSrv.ListenAndServeReady(ctx, dnsReady)
 		}()
 		select {
-		case derr := <-dnsReady:
-			log.Printf("[dns] предупреждение: локальный DoH DNS на 127.0.0.1:53 не запустился (%v)", derr)
-		case <-time.After(150 * time.Millisecond):
-			dnsServerListening.Store(true)
-			enableSystemDNS()
-			go dnsSrv.ProbeIPv6Health(ctx)
+		case dr := <-dnsReady:
+			if dr.Err != nil || !dr.IPv4OK {
+				log.Printf("[dns] предупреждение: локальный DoH DNS на 127.0.0.1:53 не запустился (%v)", dr.Err)
+			} else {
+				dnsServerListening.Store(true)
+				dnsIPv6Listening.Store(dr.IPv6OK)
+				enableSystemDNS()
+				go dnsSrv.ProbeIPv6Health(ctx)
+			}
+		case <-time.After(3 * time.Second):
+			log.Printf("[dns] предупреждение: истекло ожидание запуска локального DoH DNS на 127.0.0.1:53")
 		}
 	}
 
 	startProtection := func() error {
 		userStopped.Store(false)
+		disableNoDriverFallback()
+		enableSystemDNS()
+		if err := mgr.ForceStart(); err != nil {
+			restoreSystemDNS()
+			publishKordonMarker()
+			return err
+		}
+		l3engine.FlushWindowsDNS()
+		publishKordonMarker()
+		return nil
+	}
+	startProtectionAuto := func() error {
+		if userStopped.Load() {
+			return nil
+		}
+		if mgr.Status().PausedAntiCheat {
+			return l3engine.ErrPausedAntiCheat
+		}
 		disableNoDriverFallback()
 		enableSystemDNS()
 		if err := mgr.Start(); err != nil {
@@ -452,16 +520,22 @@ func main() {
 	}
 	stopProtection := func() {
 		userStopped.Store(true)
+		synth.Cancel()
 		disableNoDriverFallback()
 		mgr.Stop()
 		restoreSystemDNS()
 		publishKordonMarker()
 	}
 	handleStopConflicts := func() ([]string, error) {
+		wasRunning := mgr.Status().Running
+		if wasRunning {
+			// Stop winws2 + GameFilter BEFORE UnloadWinDivertDriver() so WinDivert never enters SERVICE_DELETE_PENDING (1072).
+			mgr.Stop()
+		}
 		stopped, err := guard.StopConflictingServices()
 		l3engine.UnloadWinDivertDriver()
-		if err == nil && !userStopped.Load() && !mgr.Status().Running && !mgr.Status().PausedAntiCheat {
-			_ = startProtection()
+		if err == nil && !userStopped.Load() && !mgr.Status().PausedAntiCheat {
+			_ = startProtectionAuto()
 		}
 		return stopped, err
 	}
@@ -469,7 +543,7 @@ func main() {
 		stopped, err := guard.StopConflictingVPNs()
 		l3engine.FlushWindowsDNS()
 		if err == nil && !userStopped.Load() && !mgr.Status().Running && !mgr.Status().PausedAntiCheat {
-			_ = startProtection()
+			_ = startProtectionAuto()
 		}
 		return stopped, err
 	}
@@ -497,16 +571,43 @@ func main() {
 			return
 		}
 		log.Println("[power] выход из сна — проверка DNS, маршрутов и ядра Kordon...")
-		time.Sleep(2500 * time.Millisecond)
-		if idx, alias := netif.DetectPhysicalInterface(); idx > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(1500 * time.Millisecond):
+		}
+		var idx uint32
+		var alias string
+		deadline := time.Now().Add(8500 * time.Millisecond)
+		for {
+			idx, alias = netif.DetectPhysicalInterface()
+			if idx > 0 || time.Now().After(deadline) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		if idx > 0 {
 			setPhysNIC(idx, alias)
 			curCoex := mgr.CoexistOptions()
 			curCoex.BoundIfIndex = idx
 			_ = mgr.SetCoexistence(curCoex)
 		}
-		if *enableDoHDNS && dnsServerListening.Load() {
+		resolver.CloseIdleConnections()
+		if *enableDoHDNS && dnsServerListening.Load() && !dnsPausedForVPN.Load() {
 			restoreSystemDNS()
 			enableSystemDNS()
+			if !isLocalDNSOn() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+				enableSystemDNS()
+			}
 		}
 		l3engine.FlushWindowsDNS()
 		st := mgr.Status()
@@ -907,9 +1008,13 @@ func main() {
 			curCoex.BoundIfIndex = idx
 			_ = mgr.SetCoexistence(curCoex)
 		}
-		// Rebind local DoH DNS to the newly active network adapter
-		if isLocalDNSOn() {
-			restoreSystemDNS()
+		resolver.CloseIdleConnections()
+		// Rebind or activate local DoH DNS on the newly active physical network adapter
+		// (handles both Ethernet <-> Wi-Fi switches and Wi-Fi coming online after an offline boot).
+		if *enableDoHDNS && dnsServerListening.Load() && !dnsPausedForVPN.Load() {
+			if isLocalDNSOn() {
+				restoreSystemDNS()
+			}
 			enableSystemDNS()
 		}
 		publishKordonMarker()
@@ -930,7 +1035,7 @@ func main() {
 			log.Printf("[netwatch] найден сохранённый профиль для сети %s — мгновенное переключение (YT=%s | DC=%s | CF=%s | GM=%s | GEN=%s)",
 				cur.Key, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy)
 			_ = mgr.UpdateProfile(p)
-		} else {
+		} else if prev.Key != "" || !startupBusy.Load() {
 			log.Printf("[netwatch] новая сеть/провайдер (%s) — запуск авто-синтеза стратегий...", cur.Key)
 			_, _ = synth.Synthesize(ctx)
 		}
@@ -973,18 +1078,44 @@ func main() {
 	<-ctx.Done()
 }
 
+func shortHealthErr(err string) string {
+	s := strings.TrimSpace(err)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	switch {
+	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(low, "stall"):
+		return "stall"
+	case strings.Contains(low, "reset") || strings.Contains(low, "eof"):
+		return "reset"
+	case strings.HasPrefix(low, "dns:"):
+		return "dns"
+	}
+	if len(s) > 28 {
+		return s[:28]
+	}
+	return s
+}
+
 func evaluateStartupHealth(res []l3engine.HealthResult) (okCnt int, coreDown int, criticalDown int, failedHosts []string) {
 	for _, r := range res {
 		if r.OK {
 			okCnt++
 			continue
 		}
-		failedHosts = append(failedHosts, r.Host)
+		if reason := shortHealthErr(r.Error); reason != "" {
+			failedHosts = append(failedHosts, fmt.Sprintf("%s(%s)", r.Host, reason))
+		} else {
+			failedHosts = append(failedHosts, r.Host)
+		}
 		switch r.Host {
 		case "www.youtube.com", "discord.com", "cdn.discordapp.com", "media.discordapp.net", "x.com", "cdnjs.cloudflare.com":
 			coreDown++
 			criticalDown++
-		case "www.instagram.com", "www.roblox.com", "sc0ak.rbxcdn.com":
+		case "www.instagram.com", "www.roblox.com", "sc0ak.rbxcdn.com", "store.epicgames.com":
 			criticalDown++
 		}
 	}

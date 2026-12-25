@@ -3,6 +3,7 @@ package l3engine
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -96,18 +97,36 @@ type Synthesizer struct {
 	Resolver         *dns.Resolver
 	ISPStore         *ISPProfileStore
 	IsGameRunning    func() string   // optional callback returning active game name so Watchdog stays silent mid-match
+	ShouldStop       func() bool     // optional callback returning true when user paused/stopped protection
 	OnProfileApplied func(Profile)   // optional callback fired after Synthesize persists/applies a new best profile
 
 	running          atomic.Bool
 	probeInsecureTLS bool // test-only hook for localhost self-signed TLS stall tests
 
 	mu            sync.RWMutex
+	activeCancel  context.CancelFunc
 	progress      string
 	progressStep  int
 	progressTotal int
 	lastReport    *SynthesisReport
 	lastHealth    []HealthResult
 	lastHealthAt  time.Time
+}
+
+// ErrSynthStopped is returned when synthesis is aborted because the user paused/stopped protection.
+var ErrSynthStopped = errors.New("синтез отменён: защита приостановлена пользователем")
+
+// Cancel immediately aborts any in-flight Synthesize call.
+func (s *Synthesizer) Cancel() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	fn := s.activeCancel
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // NewSynthesizer creates a Synthesizer attached to a winws2 Manager and DoH Resolver.
@@ -160,21 +179,30 @@ func (s *Synthesizer) CheckHealth(ctx context.Context) []HealthResult {
 
 // Synthesize evaluates every strategy family in Catalog across all 5 service/CDN classes,
 // selects Top-3 per class for live circular self-healing, persists the profile, and activates it.
-func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) {
+func (s *Synthesizer) Synthesize(parentCtx context.Context) (*SynthesisReport, error) {
 	if !s.running.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("синтез уже выполняется")
 	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	s.mu.Lock()
+	s.activeCancel = cancel
+	s.mu.Unlock()
 	defer func() {
+		cancel()
 		s.running.Store(false)
 		s.mu.Lock()
+		s.activeCancel = nil
 		s.progress = ""
 		s.progressStep = 0
 		s.progressTotal = 0
 		s.mu.Unlock()
 	}()
 
+	if s.ShouldStop != nil && s.ShouldStop() {
+		return nil, ErrSynthStopped
+	}
 	if s.Manager.Status().PausedAntiCheat {
-		return nil, fmt.Errorf("синтез отменён: активна пауза античита")
+		return nil, fmt.Errorf("синтез отменён: %w", ErrPausedAntiCheat)
 	}
 
 	startAll := time.Now()
@@ -198,11 +226,16 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 		s.synthesizeParallel(ctx, slotMap, matrix)
 		stopProbe()
 		parallelOK = ctx.Err() == nil
+	} else if errors.Is(perr, ErrPausedAntiCheat) || s.Manager.Status().PausedAntiCheat {
+		return nil, fmt.Errorf("синтез отменён: %w", ErrPausedAntiCheat)
 	} else {
 		log.Printf("[synth] параллельный режим недоступен (%v) — переход на последовательный подбор", perr)
 	}
 
 	if !parallelOK && ctx.Err() == nil {
+		if s.ShouldStop != nil && s.ShouldStop() {
+			return nil, ErrSynthStopped
+		}
 		// Reset matrix cleanly before sequential fallback
 		for _, cls := range allSynthClasses {
 			matrix[cls] = nil
@@ -211,11 +244,14 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 			return nil, err
 		}
 	}
+	if s.ShouldStop != nil && s.ShouldStop() {
+		return nil, ErrSynthStopped
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if s.Manager.Status().PausedAntiCheat {
-		return nil, fmt.Errorf("синтез отменён: активна пауза античита")
+		return nil, fmt.Errorf("синтез отменён: %w", ErrPausedAntiCheat)
 	}
 
 	// Select Top-3 winners per class for live circular self-healing!
@@ -256,6 +292,9 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 	best.LastSynthesized = time.Now()
 
 	s.setProgressStep(len(Catalog), len(Catalog), "Применение лучшей конфигурации...")
+	if s.ShouldStop != nil && s.ShouldStop() {
+		return nil, ErrSynthStopped
+	}
 	if s.Manager.Status().Running && !winwsProfileChanged(cur, best) {
 		if err := SaveProfile(s.Manager.ProfilePath, best); err != nil {
 			return nil, err
@@ -265,6 +304,9 @@ func (s *Synthesizer) Synthesize(ctx context.Context) (*SynthesisReport, error) 
 		s.Manager.mu.Unlock()
 	} else {
 		if err := s.Manager.ApplyProfileAndEnsureRunning(best); err != nil {
+			if errors.Is(err, ErrPausedAntiCheat) {
+				return nil, err
+			}
 			return nil, err
 		}
 		FlushWindowsDNS()
@@ -416,8 +458,14 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 
 func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Profile, matrix map[ServiceClass][]ClassScore) error {
 	for i, spec := range Catalog {
+		if s.ShouldStop != nil && s.ShouldStop() {
+			return ErrSynthStopped
+		}
 		if ctx.Err() != nil {
 			break
+		}
+		if s.Manager.Status().PausedAntiCheat {
+			return fmt.Errorf("синтез прерван: %w", ErrPausedAntiCheat)
 		}
 		if spec.ID == "direct_none" {
 			s.setProgressStep(len(Catalog)-1, len(Catalog), "Проверка прямого доступа для игр...")
@@ -442,6 +490,9 @@ func (s *Synthesizer) synthesizeSequential(ctx context.Context, baseProfile Prof
 		trial.DisableAntiDropECH = true // isolate single strategy family cleanly
 
 		if err := s.Manager.StartWithProfile(trial); err != nil {
+			if errors.Is(err, ErrPausedAntiCheat) {
+				return fmt.Errorf("синтез прерван: %w", err)
+			}
 			log.Printf("[synth] не удалось запустить winws2 для %s: %v", spec.ID, err)
 			return err
 		}

@@ -60,3 +60,31 @@ func TestDetectConflictingServicesNativeSCM(t *testing.T) {
 		t.Fatalf("expected native Win32 SCM check (<200ms, zero sc.exe spawns), took %v", elapsed)
 	}
 }
+
+func TestAmbiRunnerDetectionAndServiceList(t *testing.T) {
+	got := detectActiveVPNFromMap(map[string]struct{}{"rf-vpn-runner.exe": {}})
+	if got != "Ambi VPN" {
+		t.Fatalf("expected rf-vpn-runner.exe to be detected as %q, got %q", "Ambi VPN", got)
+	}
+
+	checked := map[string]bool{}
+	for _, spec := range knownVPNSpecs {
+		if spec.exe != "ambi.exe" && spec.exe != "rf-vpn-runner.exe" {
+			continue
+		}
+		foundSvc := false
+		for _, svc := range spec.services {
+			if svc == "AmbiService" {
+				foundSvc = true
+				break
+			}
+		}
+		if !foundSvc {
+			t.Fatalf("expected %s vpnSpec to include AmbiService, got %v", spec.exe, spec.services)
+		}
+		checked[spec.exe] = true
+	}
+	if !checked["ambi.exe"] || !checked["rf-vpn-runner.exe"] {
+		t.Fatalf("missing ambi.exe or rf-vpn-runner.exe in knownVPNSpecs: %v", checked)
+	}
+}

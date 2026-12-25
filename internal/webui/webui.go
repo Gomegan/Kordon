@@ -79,6 +79,7 @@ type Server struct {
 	OnSetNetThrottle      func(enabled bool) (l3engine.NetThrottleStatus, error)
 
 	updateApplying atomic.Bool
+	baseCtx        context.Context
 }
 
 // ListenWithFallback binds preferredAddr (e.g. 127.0.0.1:10809), and if that port is already
@@ -160,6 +161,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
 	mux.HandleFunc("/api/shutdown", s.handleShutdown)
 
+	s.baseCtx = ctx
 	srv := &http.Server{
 		Addr:    ln.Addr().String(),
 		Handler: securityMiddleware(mux),
@@ -351,8 +353,12 @@ func (s *Server) handleSynthesize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": "подбор стратегий уже выполняется"})
 		return
 	}
+	baseCtx := s.baseCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	go func() {
-		_, _ = s.Synthesizer.Synthesize(context.Background())
+		_, _ = s.Synthesizer.Synthesize(baseCtx)
 	}()
 	writeJSON(w, map[string]string{"status": "started"})
 }
@@ -987,17 +993,38 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	netSig := l3engine.DetectNetworkSignature()
+	sysDiag := l3engine.ReadSystemDiagSnapshot(netSig.LocalIP)
 	health, healthAt := s.Synthesizer.LastHealth()
 	localDNS := s.LocalDNSOn
 	if s.LocalDNSFunc != nil {
 		localDNS = s.LocalDNSFunc()
 	}
 
+	formatDomainSample := func(list []string, limit int) string {
+		if len(list) == 0 {
+			return ""
+		}
+		if len(list) <= limit {
+			return strings.Join(list, ", ")
+		}
+		return fmt.Sprintf("%s ... (+%d)", strings.Join(list[:limit], ", "), len(list)-limit)
+	}
+
 	var b strings.Builder
 	fmt.Fprintf(&b, "=== Kordon Diagnostic Report ===\n")
 	fmt.Fprintf(&b, "Version: %s (%s/%s)\n", updater.CurrentVersion, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintf(&b, "Generated: %s\n", time.Now().Format(time.RFC3339))
+	if sysDiag.OSVersion != "" {
+		fmt.Fprintf(&b, "OS: %s\n", sysDiag.OSVersion)
+	}
+	if sysDiag.WinDivertStartType != "" {
+		fmt.Fprintf(&b, "WinDivertService: %s\n", sysDiag.WinDivertStartType)
+	}
 	fmt.Fprintf(&b, "Network: iface=%q subnet=%q\n", netSig.InterfaceName, netSig.Subnet)
+	if sysDiag.AdapterDNSv4 != "" {
+		fmt.Fprintf(&b, "AdapterDNSv4: %s\n", sysDiag.AdapterDNSv4)
+	}
+	fmt.Fprintf(&b, "WinINETProxy: enabled=%v server=%q\n", sysDiag.WinINETProxyEnabled, sysDiag.WinINETProxyServer)
 	fmt.Fprintf(&b, "Engine: running=%v paused_ac=%v (%s) local_dns=%v\n", st.Running, st.PausedAntiCheat, st.PausedBy, localDNS)
 	if st.LastError != "" {
 		fmt.Fprintf(&b, "LastError: %s\n", st.LastError)
@@ -1006,6 +1033,20 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 	fmt.Fprintf(&b, "Profile (v%d): YT=%s DC=%s CF=%s GM=%s GEN=%s Brain=%v Voice=%s GameUDP=%s WS=%s Cov=%s AI=%v Twitch=%v NoDriver=%v\n",
 		p.SynthVersion, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy, !p.DisableAntiDropECH,
 		p.DiscordVoiceMode, p.GameFilterMode, p.YouTubeWSMode, p.CoverageMode, p.AIUnlockEnabled, p.TwitchUnlockEnabled, !p.DisableNoDriverFallback)
+	if !p.LastSynthesized.IsZero() {
+		fmt.Fprintf(&b, "LastSynthesized: %s\n", p.LastSynthesized.Format(time.RFC3339))
+	}
+	if len(p.FallbackStrategies) > 0 {
+		var fbParts []string
+		for _, cls := range []l3engine.ServiceClass{l3engine.ClassYouTube, l3engine.ClassDiscord, l3engine.ClassCloudflare, l3engine.ClassGames, l3engine.ClassGeneral} {
+			if chain := p.FallbackStrategies[cls]; len(chain) > 0 {
+				fbParts = append(fbParts, fmt.Sprintf("%s=[%s]", cls, strings.Join(chain, ",")))
+			}
+		}
+		if len(fbParts) > 0 {
+			fmt.Fprintf(&b, "Fallbacks: %s\n", strings.Join(fbParts, " "))
+		}
+	}
 	if s.NoDriverStatusFunc != nil {
 		nd := s.NoDriverStatusFunc()
 		if nd.Running {
@@ -1020,15 +1061,31 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 		tw := s.TwitchStatusFunc()
 		fmt.Fprintf(&b, "Twitch: enabled=%v provider=%q ip=%s ping=%dms\n", tw.Enabled, tw.Provider, tw.ProxyIP, tw.PingMs)
 	}
+	if s.TGBridge != nil {
+		tb := s.TGBridge.Status()
+		fmt.Fprintf(&b, "TGBridge: running=%v port=%d lan=%v route=%q conns=%d/%d h2_req=%d h2_rep=%d h2_rot=%d h2_err=%d last_err=%q\n",
+			tb.Running, tb.Port, tb.LANEnabled, tb.ActiveRoute, tb.ActiveConns, tb.TotalConns,
+			tb.H2Requests, tb.H2Replays, tb.H2Rotations, tb.H2Errors, tb.LastError)
+	}
 	if s.IPv6GuardFunc != nil {
 		fmt.Fprintf(&b, "IPv6Guard: active=%v\n", s.IPv6GuardFunc())
 	}
 	fmt.Fprintf(&b, "CustomDomains=%d ExcludeDomains=%d QUICDropDomains=%d\n",
 		len(p.CustomDomains), len(p.ExcludeDomains), len(p.QUICDropDomains))
-	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms game_ecmp=%d (%dms) dscp=%s(v=%d,g=%d)\n",
+	if sample := formatDomainSample(p.CustomDomains, 20); sample != "" {
+		fmt.Fprintf(&b, "CustomList: %s\n", sample)
+	}
+	if sample := formatDomainSample(p.ExcludeDomains, 20); sample != "" {
+		fmt.Fprintf(&b, "ExcludeList: %s\n", sample)
+	}
+	gfErrPart := ""
+	if st.GameFilter.LastError != "" {
+		gfErrPart = fmt.Sprintf(" gf_err=%q", st.GameFilter.LastError)
+	}
+	fmt.Fprintf(&b, "GameFilter: running=%v bypassed=%d ecmp_flows=%d ecmp_rtt=%dms game_ecmp=%d (%dms) dscp=%s(v=%d,g=%d)%s\n",
 		st.GameFilter.Running, st.GameFilter.BypassedServers, st.GameFilter.ECMPMappedFlows, st.GameFilter.ECMPBestRTTMs,
 		st.GameFilter.GameECMPMappedFlows, st.GameFilter.GameECMPBestRTTMs,
-		st.GameFilter.DSCPStatus, st.GameFilter.DSCPVoice, st.GameFilter.DSCPGame)
+		st.GameFilter.DSCPStatus, st.GameFilter.DSCPVoice, st.GameFilter.DSCPGame, gfErrPart)
 	if s.NetThrottleStatusFunc != nil {
 		nt := s.NetThrottleStatusFunc()
 		fmt.Fprintf(&b, "NetThrottle: enabled=%v reboot_required=%v managed=%v val=%d\n",
@@ -1038,6 +1095,24 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 	if coexSt.Active {
 		fmt.Fprintf(&b, "Coexistence: active=%v app=%q mode=%q ips=%d nic=%q(idx=%d) dns_paused=%v\n",
 			coexSt.Active, coexSt.App, coexSt.Mode, coexSt.ExcludedIPs, coexSt.BoundNIC, coexSt.BoundIfIndex, coexSt.DNSPaused)
+	}
+	nrptList := l3engine.ListNRPTConflicts()
+	if len(nrptList) == 0 {
+		fmt.Fprintf(&b, "NRPT: clean (0 external rules)\n")
+	} else {
+		fmt.Fprintf(&b, "NRPT: %d external rules\n", len(nrptList))
+		limit := len(nrptList)
+		if limit > 16 {
+			limit = 16
+		}
+		for _, m := range nrptList[:limit] {
+			fmt.Fprintf(&b, "  - %s -> %s\n", m.Namespace, func() string {
+				if m.Comment != "" {
+					return m.Comment + " -> " + m.Servers
+				}
+				return m.Servers
+			}())
+		}
 	}
 
 	if len(health) > 0 {
@@ -1057,8 +1132,8 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 
 	if s.Logs != nil {
 		lines := s.Logs.Lines()
-		if len(lines) > 80 {
-			lines = lines[len(lines)-80:]
+		if len(lines) > 120 {
+			lines = lines[len(lines)-120:]
 		}
 		fmt.Fprintf(&b, "\n--- Recent Logs (%d) ---\n", len(lines))
 		for _, ln := range lines {

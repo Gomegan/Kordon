@@ -1379,3 +1379,38 @@ func TestH2MidBodyStallAbortsAndRetriesOnBackupSlot(t *testing.T) {
 		t.Fatalf("expected onSlot sequence [0 1], got %v", slotEvents)
 	}
 }
+
+func TestBridgeConcurrentStartStopNoLeak(t *testing.T) {
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate free local port: %v", err)
+	}
+	freePort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	b := New(nil)
+	secretA := GenerateSecret()
+	secretB := GenerateSecret()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				sec := secretA
+				if (idx+j)%2 == 1 {
+					sec = secretB
+				}
+				_, _ = b.Start(Config{Enabled: true, Port: freePort, Secret: sec})
+				b.Stop()
+			}
+		}(i)
+	}
+	wg.Wait()
+	b.Stop()
+
+	if st := b.Status(); st.Running {
+		t.Fatalf("expected bridge stopped after concurrent Start/Stop storm, got %+v", st)
+	}
+}

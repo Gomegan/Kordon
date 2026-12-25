@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1463,5 +1464,352 @@ func TestProbeAndRankUpstreamsAntiSinkholeAndGoogleECS(t *testing.T) {
 	}
 	if isSinkholedOrInvalidPublicIP(net.ParseIP("93.184.216.34")) {
 		t.Errorf("expected 93.184.216.34 to be valid public IP")
+	}
+}
+
+func TestTwitchCloudFrontNoECSAndThrottledSubnetFailover(t *testing.T) {
+	// Domain matching: strictly *.hls.ttvnw.net, never usher/gql/www.twitch.tv
+	for _, h := range []string{
+		"4130853292bb.j.cloudfront.hls.ttvnw.net",
+		"video-weaver.arn03.hls.ttvnw.net",
+		"video-edge-c0c980.arn03.abs.hls.ttvnw.net.",
+	} {
+		if !isTwitchVideoCDNDomain(h) {
+			t.Errorf("expected isTwitchVideoCDNDomain(%q) == true", h)
+		}
+	}
+	for _, h := range []string{"usher.ttvnw.net", "gql.twitch.tv", "www.twitch.tv", "ttvnw.net", "hls.ttvnw.net"} {
+		if isTwitchVideoCDNDomain(h) {
+			t.Errorf("expected isTwitchVideoCDNDomain(%q) == false", h)
+		}
+	}
+
+	// Prefix matching: throttled legacy blocks vs fast clean blocks (including 108.157.229.*)
+	for _, bad := range []string{"13.249.8.101", "13.249.8.114", "65.9.62.117", "65.9.46.45", "143.204.238.44", "108.157.214.63"} {
+		if !isThrottledTwitchCloudFrontIP(net.ParseIP(bad)) {
+			t.Errorf("expected %s flagged as throttled CloudFront prefix", bad)
+		}
+	}
+	for _, good := range []string{"3.164.240.19", "3.174.2.26", "108.157.229.4", "99.181.79.13"} {
+		if isThrottledTwitchCloudFrontIP(net.ParseIP(good)) {
+			t.Errorf("expected %s treated as clean CloudFront IP", good)
+		}
+	}
+
+	const host = "4130853292bb.j.cloudfront.hls.ttvnw.net"
+	makeReply := func(ip net.IP) []byte {
+		q, _ := encodeDNSQuery(host, TypeA)
+		return buildSingleAResponse(q, ip, 120)
+	}
+
+	// Case 1: upstream 1 returns throttled 65.9.62.117, upstream 2 returns clean 3.164.240.19 -> returns 3.164.240.19
+	r := NewResolver()
+	r.twitchCDNUpstreams = []dohUpstream{
+		{name: "throttled", url: "https://slow.test/dns-query"},
+		{name: "clean", url: "https://fast.test/dns-query"},
+	}
+	r.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "slow.test":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(65, 9, 62, 117))))}, nil
+		case "fast.test":
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(3, 164, 240, 19))))}, nil
+		}
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+	})}
+
+	res, err := r.Resolve(context.Background(), host, false)
+	if err != nil || res == nil || len(res.IPs) != 1 || !res.IPs[0].Equal(net.IPv4(3, 164, 240, 19)) {
+		t.Fatalf("Resolver.Resolve case 1 expected 3.164.240.19, got res=%+v err=%v", res, err)
+	}
+
+	srv := NewLocalServer("127.0.0.1:0", r)
+	qA, _ := encodeDNSQuery(host, TypeA)
+	qA[0], qA[1] = 0x12, 0x34
+	wireResp, ok := srv.resolveWireQuery(context.Background(), qA)
+	if !ok {
+		t.Fatalf("LocalServer case 1 failed")
+	}
+	ips, _, derr := decodeDNSResponse(wireResp)
+	if derr != nil || len(ips) != 1 || !ips[0].Equal(net.IPv4(3, 164, 240, 19)) {
+		t.Fatalf("LocalServer case 1 expected 3.164.240.19, got ips=%v err=%v", ips, derr)
+	}
+
+	// Case 2: ALL upstreams return throttled 13.249.8.101 -> fail-safe fallback returns 13.249.8.101 (no error/NXDOMAIN)
+	rAllSlow := NewResolver()
+	rAllSlow.twitchCDNUpstreams = []dohUpstream{
+		{name: "slow1", url: "https://slow1.test/dns-query"},
+		{name: "slow2", url: "https://slow2.test/dns-query"},
+	}
+	rAllSlow.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeReply(net.IPv4(13, 249, 8, 101))))}, nil
+	})}
+
+	res2, err2 := rAllSlow.Resolve(context.Background(), host, false)
+	if err2 != nil || res2 == nil || len(res2.IPs) != 1 || !res2.IPs[0].Equal(net.IPv4(13, 249, 8, 101)) {
+		t.Fatalf("Resolver.Resolve case 2 expected fallback 13.249.8.101, got res=%+v err=%v", res2, err2)
+	}
+
+	srv2 := NewLocalServer("127.0.0.1:0", rAllSlow)
+	qA2, _ := encodeDNSQuery(host, TypeA)
+	qA2[0], qA2[1] = 0x56, 0x78
+	wireResp2, ok2 := srv2.resolveWireQuery(context.Background(), qA2)
+	if !ok2 {
+		t.Fatalf("LocalServer case 2 failed")
+	}
+	ips2, ttl2, derr2 := decodeDNSResponse(wireResp2)
+	if derr2 != nil || len(ips2) != 1 || !ips2[0].Equal(net.IPv4(13, 249, 8, 101)) || ttl2 != 120 {
+		t.Fatalf("LocalServer case 2 expected fallback 13.249.8.101, got ips=%v ttl=%d err=%v", ips2, ttl2, derr2)
+	}
+}
+
+func TestLocalServerListenAndServeReadyAndResolverFlush(t *testing.T) {
+	r := NewResolver()
+	r.SetBoundIfIndex(3)
+	r.SetBoundIfIndex(7) // exercises CloseIdleConnections flush path without panic
+
+	srv := NewLocalServer("127.0.0.1:0", r)
+	srv.ListenAddrV6 = ""
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ready := make(chan LocalServerReady, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.ListenAndServeReady(ctx, ready)
+	}()
+
+	select {
+	case dr := <-ready:
+		if dr.Err != nil || !dr.IPv4OK || dr.IPv6OK {
+			t.Fatalf("unexpected LocalServerReady: %+v", dr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for LocalServerReady")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenAndServeReady returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("ListenAndServeReady did not exit promptly after context cancel")
+	}
+}
+
+func TestSmartDoHRejectsNonZeroRcodeAndEmptyA(t *testing.T) {
+	// Case 1: AI Smart-DoH returns SERVFAIL (RCODE=2) -> must reject and fall back to normal DoH upstream.
+	const aiHost = "claude.ai"
+	aiFallbackIP := net.IPv4(93, 184, 216, 34)
+	rAI := NewResolver()
+	rAI.upstreams = []dohUpstream{{name: "fallback", url: "https://fallback.test/dns-query"}}
+	rAI.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "ai-bad.test":
+			q, _ := encodeDNSQuery(aiHost, TypeA)
+			servfail := buildEmptyNOERROR(q)
+			servfail[3] = 0x82 // RA=1, RCODE=2 (SERVFAIL)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(servfail))}, nil
+		case "fallback.test":
+			q, _ := encodeDNSQuery(aiHost, TypeA)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(buildSingleAResponse(q, aiFallbackIP, 60)))}, nil
+		}
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+	})}
+
+	srvAI := NewLocalServer("127.0.0.1:0", rAI)
+	srvAI.aiUnlock.Store(true)
+	srvAI.setActiveAI("https://ai-bad.test/dns-query", AIProviderStatus{Enabled: true, Checked: false}, "", "")
+
+	qAI, _ := encodeDNSQuery(aiHost, TypeA)
+	qAI[0], qAI[1] = 0x31, 0x32
+	respAI, okAI := srvAI.resolveWireQuery(context.Background(), qAI)
+	if !okAI || len(respAI) < 12 {
+		t.Fatalf("expected AI fallback response, ok=%v len=%d", okAI, len(respAI))
+	}
+	if rcode := respAI[3] & 0x0F; rcode != 0 {
+		t.Fatalf("expected RCODE=0 after AI SERVFAIL fallback, got %d", rcode)
+	}
+	ipsAI, _, errAI := decodeDNSResponse(respAI)
+	if errAI != nil || len(ipsAI) != 1 || !ipsAI[0].Equal(aiFallbackIP) {
+		t.Fatalf("expected fallback IP %s, got ips=%v err=%v", aiFallbackIP, ipsAI, errAI)
+	}
+
+	// Case 2: Twitch Smart-DoH returns empty NOERROR for TypeA -> must reject and fall back.
+	const twHost = "gql.twitch.tv"
+	twFallbackIP := net.IPv4(151, 101, 2, 167)
+	origUDPFallbacks := twitchUDPFallbacks
+	twitchUDPFallbacks = nil
+	t.Cleanup(func() { twitchUDPFallbacks = origUDPFallbacks })
+
+	rTW := NewResolver()
+	rTW.upstreams = []dohUpstream{{name: "fallback", url: "https://tw-fallback.test/dns-query"}}
+	rTW.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Host {
+		case "tw-bad.test":
+			q, _ := encodeDNSQuery(twHost, TypeA)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(buildEmptyNOERROR(q)))}, nil
+		case "tw-fallback.test":
+			q, _ := encodeDNSQuery(twHost, TypeA)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(buildSingleAResponse(q, twFallbackIP, 60)))}, nil
+		}
+		return &http.Response{StatusCode: 500, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+	})}
+
+	srvTW := NewLocalServer("127.0.0.1:0", rTW)
+	srvTW.twitchUnlock.Store(true)
+	srvTW.setActiveTwitch("https://tw-bad.test/dns-query", AIProviderStatus{Enabled: true, Checked: false})
+
+	qTW, _ := encodeDNSQuery(twHost, TypeA)
+	qTW[0], qTW[1] = 0x41, 0x42
+	respTW, okTW := srvTW.resolveWireQuery(context.Background(), qTW)
+	if !okTW || len(respTW) < 12 {
+		t.Fatalf("expected Twitch fallback response, ok=%v len=%d", okTW, len(respTW))
+	}
+	ipsTW, _, errTW := decodeDNSResponse(respTW)
+	if errTW != nil || len(ipsTW) != 1 || !ipsTW[0].Equal(twFallbackIP) {
+		t.Fatalf("expected Twitch fallback IP %s, got ips=%v err=%v", twFallbackIP, ipsTW, errTW)
+	}
+}
+
+func TestTwitchLastKnownGoodCleanIPCacheSurvivesAllThrottledRotation(t *testing.T) {
+	const host = "4130853292bb.j.cloudfront.hls.ttvnw.net"
+	cleanIP := net.IPv4(3, 174, 2, 124)
+	throttledIP := net.IPv4(65, 9, 62, 117)
+
+	makeAReply := func(ip net.IP) []byte {
+		q, _ := encodeDNSQuery(host, TypeA)
+		return buildSingleAResponse(q, ip, 120)
+	}
+	makeHTTPSHintReply := func(ip net.IP) []byte {
+		q, _ := encodeDNSQuery(host, TypeHTTPS)
+		q[2], q[3] = 0x81, 0x80
+		binary.BigEndian.PutUint16(q[6:8], 1)
+		v4 := ip.To4()
+		rdata := []byte{0x00, 0x01, 0x00, 0x00, 0x04, 0x00, 0x04, v4[0], v4[1], v4[2], v4[3]}
+		msg := append([]byte(nil), q...)
+		msg = append(msg, 0xC0, 0x0C, 0x00, byte(TypeHTTPS), 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, byte(len(rdata)))
+		return append(msg, rdata...)
+	}
+
+	var serveThrottled atomic.Bool
+	r := NewResolver()
+	r.twitchCDNUpstreams = []dohUpstream{
+		{name: "up1", url: "https://up1.test/dns-query"},
+		{name: "up2", url: "https://up2.test/dns-query"},
+	}
+	r.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(req.Body)
+		qtype := TypeA
+		if len(bodyBytes) >= 16 {
+			pos := 12
+			for pos < len(bodyBytes) && bodyBytes[pos] != 0 {
+				pos += 1 + int(bodyBytes[pos])
+			}
+			if pos+3 <= len(bodyBytes) {
+				qtype = binary.BigEndian.Uint16(bodyBytes[pos+1 : pos+3])
+			}
+		}
+		targetIP := cleanIP
+		if serveThrottled.Load() {
+			targetIP = throttledIP
+		}
+		if qtype == TypeHTTPS {
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeHTTPSHintReply(targetIP)))}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(makeAReply(targetIP)))}, nil
+	})}
+
+	srv := NewLocalServer("127.0.0.1:0", r)
+
+	// Round 1: upstream serves clean 3.174.2.124 -> both Resolver and LocalServer cache it as last-known-good.
+	res1, err1 := r.Resolve(context.Background(), host, false)
+	if err1 != nil || res1 == nil || len(res1.IPs) != 1 || !res1.IPs[0].Equal(cleanIP) {
+		t.Fatalf("round 1 Resolver expected %s, got res=%+v err=%v", cleanIP, res1, err1)
+	}
+	qA1, _ := encodeDNSQuery(host, TypeA)
+	qA1[0], qA1[1] = 0x11, 0x22
+	wire1, ok1 := srv.resolveWireQuery(context.Background(), qA1)
+	if !ok1 {
+		t.Fatalf("round 1 LocalServer failed")
+	}
+	ips1, _, derr1 := decodeDNSResponse(wire1)
+	if derr1 != nil || len(ips1) != 1 || !ips1[0].Equal(cleanIP) {
+		t.Fatalf("round 1 LocalServer expected %s, got ips=%v err=%v", cleanIP, ips1, derr1)
+	}
+
+	// Expire regular caches (leaving twitchClean / twitchCleanCache intact), then rotate ALL upstreams to throttled 65.9.62.117.
+	serveThrottled.Store(true)
+	r.mu.Lock()
+	clear(r.cache)
+	r.mu.Unlock()
+	srv.cacheMu.Lock()
+	clear(srv.cache)
+	srv.cacheMu.Unlock()
+
+	res2, err2 := r.Resolve(context.Background(), host, false)
+	if err2 != nil || res2 == nil || len(res2.IPs) != 1 || !res2.IPs[0].Equal(cleanIP) || res2.Source != "doh:twitch-clean-cache" {
+		t.Fatalf("round 2 Resolver expected cached clean %s (source doh:twitch-clean-cache), got res=%+v err=%v", cleanIP, res2, err2)
+	}
+
+	qA2, _ := encodeDNSQuery(host, TypeA)
+	qA2[0], qA2[1] = 0x33, 0x44
+	wire2, ok2 := srv.resolveWireQuery(context.Background(), qA2)
+	if !ok2 {
+		t.Fatalf("round 2 LocalServer TypeA failed")
+	}
+	ips2, ttl2, derr2 := decodeDNSResponse(wire2)
+	if derr2 != nil || len(ips2) != 1 || !ips2[0].Equal(cleanIP) || ttl2 != twitchCleanReplyTTL {
+		t.Fatalf("round 2 LocalServer TypeA expected %s ttl=%d, got ips=%v ttl=%d err=%v", cleanIP, twitchCleanReplyTTL, ips2, ttl2, derr2)
+	}
+
+	qH2, _ := encodeDNSQuery(host, TypeHTTPS)
+	qH2[0], qH2[1] = 0x55, 0x66
+	wireH2, okH2 := srv.resolveWireQuery(context.Background(), qH2)
+	if !okH2 || len(wireH2) < 12 || wireH2[3]&0x0F != 0 || binary.BigEndian.Uint16(wireH2[6:8]) != 0 {
+		t.Fatalf("round 2 LocalServer TypeHTTPS expected empty NOERROR, ok=%v len=%d", okH2, len(wireH2))
+	}
+
+	// Changing bound NIC index must clear Resolver's last-known-good pin.
+	r.SetBoundIfIndex(9)
+	if got := r.getTwitchCleanIPs(host); len(got) != 0 {
+		t.Fatalf("expected Resolver twitchClean cleared on NIC change, got %v", got)
+	}
+}
+
+func TestAISmartDoHFastFailoverToPinnedIP(t *testing.T) {
+	pinned := net.IPv4(109, 120, 187, 249)
+	r := NewResolver()
+	r.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})}
+
+	srv := NewLocalServer("127.0.0.1:0", r)
+	srv.aiUnlock.Store(true)
+	srv.setActiveAI("https://ai-slow.test/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "ai-slow.test",
+		ProxyIP:  pinned.String(),
+		PingMs:   200,
+	}, "", "")
+
+	q, _ := encodeDNSQuery("claude.ai", TypeA)
+	q[0], q[1] = 0x77, 0x88
+	started := time.Now()
+	resp, ok := srv.resolveWireQuery(context.Background(), q)
+	elapsed := time.Since(started)
+	if !ok {
+		t.Fatalf("expected pinned IP fallback response")
+	}
+	ips, _, err := decodeDNSResponse(resp)
+	if err != nil || len(ips) != 1 || !ips[0].Equal(pinned) {
+		t.Fatalf("expected pinned IP %s, got ips=%v err=%v", pinned, ips, err)
+	}
+	if elapsed > 1700*time.Millisecond {
+		t.Fatalf("expected fast failover (~1.1s < 1.7s) to pinned IP, took %v", elapsed)
 	}
 }

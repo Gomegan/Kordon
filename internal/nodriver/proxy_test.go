@@ -398,3 +398,69 @@ func TestNoDriverTLSAlertEscalatesIPCIDRExcludeAndFastStop(t *testing.T) {
 		t.Fatalf("expected escalated host mode %v, got %v", modeOOBSplit, prx2.getHostMode(fakeHost))
 	}
 }
+
+func TestProxyStopUnblocksHangingPlainHTTP(t *testing.T) {
+	upLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen hanging upstream: %v", err)
+	}
+	defer upLn.Close()
+
+	reqReceived := make(chan struct{}, 1)
+	stopUp := make(chan struct{})
+	defer close(stopUp)
+	go func() {
+		c, err := upLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 512)
+		if n, _ := c.Read(buf); n > 0 {
+			reqReceived <- struct{}{}
+		}
+		// Hold connection open silently until test ends so io.Copy(client, up) stays blocked.
+		<-stopUp
+	}()
+
+	prx := NewProxy()
+	pAddr, err := prx.Start("127.0.0.1:0", nil)
+	if err != nil {
+		t.Fatalf("start proxy: %v", err)
+	}
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		conn, err := net.DialTimeout("tcp4", pAddr, 2*time.Second)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "GET http://"+upLn.Addr().String()+"/hang HTTP/1.1\r\nHost: "+upLn.Addr().String()+"\r\nConnection: close\r\n\r\n")
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	select {
+	case <-reqReceived:
+	case <-time.After(3 * time.Second):
+		prx.Stop()
+		t.Fatalf("hanging upstream did not receive proxied HTTP request")
+	}
+
+	stopStart := time.Now()
+	stopped := make(chan struct{})
+	go func() {
+		prx.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		if elapsed := time.Since(stopStart); elapsed > 2*time.Second {
+			t.Fatalf("Proxy.Stop() took too long on hanging plain HTTP: %v", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Proxy.Stop() hung on plain HTTP upstream blocked in io.Copy")
+	}
+	<-reqDone
+}

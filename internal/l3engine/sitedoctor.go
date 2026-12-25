@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"kordon/internal/dns"
+	"kordon/internal/netif"
 )
 
 // SiteDiagnosis is the structured result of Kordon's 1-Click Site Doctor probe.
@@ -19,8 +20,9 @@ type SiteDiagnosis struct {
 	ResolvedIP     string `json:"resolved_ip,omitempty"`
 	SystemIP       string `json:"system_ip,omitempty"`
 	DNSPoisoned    bool   `json:"dns_poisoned,omitempty"`
+	NRPTConflict   string `json:"nrpt_conflict,omitempty"`
 	DNSSource      string `json:"dns_source,omitempty"`
-	Verdict        string `json:"verdict"` // "OK", "STALL_16KB", "TLS_DPI_BLOCK", "GEO_BLOCK", "IP_BLACKHOLE", "DNS_FAIL"
+	Verdict        string `json:"verdict"` // "OK", "STALL_16KB", "TLS_DPI_BLOCK", "GEO_BLOCK", "IP_BLACKHOLE", "DNS_FAIL", "DNS_NRPT_CONFLICT"
 	Summary        string `json:"summary"`
 	Recommendation string `json:"recommendation"`
 	SuggestedAct   string `json:"suggested_action"` // "none", "add_custom", "add_exclude", "add_quic_drop", "resynthesize", "proxy_needed"
@@ -111,8 +113,12 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 	}
 	diag.InQUICDrop = isHostInDomainList(host, EffectiveQUICDropDomains(prof))
 
-	// Stage 1: DoH DNS Resolution (+ lightweight System DNS comparison for poisoning detection)
-	dnsRes, err := resolver.Resolve(ctx, host, false)
+	if nrpt := detectNRPTConflictFn(host); nrpt != nil {
+		diag.NRPTConflict = formatNRPTConflict(nrpt)
+	}
+
+	// Stage 1: DoH DNS Resolution (+ lightweight System DNS comparison for poisoning / NRPT detection)
+	dnsRes, err := resolveSiteDiagFn(ctx, resolver, host, false)
 	if err != nil || len(dnsRes.IPs) == 0 {
 		diag.Verdict = "DNS_FAIL"
 		diag.Error = fmt.Sprintf("%v", err)
@@ -127,7 +133,17 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 	diag.DNSSource = dnsRes.Source
 
 	sysCtx, sysCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	if sysRes, serr := resolver.Resolve(sysCtx, host, true); serr == nil && len(sysRes.IPs) > 0 {
+	sysRes, sysErr := resolveSiteDiagFn(sysCtx, resolver, host, true)
+	sysCancel()
+	if diag.NRPTConflict != "" && sysErr != nil {
+		diag.Verdict = "DNS_NRPT_CONFLICT"
+		diag.Error = sysErr.Error()
+		diag.Summary = fmt.Sprintf("Стороннее правило Windows NRPT (%s) перехватывает %s мимо Kordon и не отвечает", diag.NRPTConflict, host)
+		diag.Recommendation = "Отключите DNS-перехват в сторонней утилите (например, AI Unlocker / AG Unlocker) или удалите конфликтующее правило в Windows NRPT (Get-DnsClientNrptRule)."
+		diag.SuggestedAct = "none"
+		return diag
+	}
+	if sysErr == nil && sysRes != nil && len(sysRes.IPs) > 0 {
 		sysIP := sysRes.IPs[0]
 		diag.SystemIP = sysIP.String()
 		if !dohIP.IsLoopback() && !dohIP.IsPrivate() && !dohIP.IsUnspecified() &&
@@ -135,14 +151,17 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 			diag.DNSPoisoned = true
 		}
 	}
-	sysCancel()
 
 	totalStart := time.Now()
 
 	// Stage 2: Raw TCP Connect with its own fresh timeout (distinguishes IP Blackhole from DPI/SNI block!)
+	var boundIfIdx uint32
+	if resolver != nil {
+		boundIfIdx = resolver.BoundIfIndex()
+	}
 	tcpStart := time.Now()
 	tcpCtx, tcpCancel := context.WithTimeout(ctx, 3*time.Second)
-	rawConn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(tcpCtx, "tcp", net.JoinHostPort(ip, "443"))
+	rawConn, err := (&net.Dialer{Timeout: 3 * time.Second, Control: netif.ControlBindPublicDial(boundIfIdx)}).DialContext(tcpCtx, "tcp", net.JoinHostPort(ip, "443"))
 	tcpCancel()
 	if err != nil {
 		diag.Verdict = "IP_BLACKHOLE"
@@ -265,5 +284,12 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 		diag.Recommendation = "Сетевых блокировок не обнаружено (QUIC для домена уже переведён на TCP). Проверьте, не включён ли сторонний Secure DNS."
 		diag.SuggestedAct = "none"
 	}
+	if diag.NRPTConflict != "" {
+		diag.Recommendation += fmt.Sprintf(" Внимание: домен сейчас перенаправляется сторонним правилом Windows NRPT (%s) в обход DNS Kordon.", diag.NRPTConflict)
+	}
 	return diag
+}
+
+var resolveSiteDiagFn = func(ctx context.Context, resolver *dns.Resolver, host string, useSystemOnly bool) (*dns.ResolveResult, error) {
+	return resolver.Resolve(ctx, host, useSystemOnly)
 }

@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -19,12 +23,17 @@ const (
 	internetOptionSettingsChanged = 39
 	internetOptionRefresh         = 37
 
+	proxyMoveFileReplaceExisting = 0x1
+	proxyMoveFileWriteThrough    = 0x8
+
 	defaultProxyOverride = "localhost;127.*;10.*;172.16.*;192.168.*;*.ru;*.su;*.xn--p1ai;vk.com;*.vk.com;*.userapi.com;*.yandex.net;*.yastatic.net;gosuslugi.ru;*.gosuslugi.ru;steampowered.com;*.steampowered.com;steamcontent.com;*.steamcontent.com;epicgames.com;*.epicgames.com;riotgames.com;*.riotgames.com;riotgames.net;*.riotgames.net;playvalorant.com;*.playvalorant.com;faceit.com;*.faceit.com;github.com;*.github.com;githubusercontent.com;*.githubusercontent.com;<local>"
 )
 
 var (
 	modWininet             = syscall.NewLazyDLL("wininet.dll")
 	procInternetSetOptionW = modWininet.NewProc("InternetSetOptionW")
+	modKernel32Proxy       = syscall.NewLazyDLL("kernel32.dll")
+	procMoveFileExWProxy   = modKernel32Proxy.NewProc("MoveFileExW")
 )
 
 // ProxyBackup records the user's pre-Kordon Windows WinINET system proxy settings on disk
@@ -88,6 +97,56 @@ func EnableSystemProxy(proxyAddr, backupPath string) (*ProxyBackup, error) {
 	return backup, nil
 }
 
+// isDeadLoopbackProxyServer returns true when proxyServer points exclusively to loopback
+// host:port endpoint(s) and none of them accept TCP connections within 150ms.
+// Non-loopback (e.g. corporate) proxies always return false.
+func isDeadLoopbackProxyServer(proxyServer string) bool {
+	raw := strings.TrimSpace(proxyServer)
+	if raw == "" {
+		return false
+	}
+	var endpoints []string
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if eq := strings.IndexByte(part, '='); eq >= 0 {
+			part = strings.TrimSpace(part[eq+1:])
+		}
+		if part != "" {
+			endpoints = append(endpoints, part)
+		}
+	}
+	if len(endpoints) == 0 {
+		return false
+	}
+	sawLoopback := false
+	for _, ep := range endpoints {
+		host, port, err := net.SplitHostPort(ep)
+		if err != nil || port == "" {
+			return false
+		}
+		hl := strings.ToLower(strings.TrimSpace(host))
+		isLoop := hl == "localhost"
+		if !isLoop {
+			if ip := net.ParseIP(hl); ip != nil && ip.IsLoopback() {
+				isLoop = true
+			}
+		}
+		if !isLoop {
+			return false
+		}
+		sawLoopback = true
+		conn, derr := net.DialTimeout("tcp", net.JoinHostPort(hl, port), 150*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			return false
+		}
+	}
+	return sawLoopback
+}
+
 // Restore reverts Windows WinINET proxy settings back to their pre-Kordon state and deletes backupPath.
 func (b *ProxyBackup) Restore() {
 	if b == nil {
@@ -96,15 +155,21 @@ func (b *ProxyBackup) Restore() {
 	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsKey, registry.SET_VALUE)
 	if err == nil {
 		defer k.Close()
-		if b.HasEnable {
-			_ = k.SetDWordValue("ProxyEnable", b.PrevEnable)
-		} else {
+		if b.HasEnable && b.PrevEnable == 1 && b.HasServer && isDeadLoopbackProxyServer(b.PrevServer) {
+			log.Printf("[nodriver] прежний локальный прокси %s уже не отвечает — отключаем WinINET-прокси вместо восстановления мёртвого порта", b.PrevServer)
 			_ = k.SetDWordValue("ProxyEnable", 0)
-		}
-		if b.HasServer {
-			_ = k.SetStringValue("ProxyServer", b.PrevServer)
-		} else {
 			_ = k.DeleteValue("ProxyServer")
+		} else {
+			if b.HasEnable {
+				_ = k.SetDWordValue("ProxyEnable", b.PrevEnable)
+			} else {
+				_ = k.SetDWordValue("ProxyEnable", 0)
+			}
+			if b.HasServer {
+				_ = k.SetStringValue("ProxyServer", b.PrevServer)
+			} else {
+				_ = k.DeleteValue("ProxyServer")
+			}
 		}
 		if b.HasOverride {
 			_ = k.SetStringValue("ProxyOverride", b.PrevOverride)
@@ -143,18 +208,59 @@ func notifyWinInetProxyChanged() {
 }
 
 func saveProxyBackup(path string, b *ProxyBackup) error {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	raw, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "kordon-proxy-backup-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if procMoveFileExWProxy.Find() == nil {
+		srcPtr, errSrc := syscall.UTF16PtrFromString(tmp)
+		dstPtr, errDst := syscall.UTF16PtrFromString(path)
+		if errSrc == nil && errDst == nil {
+			if r1, _, callErr := procMoveFileExWProxy.Call(
+				uintptr(unsafe.Pointer(srcPtr)),
+				uintptr(unsafe.Pointer(dstPtr)),
+				proxyMoveFileReplaceExisting|proxyMoveFileWriteThrough,
+			); r1 != 0 {
+				cleanup = false
+				return nil
+			} else {
+				return callErr
+			}
+		}
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func loadProxyBackup(path string) (*ProxyBackup, error) {

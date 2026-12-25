@@ -218,8 +218,8 @@ type vpnSpec struct {
 }
 
 var knownVPNSpecs = []vpnSpec{
-	{exe: "ambi.exe", name: "Ambi VPN"},
-	{exe: "rf-vpn-runner.exe", name: "Ambi VPN"},
+	{exe: "ambi.exe", name: "Ambi VPN", services: []string{"AmbiService"}},
+	{exe: "rf-vpn-runner.exe", name: "Ambi VPN", services: []string{"AmbiService"}},
 	{exe: "sing-box.exe", name: "sing-box TUN"},
 	{exe: "xray.exe", name: "Xray VPN"},
 	{exe: "v2rayn.exe", name: "v2rayN"},

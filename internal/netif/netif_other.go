@@ -27,6 +27,12 @@ var virtualIfaceKeywords = []string{
 	"hyper-v",
 	"docker",
 	"loopback",
+	"vmware",
+	"vmnet",
+	"virtualbox",
+	"vbox",
+	"bluetooth",
+	"npcap",
 }
 
 // IsVirtualOrVPNInterface reports whether an adapter name matches common virtual, VPN, TUN/TAP, or container interfaces.

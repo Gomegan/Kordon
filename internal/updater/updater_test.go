@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -273,6 +274,8 @@ func TestParallelRangeDownloadCancelNeverRenamesTruncatedFile(t *testing.T) {
 	}()
 
 	payload := bytes.Repeat([]byte{0x42}, 256*1024)
+	pSum := sha256.Sum256(payload)
+	payloadHash := hex.EncodeToString(pSum[:])
 	ctx, cancel := context.WithCancel(context.Background())
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +303,7 @@ func TestParallelRangeDownloadCancelNeverRenamesTruncatedFile(t *testing.T) {
 	defer srv.Close()
 
 	dest := filepath.Join(t.TempDir(), "Kordon-cancel.exe")
-	err := DownloadAndVerify(ctx, &UpdateInfo{DownloadURL: srv.URL + "/asset.exe"}, dest)
+	err := DownloadAndVerify(ctx, &UpdateInfo{DownloadURL: srv.URL + "/asset.exe", SHA256: payloadHash}, dest)
 	if err == nil {
 		t.Fatalf("expected error on canceled parallel download")
 	}
@@ -309,6 +312,51 @@ func TestParallelRangeDownloadCancelNeverRenamesTruncatedFile(t *testing.T) {
 	}
 	if _, serr := os.Stat(dest + ".part"); serr == nil {
 		t.Fatalf("canceled parallel download must clean up .part file")
+	}
+}
+
+func TestUpdaterFailClosedWithoutValidSHA256(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/latest":
+			_ = json.NewEncoder(w).Encode(githubRelease{
+				TagName: "v9.9.9",
+				HTMLURL: srv.URL + "/release",
+				Assets: []githubAsset{
+					{Name: "Kordon.exe", BrowserDownloadURL: srv.URL + "/Kordon.exe"},
+					{Name: "SHA256SUMS.txt", BrowserDownloadURL: srv.URL + "/SHA256SUMS.txt"},
+				},
+			})
+		case "/SHA256SUMS.txt":
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+		case "/Kordon.exe":
+			_, _ = w.Write([]byte("mock-binary"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Failed SHA256SUMS.txt fetch must fail closed instead of returning empty SHA-256.
+	if info, err := checkLatestFromURL(context.Background(), srv.URL+"/latest"); err == nil {
+		t.Fatalf("expected error when SHA256SUMS.txt returns 503, got info=%+v", info)
+	}
+
+	// 2. DownloadAndVerify must refuse empty or malformed SHA-256 without creating dest.
+	dir := t.TempDir()
+	for _, badSHA := range []string{"", "not-a-hash", "1234"} {
+		dest := filepath.Join(dir, "refused.exe")
+		err := DownloadAndVerify(context.Background(), &UpdateInfo{
+			DownloadURL: srv.URL + "/Kordon.exe",
+			SHA256:      badSHA,
+		}, dest)
+		if !errors.Is(err, errSHA256Missing) {
+			t.Fatalf("SHA256=%q expected errSHA256Missing, got %v", badSHA, err)
+		}
+		if _, serr := os.Stat(dest); serr == nil {
+			t.Fatalf("destination file must not exist when SHA-256 is invalid (%q)", badSHA)
+		}
 	}
 }
 

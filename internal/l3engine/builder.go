@@ -856,6 +856,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 			"--filter-tcp=443",
 			"--hostlist-domains=googlevideo.com,c.youtube.com",
 			"--hostlist-exclude-domains=redirector.googlevideo.com",
+			"--import=i",
 			"--payload=all",
 		)
 		if enableBrain {
@@ -915,6 +916,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 				"--name=Pinned_"+sid,
 				"--filter-tcp=80,443,2053,2083,2087,2096,8443",
 				"--hostlist-domains="+strings.Join(hosts, ","),
+				"--import=i",
 			)
 			if sid != "direct_none" {
 				spec := FindStrategy(sid)
@@ -941,6 +943,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		args = append(args,
 			"--name=DiscordVoiceUDP",
 			"--filter-udp=19294-19344,50000-50100",
+			"--import=i",
 		)
 		if p.DiscordVoiceMode == "boost" {
 			args = append(args,
@@ -972,6 +975,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		"--name=DiscordTCPAndPhotos",
 		"--filter-tcp=443,2053,2083,2087,2096,8443",
 		"--hostlist-domains=discord.com,discord.gg,discordapp.com,discordapp.net,discord.media,discord.co,discordcdn.com,discordstatus.com,discord-attachments-uploads-prd.storage.googleapis.com,attachments.discordapp.net",
+		"--import=i",
 	)
 	args = appendClassChain(args, "discord", p.DiscordStrategy, p.FallbackStrategies[ClassDiscord], false, false, enableBrain)
 	args = append(args, "--new")
@@ -981,6 +985,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		"--name=YouTubeTCP",
 		"--filter-tcp=443",
 		"--hostlist="+filepath.Join(listsDir, "list-google.txt"),
+		"--import=i",
 	)
 	args = appendClassChain(args, "youtube", p.YouTubeStrategy, p.FallbackStrategies[ClassYouTube], true, false, enableBrain)
 	args = append(args, "--new")
@@ -1018,6 +1023,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		"--name=MetaAndAIQUICFallback",
 		"--filter-udp=443",
 		"--hostlist-domains="+quicDropDomains,
+		"--import=i",
 		"--payload=quic_initial",
 		"--lua-desync=drop",
 		"--new",

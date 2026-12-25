@@ -47,6 +47,12 @@ var virtualIfaceKeywords = []string{
 	"hyper-v",
 	"docker",
 	"loopback",
+	"vmware",
+	"vmnet",
+	"virtualbox",
+	"vbox",
+	"bluetooth",
+	"npcap",
 }
 
 // IsVirtualOrVPNInterface reports whether an adapter name matches common virtual, VPN, TUN/TAP, or container interfaces.
@@ -75,6 +81,7 @@ func DetectPhysicalInterface() (ifIdx uint32, alias string) {
 func detectViaForwardTable() (uint32, string) {
 	size := uint32(4096)
 	var buf []byte
+	ok := false
 	for attempt := 0; attempt < 4; attempt++ {
 		buf = make([]byte, size)
 		r1, _, _ := procGetIpForwardTable.Call(
@@ -83,6 +90,7 @@ func detectViaForwardTable() (uint32, string) {
 			0, // bOrder = FALSE
 		)
 		if r1 == 0 {
+			ok = true
 			break
 		}
 		if r1 == errorInsufficientBuf && size > 0 && size <= 4*1024*1024 {
@@ -90,7 +98,7 @@ func detectViaForwardTable() (uint32, string) {
 		}
 		return 0, ""
 	}
-	if len(buf) < 4 {
+	if !ok || len(buf) < 4 {
 		return 0, ""
 	}
 	numEntries := int(binary.LittleEndian.Uint32(buf[0:4]))

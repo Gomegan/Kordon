@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -734,12 +735,11 @@ func TestDiscordProbeDedupeAndConcurrencyCap(t *testing.T) {
 	m := &ecmpManager{
 		pending:        make(map[FlowTuple]*pendingFlow),
 		probingDiscord: make(map[ecmpServerKey]bool),
+		pendingWaiters: make(map[ecmpServerKey][]FlowTuple),
 		stopCh:         make(chan struct{}),
 	}
-	// Close stopCh so spawned runInitialProbe exits rapidly after cleanup
 	close(m.stopCh)
 
-	// Hold slot lock with fake in-flight servers to test dedupe + maxConcurrentDiscordProbes deterministically
 	m.stopped = false
 	m.mu.Lock()
 	srv1 := ecmpServerKey{DstIP: "198.51.100.1", DstPort: 19301}
@@ -747,8 +747,22 @@ func TestDiscordProbeDedupeAndConcurrencyCap(t *testing.T) {
 	m.activeDiscordProbes = 1
 	m.mu.Unlock()
 
-	if m.StartProbeAndBind(FlowTuple{SrcPort: 50001, DstIP: srv1.DstIP, DstPort: srv1.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
-		t.Fatalf("expected duplicate in-flight probe for same Discord server to be rejected")
+	// Sibling sockets targeting srv1 queue as waiters (no 2nd probe spawned!) up to maxDiscordWaitersPerServer.
+	for i := 0; i < maxDiscordWaitersPerServer; i++ {
+		if !m.StartProbeAndBind(FlowTuple{SrcPort: uint16(50001 + i), DstIP: srv1.DstIP, DstPort: srv1.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
+			t.Fatalf("expected waiter #%d for in-flight Discord server to be queued", i+1)
+		}
+	}
+	m.mu.Lock()
+	if m.activeDiscordProbes != 1 {
+		m.mu.Unlock()
+		t.Fatalf("expected activeDiscordProbes to stay 1 (zero duplicate probe), got %d", m.activeDiscordProbes)
+	}
+	m.mu.Unlock()
+
+	// Exceeding maxDiscordWaitersPerServer must be rejected cleanly.
+	if m.StartProbeAndBind(FlowTuple{SrcPort: uint16(50001 + maxDiscordWaitersPerServer), DstIP: srv1.DstIP, DstPort: srv1.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
+		t.Fatalf("expected waiter beyond maxDiscordWaitersPerServer=%d to be rejected", maxDiscordWaitersPerServer)
 	}
 
 	m.mu.Lock()
@@ -756,7 +770,198 @@ func TestDiscordProbeDedupeAndConcurrencyCap(t *testing.T) {
 	m.mu.Unlock()
 
 	srv2 := ecmpServerKey{DstIP: "198.51.100.2", DstPort: 19302}
-	if m.StartProbeAndBind(FlowTuple{SrcPort: 50002, DstIP: srv2.DstIP, DstPort: srv2.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
+	if m.StartProbeAndBind(FlowTuple{SrcPort: 50099, DstIP: srv2.DstIP, DstPort: srv2.DstPort}, "discord.exe", []byte{1, 2, 3}, wdAddress{}, nil) {
 		t.Fatalf("expected probe beyond maxConcurrentDiscordProbes=%d to be rejected", maxConcurrentDiscordProbes)
+	}
+}
+
+func TestDiscordECMPWaitersAssignDistinctCleanPortsAndNoPendingGap(t *testing.T) {
+	srv := ecmpServerKey{DstIP: "127.0.0.1", DstPort: 19311}
+	flow1 := FlowTuple{SrcPort: 58580, DstIP: srv.DstIP, DstPort: srv.DstPort}
+	flow2 := FlowTuple{SrcPort: 58581, DstIP: srv.DstIP, DstPort: srv.DstPort}
+
+	makeCand := func(t *testing.T) (*net.UDPConn, uint16) {
+		t.Helper()
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		return c, uint16(c.LocalAddr().(*net.UDPAddr).Port)
+	}
+	c1, p1 := makeCand(t)
+	c2, p2 := makeCand(t)
+	c3, p3 := makeCand(t)
+
+	m := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	// Simulate an active static inbound handle without opening WinDivert; clear before Stop().
+	m.inMu.Lock()
+	m.inHandle = 1
+	m.inMu.Unlock()
+	defer func() {
+		m.inMu.Lock()
+		m.inHandle = 0
+		m.inMu.Unlock()
+		m.Stop()
+	}()
+
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var probeCalls int
+	var probeMu sync.Mutex
+	m.probeServerHook = func(gotSrv ecmpServerKey) ([]probeResult, int) {
+		probeMu.Lock()
+		probeCalls++
+		probeMu.Unlock()
+		close(probeStarted)
+		<-releaseProbe
+		return []probeResult{
+			{cand: &probeCandidate{port: p1, conn: c1}, replies: 3, avgMs: 22, scoreMs: 22},
+			{cand: &probeCandidate{port: p2, conn: c2}, replies: 3, avgMs: 25, scoreMs: 25},
+			{cand: &probeCandidate{port: p3, conn: c3}, replies: 3, avgMs: 27, scoreMs: 27},
+		}, 12
+	}
+
+	var sentMu sync.Mutex
+	var flushed []uint16
+	recordSend := func(pkt []byte, addr wdAddress, isGame bool, fakeRepeats int) {
+		if len(pkt) >= 22 {
+			sp := binary.BigEndian.Uint16(pkt[20:22])
+			sentMu.Lock()
+			flushed = append(flushed, sp)
+			sentMu.Unlock()
+		}
+	}
+	makeDummyIPv4UDP := func(sp uint16) []byte {
+		pkt := make([]byte, 28)
+		pkt[0] = 0x45
+		pkt[9] = 17
+		binary.BigEndian.PutUint16(pkt[20:22], sp)
+		binary.BigEndian.PutUint16(pkt[22:24], srv.DstPort)
+		return pkt
+	}
+
+	if !m.StartProbeAndBind(flow1, "discord_media.exe", makeDummyIPv4UDP(flow1.SrcPort), wdAddress{}, recordSend) {
+		t.Fatalf("flow1 StartProbeAndBind returned false")
+	}
+	<-probeStarted
+	if !m.StartProbeAndBind(flow2, "discord_media.exe", makeDummyIPv4UDP(flow2.SrcPort), wdAddress{}, recordSend) {
+		t.Fatalf("flow2 waiter StartProbeAndBind returned false")
+	}
+	// Extra packet buffered during in-flight probe must stay buffered cleanly in pending until promotion.
+	if !m.BufferIfPending(flow2, makeDummyIPv4UDP(flow2.SrcPort), wdAddress{}) {
+		t.Fatalf("expected second packet for waiter flow2 to buffer while pending")
+	}
+
+	close(releaseProbe)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		e1 := m.LookupOutbound(flow1)
+		e2 := m.LookupOutbound(flow2)
+		if e1 != nil && e2 != nil {
+			if e1.mappedPort == e2.mappedPort {
+				t.Fatalf("flow1 and flow2 received identical mapped port %d", e1.mappedPort)
+			}
+			probeMu.Lock()
+			calls := probeCalls
+			probeMu.Unlock()
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 probe call for sibling sockets, got %d", calls)
+			}
+			sentMu.Lock()
+			gotCount := len(flushed)
+			sentMu.Unlock()
+			if gotCount != 3 {
+				t.Fatalf("expected 3 flushed packets (1 for flow1 + 2 for flow2), got %d (%v)", gotCount, flushed)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for both flow1 and flow2 ECMP mappings (e1=%v e2=%v)", m.LookupOutbound(flow1) != nil, m.LookupOutbound(flow2) != nil)
+}
+
+func TestECMPInboundLoopExitClearsHandle(t *testing.T) {
+	m := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	defer m.Stop()
+
+	done := make(chan struct{})
+	m.inMu.Lock()
+	m.inHandle = syscall.Handle(99)
+	m.inDone = done
+	m.inMu.Unlock()
+	m.api = nil
+	m.wg.Add(1)
+
+	go m.runInboundLoop(syscall.Handle(99), done)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for runInboundLoop to exit with nil api")
+	}
+
+	if m.Available() {
+		t.Fatalf("expected Available() == false after runInboundLoop exit")
+	}
+	m.inMu.Lock()
+	gotHandle := m.inHandle
+	m.inMu.Unlock()
+	if gotHandle != syscall.InvalidHandle {
+		t.Fatalf("expected inHandle == InvalidHandle (%d), got %d", syscall.InvalidHandle, gotHandle)
+	}
+}
+
+func TestOpenWinDivertWithRetryRecoversFromDisabledAndTransient(t *testing.T) {
+	// 1. ERROR_SERVICE_DISABLED (1058) calls repairDisabledFn once and succeeds on attempt 2.
+	attempts1 := 0
+	repairs1 := 0
+	sleeps1 := 0
+	h1, err1 := openWinDivertWithRetry(
+		func() (syscall.Handle, error) {
+			attempts1++
+			if attempts1 == 1 {
+				return syscall.InvalidHandle, syscall.Errno(1058)
+			}
+			return syscall.Handle(7), nil
+		},
+		func() { repairs1++ },
+		func(time.Duration) { sleeps1++ },
+	)
+	if err1 != nil || h1 != 7 || attempts1 != 2 || repairs1 != 1 || sleeps1 != 1 {
+		t.Fatalf("case 1058 failed: h=%d err=%v attempts=%d repairs=%d sleeps=%d", h1, err1, attempts1, repairs1, sleeps1)
+	}
+
+	// 2. ERROR_SERVICE_MARKED_FOR_DELETE (1072) retries up to attempt 3 without repairDisabledFn.
+	attempts2 := 0
+	repairs2 := 0
+	h2, err2 := openWinDivertWithRetry(
+		func() (syscall.Handle, error) {
+			attempts2++
+			if attempts2 < 3 {
+				return syscall.InvalidHandle, syscall.Errno(1072)
+			}
+			return syscall.Handle(11), nil
+		},
+		func() { repairs2++ },
+		func(time.Duration) {},
+	)
+	if err2 != nil || h2 != 11 || attempts2 != 3 || repairs2 != 0 {
+		t.Fatalf("case 1072 failed: h=%d err=%v attempts=%d repairs=%d", h2, err2, attempts2, repairs2)
+	}
+
+	// 3. Non-retryable ERROR_INVALID_PARAMETER (87) fails immediately on attempt 1.
+	attempts3 := 0
+	repairs3 := 0
+	_, err3 := openWinDivertWithRetry(
+		func() (syscall.Handle, error) {
+			attempts3++
+			return syscall.InvalidHandle, syscall.Errno(87)
+		},
+		func() { repairs3++ },
+		func(time.Duration) {},
+	)
+	if err3 == nil || attempts3 != 1 || repairs3 != 0 {
+		t.Fatalf("case 87 failed: err=%v attempts=%d repairs=%d", err3, attempts3, repairs3)
 	}
 }
