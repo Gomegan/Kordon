@@ -728,6 +728,46 @@ func (r *Resolver) resolveDoHAOnly(ctx context.Context, host string, upstreams [
 	return r.resolveDoHCore(ctx, host, upstreams, false)
 }
 
+// ResolveDoHOnlyIPv4 queries configured DoH upstreams directly (strictly skipping system DNS
+// and rejecting loopback, private, link-local, unspecified, or sinkholed IPs) so local loopback
+// relays can never self-loop.
+func (r *Resolver) ResolveDoHOnlyIPv4(ctx context.Context, host string) ([]net.IP, error) {
+	if r == nil {
+		return nil, errors.New("nil resolver")
+	}
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if norm == "" {
+		return nil, errors.New("empty hostname")
+	}
+	res, err := r.resolveDoHAOnly(ctx, norm, r.upstreamsForHost(norm))
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || len(res.IPs) == 0 {
+		return nil, fmt.Errorf("no DoH IPv4 records for %s", norm)
+	}
+	seen := make(map[string]struct{}, len(res.IPs))
+	out := make([]net.IP, 0, len(res.IPs))
+	for _, ip := range res.IPs {
+		v4 := ip.To4()
+		if v4 == nil || isSinkholedOrInvalidPublicIP(v4) {
+			continue
+		}
+		key := v4.String()
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cp := make(net.IP, len(v4))
+		copy(cp, v4)
+		out = append(out, cp)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no public IPv4 records from DoH for %s", norm)
+	}
+	return out, nil
+}
+
 func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []dohUpstream, fetchHTTPS bool) (*ResolveResult, error) {
 	if len(upstreams) == 0 {
 		return nil, errors.New("no doh upstreams configured")

@@ -173,6 +173,60 @@ func TestLocalServerDNSCacheAndAIFlush(t *testing.T) {
 	}
 }
 
+func TestLocalServerTCPBoostInterceptAndToggle(t *testing.T) {
+	const boostHost = "discord-attachments-uploads-prd.storage.googleapis.com"
+	srv := NewLocalServer("127.0.0.1:0", NewResolver())
+	ready := true
+	srv.TCPBoostReady = func() bool { return ready }
+	srv.SetTCPBoost("127.10.44.3", []string{boostHost})
+
+	// TypeA must return 127.10.44.3 with TTL 30.
+	qA, err := encodeDNSQuery(boostHost, TypeA)
+	if err != nil {
+		t.Fatalf("encode TypeA: %v", err)
+	}
+	qA[0], qA[1] = 0x12, 0x34
+	respA, ok := srv.resolveWireQuery(context.Background(), qA)
+	if !ok || len(respA) < 12 {
+		t.Fatalf("expected TypeA response for TCPBoost host")
+	}
+	ips, ttl, perr := decodeDNSResponse(respA)
+	if perr != nil || len(ips) != 1 || ips[0].String() != "127.10.44.3" || ttl != 30 {
+		t.Fatalf("unexpected TCPBoost A answer: ips=%v ttl=%d err=%v", ips, ttl, perr)
+	}
+
+	// TypeAAAA and TypeHTTPS must return clean empty NOERROR.
+	for _, qt := range []uint16{TypeAAAA, TypeHTTPS} {
+		q, qerr := encodeDNSQuery(boostHost, qt)
+		if qerr != nil {
+			t.Fatalf("encode qtype %d: %v", qt, qerr)
+		}
+		resp, rok := srv.resolveWireQuery(context.Background(), q)
+		if !rok || len(resp) < 12 {
+			t.Fatalf("expected empty NOERROR for qtype %d", qt)
+		}
+		if rcode := resp[3] & 0x0F; rcode != 0 {
+			t.Fatalf("qtype %d: expected rcode 0, got %d", qt, rcode)
+		}
+		if anCount := binary.BigEndian.Uint16(resp[6:8]); anCount != 0 {
+			t.Fatalf("qtype %d: expected 0 answers, got %d", qt, anCount)
+		}
+	}
+
+	// Non-allowlisted hosts must not match.
+	for _, other := range []string{"discord.com", "storage.googleapis.com"} {
+		if ip, matched := srv.matchTCPBoost(other); matched || ip != nil {
+			t.Fatalf("expected non-allowlisted %q not to match TCPBoost, got (%v, %v)", other, ip, matched)
+		}
+	}
+
+	// Runtime toggle off must disable matching immediately.
+	ready = false
+	if ip, matched := srv.matchTCPBoost(boostHost); matched || ip != nil {
+		t.Fatalf("expected TCPBoostReady=false to disable matching, got (%v, %v)", ip, matched)
+	}
+}
+
 func TestTwitchManifestDomainAndEmptyNOERROR(t *testing.T) {
 	if !isTwitchManifestDomain("usher.ttvnw.net") || !isTwitchManifestDomain("gql.twitch.tv") {
 		t.Fatalf("expected usher.ttvnw.net and gql.twitch.tv to match")
@@ -1246,6 +1300,25 @@ func TestTelegramWebFallbackRescue(t *testing.T) {
 		"web.telegram.org",
 		"desktop.telegram.org",
 		"core.telegram.org",
+		"api.telegram.org",
+		"oauth.telegram.org",
+		"my.telegram.org",
+		"telegram.me",
+		"macos.telegram.org",
+		"td.telegram.org",
+		"telesco.pe",
+		"venus.web.telegram.org",
+		"venus-1.web.telegram.org",
+		"vesta.web.telegram.org",
+		"vesta-1.web.telegram.org",
+		"kws2.web.telegram.org",
+		"kws2-1.web.telegram.org",
+		"kws4.web.telegram.org",
+		"kws4-1.web.telegram.org",
+		"zws2.web.telegram.org",
+		"zws2-1.web.telegram.org",
+		"zws4.web.telegram.org",
+		"zws4-1.web.telegram.org",
 	}
 	for _, h := range shouldMatch {
 		if !isTelegramWebDomain(h) {
@@ -1254,9 +1327,12 @@ func TestTelegramWebFallbackRescue(t *testing.T) {
 	}
 	shouldNotMatch := []string{
 		"www.telegram.org",
-		"kws4.web.telegram.org",
-		"telegram.me",
-		"api.telegram.org",
+		"pluto.web.telegram.org",
+		"aurora.web.telegram.org",
+		"flora.web.telegram.org",
+		"kws1.web.telegram.org",
+		"kws5.web.telegram.org",
+		"cdn1.cdn-telegram.org",
 		"example.com",
 	}
 	for _, h := range shouldNotMatch {
@@ -1811,5 +1887,184 @@ func TestAISmartDoHFastFailoverToPinnedIP(t *testing.T) {
 	}
 	if elapsed > 1700*time.Millisecond {
 		t.Fatalf("expected fast failover (~1.1s < 1.7s) to pinned IP, took %v", elapsed)
+	}
+}
+
+func TestSpotifyDomainClassificationAndSafety(t *testing.T) {
+	mustMatch := []string{
+		"spotify.com",
+		"www.spotify.com",
+		"open.spotify.com",
+		"accounts.spotify.com",
+		"accounts.spotify.com.",
+		"login.accounts.spotify.com",
+		"login5.spotify.com",
+		"clienttoken.spotify.com",
+		"api.spotify.com",
+		"api-partner.spotify.com",
+		"spclient.wg.spotify.com",
+		"gew1-spclient.spotify.com",
+		"gue1-spclient.spotify.com",
+		"dealer.spotify.com",
+		"gew1-dealer.spotify.com",
+		"exp.wg.spotify.com",
+		"gew1-exp.spotify.com",
+		"auth-callback.spotify.com",
+		"challenge.spotify.com",
+		"encore.spotify.com",
+		"generic.wg.spotify.com",
+		"link.tospotify.com",
+	}
+	for _, host := range mustMatch {
+		if !isSpotifyUnlockDomain(host) {
+			t.Errorf("expected isSpotifyUnlockDomain(%q)=true", host)
+		}
+	}
+
+	mustNeverMatch := []string{
+		"ap-gew1.spotify.com",
+		"ap-gue1.spotify.com",
+		"ap.spotify.com",
+		"apresolve.spotify.com",
+		"i.scdn.co",
+		"mosaic.scdn.co",
+		"image-cdn-ak.spotifycdn.com",
+		"image-cdn-fa.spotifycdn.com",
+		"open.spotifycdn.com",
+		"audio-fa.scdn.co",
+		"audio-ak-spotify-com.akamaized.net",
+		"heads-fa.spotify.com",
+		"heads-ak-spotify-com.akamaized.net",
+		"example.com",
+		"evilspotify.com",
+	}
+	for _, host := range mustNeverMatch {
+		if isSpotifyUnlockDomain(host) {
+			t.Errorf("expected isSpotifyUnlockDomain(%q)=false (must stay direct!)", host)
+		}
+	}
+}
+
+func TestSpotifyFastPathPinAndTypeHTTPSSuppression(t *testing.T) {
+	const proxyIP = "2.27.169.10"
+	r := NewResolver()
+	var dohCalls atomic.Int32
+	r.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		dohCalls.Add(1)
+		return nil, context.DeadlineExceeded
+	})}
+	srv := NewLocalServer("127.0.0.1:0", r)
+	srv.SetSpotifyUnlock(true)
+
+	// isSpotifyDegraded lifecycle
+	if srv.isSpotifyDegraded() {
+		t.Fatalf("expected isSpotifyDegraded()=false before initial check")
+	}
+	srv.setActiveSpotify("", AIProviderStatus{Enabled: true, Checked: true, ProxyIP: ""})
+	if !srv.isSpotifyDegraded() {
+		t.Fatalf("expected isSpotifyDegraded()=true when checked with empty ProxyIP")
+	}
+	srv.SetSpotifyUnlock(false)
+	if srv.isSpotifyDegraded() {
+		t.Fatalf("expected isSpotifyDegraded()=false when spotifyUnlock disabled")
+	}
+	srv.SetSpotifyUnlock(true)
+
+	// Pin live proxy IP and verify <1ms RAM fast-path + TypeHTTPS/TypeAAAA NODATA suppression
+	srv.setActiveSpotify("https://dns.geodema.love/dns-query", AIProviderStatus{
+		Enabled:  true,
+		Checked:  true,
+		Provider: "geodema.love",
+		ProxyIP:  proxyIP,
+		PingMs:   180,
+	})
+	if srv.isSpotifyDegraded() {
+		t.Fatalf("expected isSpotifyDegraded()=false when pinned to live proxy IP")
+	}
+
+	for _, host := range []string{"accounts.spotify.com", "gew1-spclient.spotify.com"} {
+		qA, _ := encodeDNSQuery(host, TypeA)
+		qA[0], qA[1] = 0x11, 0x22
+		start := time.Now()
+		respA, okA := srv.resolveWireQuery(context.Background(), qA)
+		elapsed := time.Since(start)
+		if !okA {
+			t.Fatalf("%s TypeA failed", host)
+		}
+		ips, ttl, err := decodeDNSResponse(respA)
+		if err != nil || len(ips) != 1 || ips[0].String() != proxyIP || ttl != 120 {
+			t.Fatalf("%s TypeA expected %s ttl=120, got ips=%v ttl=%d err=%v", host, proxyIP, ips, ttl, err)
+		}
+		if elapsed > 50*time.Millisecond {
+			t.Fatalf("%s TypeA expected fast RAM pin, took %v", host, elapsed)
+		}
+
+		for _, qt := range []uint16{TypeHTTPS, TypeAAAA} {
+			q, _ := encodeDNSQuery(host, qt)
+			q[0], q[1] = 0x33, 0x44
+			resp, ok := srv.resolveWireQuery(context.Background(), q)
+			if !ok || len(resp) < 12 || resp[3]&0x0F != 0 || binary.BigEndian.Uint16(resp[6:8]) != 0 {
+				t.Fatalf("%s qtype=%d expected empty NOERROR, ok=%v len=%d", host, qt, ok, len(resp))
+			}
+		}
+	}
+	if dohCalls.Load() != 0 {
+		t.Fatalf("expected 0 DoH calls when pinned in RAM, got %d", dohCalls.Load())
+	}
+
+	// Direct Fastly & Spotify GCP IPs must be rejected without dialing
+	for _, directIP := range []string{"151.101.67.42", "146.75.119.42", "199.232.210.250", "35.186.224.24", "104.199.65.9"} {
+		_, _, reason, ok := srv.verifySpotifyProxyIP(context.Background(), net.ParseIP(directIP).To4())
+		if ok || !strings.Contains(reason, "Fastly/Spotify") {
+			t.Errorf("expected direct IP %s rejected as Fastly/Spotify, got ok=%v reason=%q", directIP, ok, reason)
+		}
+	}
+
+	// Probe HTTP status evaluation: 200 OK accepted, geo-redirect rejected, non-geo 302 accepted, 502 rejected
+	if reason, ok := evaluateSpotifyProbeResponse(http.StatusOK, "", proxyIP); !ok || reason != "" {
+		t.Errorf("expected 200 OK accepted, got ok=%v reason=%q", ok, reason)
+	}
+	if reason, ok := evaluateSpotifyProbeResponse(http.StatusMovedPermanently, "https://www.spotify.com/int/why-not-available/", proxyIP); ok || !strings.Contains(reason, "why-not-available") {
+		t.Errorf("expected 301 why-not-available rejected, got ok=%v reason=%q", ok, reason)
+	}
+	if reason, ok := evaluateSpotifyProbeResponse(http.StatusFound, "https://accounts.spotify.com/en/login?continue=https%3A%2F%2Fopen.spotify.com%2F", proxyIP); !ok {
+		t.Errorf("expected non-geo 302 accepted, got ok=%v reason=%q", ok, reason)
+	}
+	if _, ok := evaluateSpotifyProbeResponse(http.StatusBadGateway, "", proxyIP); ok {
+		t.Errorf("expected 502 rejected")
+	}
+
+	// End-to-end probeSpotifyUpstream iterates multiple A answers and skips geo-blocked IP to pick clean IP
+	qProbe := func(ip1, ip2 net.IP) []byte {
+		q, _ := encodeDNSQuery("accounts.spotify.com", TypeA)
+		var buf bytes.Buffer
+		hdr := append([]byte(nil), q[:12]...)
+		binary.BigEndian.PutUint16(hdr[2:4], 0x8180)
+		binary.BigEndian.PutUint16(hdr[6:8], 2)
+		buf.Write(hdr)
+		buf.Write(q[12:])
+		for _, ip := range []net.IP{ip1, ip2} {
+			buf.Write([]byte{0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x04})
+			buf.Write(ip.To4())
+		}
+		return buf.Bytes()
+	}
+	r.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		wire := qProbe(net.IPv4(151, 101, 67, 42), net.IPv4(2, 27, 169, 10))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/dns-message"}},
+			Body:       io.NopCloser(bytes.NewReader(wire)),
+		}, nil
+	})}
+	srv.probeSpotifyIPHook = func(ctx context.Context, ip net.IP) (string, int64, string, bool) {
+		if isDirectSpotifyOrFastlyIP(ip) {
+			return "", 0, "прямой Fastly/Spotify IP (не прокси)", false
+		}
+		return ip.String(), 210, "", true
+	}
+	gotIP, gotLat, gotReason, gotOK := srv.probeSpotifyUpstream(context.Background(), "https://dns.geodema.love/dns-query")
+	if !gotOK || gotIP != proxyIP || gotLat != 210 {
+		t.Fatalf("expected probeSpotifyUpstream to skip Fastly and pick %s, got ok=%v ip=%s lat=%d reason=%q", proxyIP, gotOK, gotIP, gotLat, gotReason)
 	}
 }

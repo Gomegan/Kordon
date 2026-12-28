@@ -26,6 +26,7 @@ import (
 	"kordon/internal/logbuf"
 	"kordon/internal/netif"
 	"kordon/internal/nodriver"
+	"kordon/internal/tcpboost"
 	"kordon/internal/tgbridge"
 	"kordon/internal/tray"
 	"kordon/internal/updater"
@@ -193,12 +194,14 @@ func main() {
 	var physIfIdx atomic.Uint32
 	var physAliasMu sync.RWMutex
 	physAlias := ""
+	tcpBoost := tcpboost.New(resolver)
 	setPhysNIC := func(idx uint32, alias string) {
 		physIfIdx.Store(idx)
 		physAliasMu.Lock()
 		physAlias = alias
 		physAliasMu.Unlock()
 		resolver.SetBoundIfIndex(idx)
+		tcpBoost.SetBoundIfIndex(idx)
 	}
 	getPhysAlias := func() string {
 		physAliasMu.RLock()
@@ -333,6 +336,7 @@ func main() {
 	var publishKordonMarker func()
 	pauseForAntiCheat := func(acName string) {
 		mgr.PauseForAntiCheat(acName)
+		l3engine.FlushWindowsDNS()
 		enableNoDriverFallback()
 		if publishKordonMarker != nil {
 			publishKordonMarker()
@@ -401,6 +405,7 @@ func main() {
 			}
 			stopWithCap(noDriverProxy.Stop, 500*time.Millisecond)
 			stopWithCap(tgBridge.Stop, 500*time.Millisecond)
+			stopWithCap(tcpBoost.Stop, 500*time.Millisecond)
 			if fastShutdown {
 				winMgr.Close()
 			} else {
@@ -458,6 +463,7 @@ func main() {
 		dnsSrv = dns.NewLocalServer("127.0.0.1:53", resolver)
 		dnsSrv.SetAIUnlock(initProf.AIUnlockEnabled)
 		dnsSrv.SetTwitchUnlock(initProf.TwitchUnlockEnabled)
+		dnsSrv.SetSpotifyUnlock(initProf.SpotifyUnlockEnabled())
 		dnsSrv.SetAntiDropECH(!initProf.DisableAntiDropECH)
 		dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(initProf))
 		dnsSrv.SetBlockedYTClusters(initProf.BlockedYTClusters)
@@ -479,6 +485,16 @@ func main() {
 			} else {
 				dnsServerListening.Store(true)
 				dnsIPv6Listening.Store(dr.IPv6OK)
+				if boundAddr, tbErr := tcpBoost.Start(tcpboost.DefaultListenAddr, tcpboost.DefaultHosts); tbErr != nil {
+					log.Printf("[tcpboost] предупреждение: не удалось запустить ускоритель загрузок Discord на %s (%v) — загрузки идут напрямую", tcpboost.DefaultListenAddr, tbErr)
+				} else {
+					log.Printf("[tcpboost] ускоритель загрузок Discord запущен на %s (TCP ECMP гонка %d портов для %s)", boundAddr, tcpboost.DefaultRaceCandidates, strings.Join(tcpboost.DefaultHosts, ", "))
+					dnsSrv.TCPBoostReady = func() bool {
+						st := mgr.Status()
+						return st.Running && !st.PausedAntiCheat && !dnsPausedForVPN.Load()
+					}
+					dnsSrv.SetTCPBoost(tcpboost.DefaultBindIP, tcpboost.DefaultHosts)
+				}
 				enableSystemDNS()
 				go dnsSrv.ProbeIPv6Health(ctx)
 			}
@@ -624,6 +640,9 @@ func main() {
 			if mgr.Profile().TwitchUnlockEnabled {
 				go dnsSrv.RefreshTwitchUpstreamPeriodic(ctx)
 			}
+			if mgr.Profile().SpotifyUnlockEnabled() {
+				go dnsSrv.RefreshSpotifyUpstreamPeriodic(ctx)
+			}
 		}
 	}
 
@@ -657,8 +676,10 @@ func main() {
 		LocalDNSFunc:     isLocalDNSOn,
 		AIStatusFunc:       dnsSrv.ActiveAIStatus,
 		TwitchStatusFunc:   dnsSrv.ActiveTwitchStatus,
+		SpotifyStatusFunc:  dnsSrv.ActiveSpotifyStatus,
 		IPv6GuardFunc:      dnsSrv.IPv6GuardActive,
 		NoDriverStatusFunc: noDriverProxy.Status,
+		TCPBoostStatusFunc: tcpBoost.Status,
 		CoexistStatusFunc: func() webui.CoexistStatus {
 			ambiMu.RLock()
 			cur := currentAmbi
@@ -709,6 +730,7 @@ func main() {
 			if dnsSrv != nil {
 				dnsSrv.SetAIUnlock(p.AIUnlockEnabled)
 				dnsSrv.SetTwitchUnlock(p.TwitchUnlockEnabled)
+				dnsSrv.SetSpotifyUnlock(p.SpotifyUnlockEnabled())
 				dnsSrv.SetAntiDropECH(!p.DisableAntiDropECH)
 				dnsSrv.SetQUICDropDomains(l3engine.EffectiveQUICDropDomains(p))
 				dnsSrv.SetBlockedYTClusters(p.BlockedYTClusters)
@@ -717,6 +739,9 @@ func main() {
 				}
 				if p.TwitchUnlockEnabled {
 					go dnsSrv.RefreshTwitchUpstream(ctx)
+				}
+				if p.SpotifyUnlockEnabled() {
+					go dnsSrv.RefreshSpotifyUpstream(ctx)
 				}
 			}
 			if sig := l3engine.DetectNetworkSignature(); sig.Key != "" {
@@ -834,6 +859,9 @@ func main() {
 		if prof.TwitchUnlockEnabled {
 			go dnsSrv.RefreshTwitchUpstream(ctx)
 		}
+		if prof.SpotifyUnlockEnabled() {
+			go dnsSrv.RefreshSpotifyUpstream(ctx)
+		}
 		go dnsSrv.RefreshTelegramWebFallback(ctx)
 	}
 	if startErr == nil {
@@ -864,6 +892,12 @@ func main() {
 						tst := dnsSrv.ActiveTwitchStatus()
 						if !tst.Checked || tst.ProxyIP == "" {
 							go dnsSrv.RefreshTwitchUpstream(ctx)
+						}
+					}
+					if p.SpotifyUnlockEnabled() {
+						sst := dnsSrv.ActiveSpotifyStatus()
+						if !sst.Checked || sst.ProxyIP == "" {
+							go dnsSrv.RefreshSpotifyUpstream(ctx)
 						}
 					}
 				}
@@ -899,6 +933,12 @@ func main() {
 						tst := dnsSrv.ActiveTwitchStatus()
 						if !tst.Checked || tst.ProxyIP == "" {
 							go dnsSrv.RefreshTwitchUpstream(ctx)
+						}
+					}
+					if p.SpotifyUnlockEnabled() {
+						sst := dnsSrv.ActiveSpotifyStatus()
+						if !sst.Checked || sst.ProxyIP == "" {
+							go dnsSrv.RefreshSpotifyUpstream(ctx)
 						}
 					}
 				}
@@ -1049,6 +1089,9 @@ func main() {
 			}
 			if curProf.TwitchUnlockEnabled {
 				go dnsSrv.RefreshTwitchUpstream(ctx)
+			}
+			if curProf.SpotifyUnlockEnabled() {
+				go dnsSrv.RefreshSpotifyUpstream(ctx)
 			}
 			go dnsSrv.RefreshTelegramWebFallback(ctx)
 		}

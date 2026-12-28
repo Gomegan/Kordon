@@ -208,6 +208,7 @@ func winwsProfileChanged(prev, next Profile) bool {
 		prev.CoverageMode != next.CoverageMode ||
 		prev.AIUnlockEnabled != next.AIUnlockEnabled ||
 		prev.TwitchUnlockEnabled != next.TwitchUnlockEnabled ||
+		prev.SpotifyUnlockDisabled != next.SpotifyUnlockDisabled ||
 		prev.DisableAntiDropECH != next.DisableAntiDropECH ||
 		!fallbackMapsEqual(prev.FallbackStrategies, next.FallbackStrategies) ||
 		!stringMapsEqual(prev.PinnedStrategies, next.PinnedStrategies) ||

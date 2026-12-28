@@ -66,7 +66,7 @@ const (
 	gaRoot                  = 2
 
 	defaultWidth  = 780
-	defaultHeight = 548
+	defaultHeight = 586
 	minWidth      = 680
 	minHeight     = 480
 

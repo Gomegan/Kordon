@@ -483,20 +483,21 @@ type dscpVerdict struct {
 }
 
 // evaluateDSCPProbe selects safe DSCP markings based on interleaved single-socket A/B/C STUN probes.
-// Never enables a DSCP class that suffers drops (<2/3 replies) or >2x (+40ms floor) latency inflation.
+// Requires strictly 0% loss (ok == sent) on baseline, CS4, and EF and rejects >2x (+40ms floor) latency
+// inflation; if EF is degraded, disables DSCP completely rather than downgrading voice to CS4.
 func evaluateDSCPProbe(base, cs4, ef dscpProbeStats) dscpVerdict {
-	if base.ok < 2 {
+	if base.sent <= 0 || base.ok < base.sent {
 		return dscpVerdict{status: "unverified"}
 	}
 	maxAllowedMs := max(base.avgMs*2, base.avgMs+40)
-	cs4OK := cs4.ok >= 2 && cs4.avgMs <= maxAllowedMs
-	efOK := ef.ok >= 2 && ef.avgMs <= maxAllowedMs
+	cs4OK := cs4.sent > 0 && cs4.ok == cs4.sent && cs4.avgMs <= maxAllowedMs
+	efOK := ef.sent > 0 && ef.ok == ef.sent && ef.avgMs <= maxAllowedMs
 
 	switch {
 	case cs4OK && efOK:
 		return dscpVerdict{voiceDSCP: DSCPVoiceEF, gameDSCP: DSCPGameCS4, status: "ok"}
 	case cs4OK && !efOK:
-		return dscpVerdict{voiceDSCP: DSCPGameCS4, gameDSCP: DSCPGameCS4, status: "degraded_ef"}
+		return dscpVerdict{voiceDSCP: DSCPDefault, gameDSCP: DSCPDefault, status: "degraded_ef"}
 	case !cs4OK && efOK:
 		return dscpVerdict{voiceDSCP: DSCPVoiceEF, gameDSCP: DSCPDefault, status: "degraded_cs4"}
 	default:

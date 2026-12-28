@@ -286,11 +286,12 @@ func TestSeamlessProfileChangeDetection(t *testing.T) {
 		t.Errorf("expected gameFilterSyncNeeded=false when only ExcludeDomains changes")
 	}
 
-	// Changing DiscordStrategy / AIUnlockEnabled / TwitchUnlockEnabled must NOT restart GameFilter/ECMP.
+	// Changing DiscordStrategy / AIUnlockEnabled / TwitchUnlockEnabled / SpotifyUnlockDisabled must NOT restart GameFilter/ECMP.
 	for name, mutate := range map[string]func(*Profile){
-		"DiscordStrategy":     func(p *Profile) { p.DiscordStrategy = "fake_sochi_disorder" },
-		"AIUnlockEnabled":     func(p *Profile) { p.AIUnlockEnabled = !p.AIUnlockEnabled },
-		"TwitchUnlockEnabled": func(p *Profile) { p.TwitchUnlockEnabled = !p.TwitchUnlockEnabled },
+		"DiscordStrategy":       func(p *Profile) { p.DiscordStrategy = "fake_sochi_disorder" },
+		"AIUnlockEnabled":       func(p *Profile) { p.AIUnlockEnabled = !p.AIUnlockEnabled },
+		"TwitchUnlockEnabled":   func(p *Profile) { p.TwitchUnlockEnabled = !p.TwitchUnlockEnabled },
+		"SpotifyUnlockDisabled": func(p *Profile) { p.SpotifyUnlockDisabled = !p.SpotifyUnlockDisabled },
 	} {
 		next := base
 		mutate(&next)
@@ -1454,5 +1455,121 @@ func TestAllWinwsProfilesImportCoexIPSetExclude(t *testing.T) {
 	}
 	if checked < 8 {
 		t.Fatalf("expected >=8 active winws2 profiles checked, got %d", checked)
+	}
+}
+
+func TestSpotifyCDNExclusionsAndQUICDrop(t *testing.T) {
+	if !(Profile{}).SpotifyUnlockEnabled() {
+		t.Errorf("expected zero-value Profile{}.SpotifyUnlockEnabled()=true (opt-out default)")
+	}
+	def := DefaultProfile()
+	if !def.SpotifyUnlockEnabled() {
+		t.Errorf("expected DefaultProfile().SpotifyUnlockEnabled()=true")
+	}
+
+	contains := func(list []string, target string) bool {
+		for _, v := range list {
+			if v == target {
+				return true
+			}
+		}
+		return false
+	}
+	if !contains(EffectiveQUICDropDomains(def), "spotify.com") {
+		t.Errorf("expected EffectiveQUICDropDomains to include spotify.com when enabled")
+	}
+	if !contains(EffectiveQUICDropDomains(def), "i.scdn.co") {
+		t.Errorf("expected EffectiveQUICDropDomains to include i.scdn.co when enabled")
+	}
+	disabled := def
+	disabled.SpotifyUnlockDisabled = true
+	if contains(EffectiveQUICDropDomains(disabled), "spotify.com") {
+		t.Errorf("expected EffectiveQUICDropDomains to omit spotify.com when SpotifyUnlockDisabled=true")
+	}
+	if contains(EffectiveQUICDropDomains(disabled), "i.scdn.co") {
+		t.Errorf("expected EffectiveQUICDropDomains to omit i.scdn.co when SpotifyUnlockDisabled=true")
+	}
+
+	dir := t.TempDir()
+	if err := EnsureUserLists(dir, def); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	exclRaw, err := os.ReadFile(filepath.Join(dir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	lines := make(map[string]bool)
+	for _, ln := range strings.Split(string(exclRaw), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln != "" && !strings.HasPrefix(ln, "#") {
+			lines[ln] = true
+		}
+	}
+	for _, dom := range []string{
+		"scdn.co",
+		"spotifycdn.com",
+		"audio-ak-spotify-com.akamaized.net",
+	} {
+		if !lines[dom] {
+			t.Errorf("kordon-ru-exclude.txt missing Spotify CDN exclusion %q", dom)
+		}
+	}
+	if lines["spotify.com"] {
+		t.Errorf("kordon-ru-exclude.txt must NOT contain spotify.com (16KB TSPU protection needed for SNI proxy)")
+	}
+
+	// Verify SpotifyCoversCDN profile emitted before GeneralDomainTLS with --hostlist-domains=i.scdn.co and --import=i
+	argsOn := BuildWinwsArgs(dir, def)
+	joinedOn := strings.Join(argsOn, " ")
+	spIdx := strings.Index(joinedOn, "--name=SpotifyCoversCDN")
+	genIdx := strings.Index(joinedOn, "--name=GeneralDomainTLS")
+	if spIdx < 0 {
+		t.Fatalf("expected --name=SpotifyCoversCDN when SpotifyUnlockEnabled=true")
+	}
+	if genIdx < 0 || spIdx >= genIdx {
+		t.Fatalf("expected SpotifyCoversCDN (%d) before GeneralDomainTLS (%d)", spIdx, genIdx)
+	}
+	if !strings.Contains(joinedOn[spIdx:genIdx], "--hostlist-domains=i.scdn.co --import=i") {
+		t.Fatalf("expected SpotifyCoversCDN to target i.scdn.co with --import=i, got: %s", joinedOn[spIdx:genIdx])
+	}
+	if strings.Contains(strings.Join(BuildWinwsArgs(dir, disabled), " "), "--name=SpotifyCoversCDN") {
+		t.Fatalf("expected --name=SpotifyCoversCDN omitted when SpotifyUnlockDisabled=true")
+	}
+
+	// Even if every class strategy is Akamai-hostile, SpotifyCoversCDN must stay strictly Akamai-safe
+	hostile := Profile{
+		YouTubeStrategy:    "fake_seqack_disorder",
+		DiscordStrategy:    "fake_ts_sferum",
+		CloudflareStrategy: "fakeddisorder_ts",
+		GamesStrategy:      "fake_syndata_disorder",
+		GeneralStrategy:    "fakedsplit_clean",
+		FallbackStrategies: map[ServiceClass][]string{
+			ClassYouTube:    {"fake_seqack_disorder", "fakedsplit_clean", "fake_ts_sferum"},
+			ClassDiscord:    {"fake_ts_sferum", "fakeddisorder_ts", "fake_syndata_disorder"},
+			ClassCloudflare: {"fakeddisorder_ts", "fake_ts_sferum", "fakedsplit_clean"},
+			ClassGames:      {"fake_syndata_disorder", "fake_seqack_disorder", "fakedsplit_clean"},
+			ClassGeneral:    {"fakedsplit_clean", "fakeddisorder_ts", "fake_ts_sferum"},
+		},
+	}
+	chain := buildSpotifyCoversChain(hostile)
+	if len(chain) == 0 {
+		t.Fatalf("expected non-empty Akamai-safe chain for i.scdn.co")
+	}
+	for _, id := range chain {
+		if id == "direct_none" || !isAkamaiSafeStrategy(id) {
+			t.Fatalf("buildSpotifyCoversChain returned unsafe/direct strategy %q (full=%v)", id, chain)
+		}
+	}
+	hostileJoined := strings.Join(BuildWinwsArgs(dir, hostile), " ")
+	hSpIdx := strings.Index(hostileJoined, "--name=SpotifyCoversCDN")
+	if hSpIdx < 0 {
+		t.Fatalf("expected SpotifyCoversCDN in hostile profile args")
+	}
+	hEnd := strings.Index(hostileJoined[hSpIdx:], "--new")
+	seg := hostileJoined[hSpIdx : hSpIdx+hEnd]
+	for _, bad := range []string{"multisplit:pos=1:seqovl", "fakedsplit", "fakeddisorder", "syndata"} {
+		if strings.Contains(seg, bad) {
+			t.Fatalf("SpotifyCoversCDN must not contain Akamai-hostile token %q, got: %s", bad, seg)
+		}
 	}
 }

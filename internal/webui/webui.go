@@ -22,6 +22,7 @@ import (
 	"kordon/internal/l3engine"
 	"kordon/internal/logbuf"
 	"kordon/internal/nodriver"
+	"kordon/internal/tcpboost"
 	"kordon/internal/tgbridge"
 	"kordon/internal/tgproxy"
 	"kordon/internal/updater"
@@ -51,8 +52,10 @@ type Server struct {
 	LocalDNSFunc     func() bool
 	AIStatusFunc       func() dns.AIProviderStatus
 	TwitchStatusFunc   func() dns.AIProviderStatus
+	SpotifyStatusFunc  func() dns.AIProviderStatus
 	IPv6GuardFunc      func() bool
 	NoDriverStatusFunc func() nodriver.StatusSnapshot
+	TCPBoostStatusFunc func() tcpboost.Status
 	CoexistStatusFunc  func() CoexistStatus
 	CheckAIFunc        func(context.Context) []dns.AIServiceCheck
 	RefreshAIFunc      func(context.Context)
@@ -190,6 +193,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if s.TwitchStatusFunc != nil {
 		twSt = s.TwitchStatusFunc()
 	}
+	var spSt dns.AIProviderStatus
+	if s.SpotifyStatusFunc != nil {
+		spSt = s.SpotifyStatusFunc()
+	}
 	ispCount := 0
 	if s.ISPStore != nil {
 		ispCount = s.ISPStore.Count()
@@ -205,6 +212,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	var noDrv nodriver.StatusSnapshot
 	if s.NoDriverStatusFunc != nil {
 		noDrv = s.NoDriverStatusFunc()
+	}
+	var tcpBoostSt tcpboost.Status
+	if s.TCPBoostStatusFunc != nil {
+		tcpBoostSt = s.TCPBoostStatusFunc()
 	}
 	updateSnap := updater.StatusSnapshot{
 		CurrentVersion: updater.CurrentVersion,
@@ -241,12 +252,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"anticheat":          acSt,
 		"coexistence":        coexSt,
 		"nodriver":           noDrv,
+		"tcp_boost":          tcpBoostSt,
 		"tg_bridge":          tgBridgeSt,
 		"net_throttle":       netThrottleSt,
 		"local_dns_on":       localDNSOn,
 		"ipv6_guard_active":  ipv6Guard,
 		"ai_status":          aiSt,
 		"twitch_status":      twSt,
+		"spotify_status":     spSt,
 		"network":            l3engine.DetectNetworkSignature(),
 		"isp_profiles_count": ispCount,
 		"autostart_on":       autostart.IsEnabled(),
@@ -1030,9 +1043,9 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 		fmt.Fprintf(&b, "LastError: %s\n", st.LastError)
 	}
 	p := st.Profile
-	fmt.Fprintf(&b, "Profile (v%d): YT=%s DC=%s CF=%s GM=%s GEN=%s Brain=%v Voice=%s GameUDP=%s WS=%s Cov=%s AI=%v Twitch=%v NoDriver=%v\n",
+	fmt.Fprintf(&b, "Profile (v%d): YT=%s DC=%s CF=%s GM=%s GEN=%s Brain=%v Voice=%s GameUDP=%s WS=%s Cov=%s AI=%v Twitch=%v Spotify=%v NoDriver=%v\n",
 		p.SynthVersion, p.YouTubeStrategy, p.DiscordStrategy, p.CloudflareStrategy, p.GamesStrategy, p.GeneralStrategy, !p.DisableAntiDropECH,
-		p.DiscordVoiceMode, p.GameFilterMode, p.YouTubeWSMode, p.CoverageMode, p.AIUnlockEnabled, p.TwitchUnlockEnabled, !p.DisableNoDriverFallback)
+		p.DiscordVoiceMode, p.GameFilterMode, p.YouTubeWSMode, p.CoverageMode, p.AIUnlockEnabled, p.TwitchUnlockEnabled, p.SpotifyUnlockEnabled(), !p.DisableNoDriverFallback)
 	if !p.LastSynthesized.IsZero() {
 		fmt.Fprintf(&b, "LastSynthesized: %s\n", p.LastSynthesized.Format(time.RFC3339))
 	}
@@ -1061,11 +1074,20 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 		tw := s.TwitchStatusFunc()
 		fmt.Fprintf(&b, "Twitch: enabled=%v provider=%q ip=%s ping=%dms\n", tw.Enabled, tw.Provider, tw.ProxyIP, tw.PingMs)
 	}
+	if s.SpotifyStatusFunc != nil {
+		sp := s.SpotifyStatusFunc()
+		fmt.Fprintf(&b, "Spotify: enabled=%v provider=%q ip=%s ping=%dms\n", sp.Enabled, sp.Provider, sp.ProxyIP, sp.PingMs)
+	}
 	if s.TGBridge != nil {
 		tb := s.TGBridge.Status()
 		fmt.Fprintf(&b, "TGBridge: running=%v port=%d lan=%v route=%q conns=%d/%d h2_req=%d h2_rep=%d h2_rot=%d h2_err=%d last_err=%q\n",
 			tb.Running, tb.Port, tb.LANEnabled, tb.ActiveRoute, tb.ActiveConns, tb.TotalConns,
 			tb.H2Requests, tb.H2Replays, tb.H2Rotations, tb.H2Errors, tb.LastError)
+	}
+	if s.TCPBoostStatusFunc != nil {
+		tb := s.TCPBoostStatusFunc()
+		fmt.Fprintf(&b, "TCPBoost: running=%v addr=%s conns=%d/%d failovers=%d last_win=%s(%dms) up=%dB\n",
+			tb.Running, tb.ListenAddr, tb.ActiveConns, tb.TotalConns, tb.Failovers, tb.LastWinnerIP, tb.LastWinnerRTTMs, tb.BytesUp)
 	}
 	if s.IPv6GuardFunc != nil {
 		fmt.Fprintf(&b, "IPv6Guard: active=%v\n", s.IPv6GuardFunc())

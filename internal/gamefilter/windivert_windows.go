@@ -678,8 +678,12 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		if ecmpMgr != nil {
 			if entry := ecmpMgr.LookupOutbound(key); entry != nil {
 				repunchAttempt, silentSec, shouldRepunch := entry.noteOutbound(time.Now().UnixNano())
+				if shouldRepunch && repunchAttempt == 1 {
+					entry.dscpDisabled.Store(true)
+					ecmpMgr.InvalidateAndWarmStandby(ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort})
+				}
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
-				if e.dscpWanted.Load() {
+				if e.dscpWanted.Load() && !entry.dscpDisabled.Load() {
 					var dscp uint8
 					if entry.isGame {
 						dscp = uint8(e.dscpGame.Load())
@@ -693,8 +697,13 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 				api.calcPacketChecksums(pkt, &addr)
 				if shouldRepunch {
 					e.injectDiscordFakes(api, curH, pkt, addr, discordBlob, quicBlob, 3)
-					log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — повторный пробой ТСПУ (#%d/%d)",
-						entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+					if repunchAttempt == 1 {
+						log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — сброс DSCP в 0, перепрогрев standby и повторный пробой ТСПУ (#%d/%d)",
+							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+					} else {
+						log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — повторный пробой ТСПУ (#%d/%d)",
+							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+					}
 				}
 				api.sendPacket(curH, pkt, &addr)
 				continue
@@ -852,7 +861,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 						if _, dDstIP, dSrcP, dDstP, _, dValid := ParseIPv4UDP(dpkt); dValid {
 							if entry := ecmpMgr.LookupOutbound(FlowTuple{SrcPort: dSrcP, DstIP: dDstIP.String(), DstPort: dDstP}); entry != nil {
 								RewriteUDPSrcPort(dpkt, entry.mappedPort)
-								if e.dscpWanted.Load() {
+								if e.dscpWanted.Load() && !entry.dscpDisabled.Load() {
 									var dscp uint8
 									if entry.isGame {
 										dscp = uint8(e.dscpGame.Load())

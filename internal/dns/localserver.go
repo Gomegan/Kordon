@@ -50,8 +50,17 @@ var twitchUDPFallbacks = []string{
 	"111.88.96.55:53",
 }
 
-// Verified official Telegram edge IPs serving valid TLS certs and HTTP 200 for telegram.org, t.me,
-// web.telegram.org, desktop.telegram.org, and core.telegram.org when default 149.154.167.99 is IP-blackholed.
+// Ordered pool of free public Spotify Smart-DoH (SNI-proxy) providers.
+// Routes ONLY Spotify HTTPS/WSS login & API endpoints while keeping binary Access Points
+// (ap-*.spotify.com:4070) and heavy audio/cover CDNs (scdn.co / spotifycdn.com) 100% direct.
+var spotifySmartDoHCandidates = []aiUpstreamCandidate{
+	{Name: "geodema.love", URL: "https://dns.geodema.love/dns-query"},
+	{Name: "magicdns.ru", URL: "https://dns.magicdns.ru/dns-query"},
+	{Name: "dagami.ru", URL: "https://dns.dagami.ru/dns-query"},
+}
+
+// Verified official Telegram edge IPs serving valid TLS certs and HTTP 200/101 for Telegram Web,
+// API/OAuth, and DC2/DC4 WebSocket shards when default 149.154.167.99 is IP-blackholed.
 var telegramWebFallbackIPs = []string{
 	"149.154.167.220",
 }
@@ -268,6 +277,14 @@ type LocalServer struct {
 	twitchConsecFails int
 	twitchRefreshing  atomic.Bool
 
+	spotifyUnlock      atomic.Bool
+	spotifyMu          sync.RWMutex
+	spotifyActiveURL   string
+	spotifyStatus      AIProviderStatus
+	spotifyConsecFails int
+	spotifyRefreshing  atomic.Bool
+	probeSpotifyIPHook func(ctx context.Context, ip net.IP) (string, int64, string, bool)
+
 	twitchCleanMu    sync.RWMutex
 	twitchCleanCache map[string]twitchCleanEntry
 	twitchCleanLogAt atomic.Int64
@@ -291,6 +308,11 @@ type LocalServer struct {
 
 	ytBlockMu  sync.RWMutex
 	ytBlockSet map[string]struct{} // normalized sn-<cluster> prefixes blocked with NXDOMAIN (ZERO hosts file edits!)
+
+	TCPBoostReady func() bool // optional runtime predicate (e.g. engine running and DNS not paused for VPN)
+	tcpBoostMu    sync.RWMutex
+	tcpBoostIP    net.IP
+	tcpBoostHosts map[string]struct{}
 }
 
 // NewLocalServer creates a caching local DNS server bound to listenAddr (typically "127.0.0.1:53")
@@ -311,12 +333,18 @@ func NewLocalServer(listenAddr string, resolver *Resolver) *LocalServer {
 			Enabled:  true,
 			Provider: twitchSmartDoHCandidates[0].Name,
 		},
+		spotifyActiveURL: spotifySmartDoHCandidates[0].URL, // geodema.love live default until end-to-end probe completes
+		spotifyStatus: AIProviderStatus{
+			Enabled:  true,
+			Provider: spotifySmartDoHCandidates[0].Name,
+		},
 		cache:            make(map[dnsCacheKey]dnsCacheEntry, 256),
 		twitchCleanCache: make(map[string]twitchCleanEntry),
 		sem:              make(chan struct{}, maxConcurrentQueries),
 	}
 	s.aiUnlock.Store(true)
 	s.twitchUnlock.Store(true)
+	s.spotifyUnlock.Store(true)
 	s.antiDropECH.Store(true)
 	return s
 }
@@ -330,6 +358,87 @@ func (s *LocalServer) SetAntiDropECH(enabled bool) {
 	if prev != enabled {
 		s.flushAllCache()
 	}
+}
+
+// SetTCPBoost configures loopback A-record steering for allowlisted hosts handled by Kordon's
+// TLS-passthrough TCP Smart-Port relay. Passing an empty bindIP or hosts disables steering.
+func (s *LocalServer) SetTCPBoost(bindIP string, hosts []string) {
+	if s == nil {
+		return
+	}
+	ip := net.ParseIP(strings.TrimSpace(bindIP)).To4()
+	newHosts := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+		if norm != "" {
+			newHosts[norm] = struct{}{}
+		}
+	}
+	if ip == nil || len(newHosts) == 0 {
+		ip = nil
+		newHosts = nil
+	}
+
+	s.tcpBoostMu.Lock()
+	toFlush := make(map[string]struct{}, len(s.tcpBoostHosts)+len(newHosts))
+	for h := range s.tcpBoostHosts {
+		toFlush[h] = struct{}{}
+	}
+	for h := range newHosts {
+		toFlush[h] = struct{}{}
+	}
+	changed := !s.tcpBoostIP.Equal(ip) || len(s.tcpBoostHosts) != len(newHosts)
+	if !changed {
+		for h := range newHosts {
+			if _, ok := s.tcpBoostHosts[h]; !ok {
+				changed = true
+				break
+			}
+		}
+	}
+	if ip != nil {
+		cp := make(net.IP, len(ip))
+		copy(cp, ip)
+		s.tcpBoostIP = cp
+	} else {
+		s.tcpBoostIP = nil
+	}
+	s.tcpBoostHosts = newHosts
+	s.tcpBoostMu.Unlock()
+
+	if len(toFlush) > 0 {
+		s.cacheMu.Lock()
+		for k := range s.cache {
+			if _, hit := toFlush[k.qname]; hit {
+				delete(s.cache, k)
+			}
+		}
+		s.cacheMu.Unlock()
+	}
+	if changed && s.OnCacheFlushed != nil {
+		go s.OnCacheFlushed()
+	}
+}
+
+func (s *LocalServer) matchTCPBoost(qname string) (net.IP, bool) {
+	if s == nil {
+		return nil, false
+	}
+	if s.TCPBoostReady != nil && !s.TCPBoostReady() {
+		return nil, false
+	}
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
+	if norm == "" {
+		return nil, false
+	}
+	s.tcpBoostMu.RLock()
+	ip := s.tcpBoostIP
+	_, ok := s.tcpBoostHosts[norm]
+	s.tcpBoostMu.RUnlock()
+	if !ok || ip == nil {
+		return nil, false
+	}
+	return ip, true
 }
 
 // SetQUICDropDomains sets the normalized set of domains whose HTTPS RR "h3" ALPN tokens
@@ -874,6 +983,259 @@ func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (strin
 	return "", 0, fmt.Sprintf("HTTP %d от %s", resp.StatusCode, ip), false
 }
 
+// SetSpotifyUnlock toggles Smart-DoH SNI-proxy routing for Spotify Desktop & Web login/API domains.
+func (s *LocalServer) SetSpotifyUnlock(enabled bool) {
+	if s == nil {
+		return
+	}
+	prev := s.spotifyUnlock.Swap(enabled)
+	s.spotifyMu.Lock()
+	s.spotifyStatus.Enabled = enabled
+	s.spotifyMu.Unlock()
+	if prev != enabled {
+		s.flushAICache()
+	}
+}
+
+// ActiveSpotifyStatus returns the currently selected live Spotify Smart-DoH SNI-proxy status.
+func (s *LocalServer) ActiveSpotifyStatus() AIProviderStatus {
+	if s == nil {
+		return AIProviderStatus{}
+	}
+	s.spotifyMu.RLock()
+	defer s.spotifyMu.RUnlock()
+	st := s.spotifyStatus
+	st.Enabled = s.spotifyUnlock.Load()
+	return st
+}
+
+// RefreshSpotifyUpstream probes Spotify Smart-DoH candidates end-to-end, verifying that
+// accounts.spotify.com/en/login responds without redirecting to /why-not-available/.
+func (s *LocalServer) RefreshSpotifyUpstream(ctx context.Context) {
+	if s == nil || !s.spotifyUnlock.Load() {
+		return
+	}
+	if !s.spotifyRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.spotifyRefreshing.Store(false)
+
+	for _, cand := range spotifySmartDoHCandidates {
+		if ctx.Err() != nil {
+			return
+		}
+		ip, latMs, reason, ok := s.probeSpotifyUpstream(ctx, cand.URL)
+		if ok {
+			s.setActiveSpotify(cand.URL, AIProviderStatus{
+				Enabled:  s.spotifyUnlock.Load(),
+				Checked:  true,
+				Provider: cand.Name,
+				ProxyIP:  ip,
+				PingMs:   latMs,
+			})
+			log.Printf("[dns] Spotify: выбран живой SNI-прокси %s (%s, %d ms) для входа/API (музыка, обложки и AP:4070 идут напрямую)", cand.Name, ip, latMs)
+			return
+		}
+		log.Printf("[dns] Spotify: кандидат %s пропущен (%s)", cand.Name, reason)
+	}
+
+	s.setActiveSpotify("", AIProviderStatus{
+		Enabled: s.spotifyUnlock.Load(),
+		Checked: true,
+	})
+	log.Printf("[dns] Spotify: SNI-прокси временно недоступны — используется обычный DoH")
+}
+
+func (s *LocalServer) setActiveSpotify(url string, st AIProviderStatus) {
+	s.spotifyMu.Lock()
+	changed := s.spotifyActiveURL != url || s.spotifyStatus.ProxyIP != st.ProxyIP
+	s.spotifyActiveURL = url
+	s.spotifyStatus = st
+	s.spotifyConsecFails = 0
+	s.spotifyMu.Unlock()
+	if changed {
+		s.flushAICache()
+	}
+}
+
+// RefreshSpotifyUpstreamPeriodic verifies the currently pinned Spotify SNI-proxy IP directly and
+// only fails over after 2 consecutive failures (pausing during synthesis or active games).
+func (s *LocalServer) RefreshSpotifyUpstreamPeriodic(ctx context.Context) {
+	if s == nil || !s.spotifyUnlock.Load() {
+		return
+	}
+	if s.IsBusy != nil && s.IsBusy() {
+		return
+	}
+	if s.IsGameRunning != nil && s.IsGameRunning() != "" {
+		return
+	}
+
+	s.spotifyMu.RLock()
+	activeURL := s.spotifyActiveURL
+	proxyIP := s.spotifyStatus.ProxyIP
+	s.spotifyMu.RUnlock()
+
+	if activeURL != "" && proxyIP != "" {
+		if ip := net.ParseIP(proxyIP).To4(); ip != nil {
+			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			_, latMs, _, ok := s.verifySpotifyProxyIP(pCtx, ip)
+			cancel()
+			if ok {
+				s.spotifyMu.Lock()
+				s.spotifyConsecFails = 0
+				s.spotifyStatus.PingMs = latMs
+				s.spotifyStatus.Checked = true
+				s.spotifyMu.Unlock()
+				return
+			}
+			s.spotifyMu.Lock()
+			s.spotifyConsecFails++
+			fails := s.spotifyConsecFails
+			s.spotifyMu.Unlock()
+			if fails < 2 {
+				return
+			}
+		}
+	}
+	s.RefreshSpotifyUpstream(ctx)
+}
+
+func (s *LocalServer) isSpotifyDegraded() bool {
+	s.spotifyMu.RLock()
+	defer s.spotifyMu.RUnlock()
+	if !s.spotifyUnlock.Load() {
+		return false
+	}
+	return s.spotifyStatus.Checked && strings.TrimSpace(s.spotifyStatus.ProxyIP) == ""
+}
+
+func (s *LocalServer) probeSpotifyUpstream(ctx context.Context, dohURL string) (string, int64, string, bool) {
+	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	qA, err := encodeDNSQuery("accounts.spotify.com", TypeA)
+	if err != nil {
+		cancel()
+		return "", 0, err.Error(), false
+	}
+	respWire, err := s.Resolver.doDoHPost(pCtx, dohURL, qA)
+	cancel()
+	if err != nil {
+		return "", 0, "DoH: " + err.Error(), false
+	}
+	ips, _, err := decodeDNSResponse(respWire)
+	if err != nil || len(ips) == 0 {
+		return "", 0, "пустой A-ответ", false
+	}
+	var lastReason string
+	for _, rawIP := range ips {
+		targetIP := rawIP.To4()
+		for attempt := 0; attempt < 2; attempt++ {
+			if ctx.Err() != nil {
+				return "", 0, ctx.Err().Error(), false
+			}
+			if attempt > 0 {
+				timer := time.NewTimer(150 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return "", 0, ctx.Err().Error(), false
+				}
+			}
+			aCtx, aCancel := context.WithTimeout(ctx, 6500*time.Millisecond)
+			ip, latMs, reason, ok := s.verifySpotifyProxyIP(aCtx, targetIP)
+			aCancel()
+			if ok {
+				return ip, latMs, "", true
+			}
+			lastReason = reason
+			if strings.Contains(reason, "Fastly") || strings.Contains(reason, "Spotify") || strings.Contains(reason, "некорректный IP") {
+				break
+			}
+		}
+	}
+	return "", 0, lastReason, false
+}
+
+// isDirectSpotifyOrFastlyIP detects direct Fastly/Spotify/GCP IPs that are NOT SNI proxies.
+func isDirectSpotifyOrFastlyIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	// Fastly prefixes (151.101.*, 146.75.*, 199.232.*) and Spotify/GCP AP/API prefixes (35.186.*, 34.*, 104.199.*)
+	return (v4[0] == 151 && v4[1] == 101) ||
+		(v4[0] == 146 && v4[1] == 75) ||
+		(v4[0] == 199 && v4[1] == 232) ||
+		(v4[0] == 35 && v4[1] == 186) ||
+		v4[0] == 34 ||
+		(v4[0] == 104 && v4[1] == 199)
+}
+
+func (s *LocalServer) verifySpotifyProxyIP(ctx context.Context, ip net.IP) (string, int64, string, bool) {
+	if s.probeSpotifyIPHook != nil {
+		return s.probeSpotifyIPHook(ctx, ip)
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || ip4.IsUnspecified() || ip4.IsLoopback() || ip4.IsPrivate() {
+		return "", 0, fmt.Sprintf("некорректный IP %v", ip), false
+	}
+	if isDirectSpotifyOrFastlyIP(ip4) {
+		return "", 0, fmt.Sprintf("прямой Fastly/Spotify IP %s (не прокси)", ip4), false
+	}
+
+	start := time.Now()
+	tr := &http.Transport{
+		ForceAttemptHTTP2: true,
+		DisableKeepAlives: true,
+		IdleConnTimeout:   10 * time.Second,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, ServerName: "accounts.spotify.com"},
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 4 * time.Second, Control: netif.ControlBindPublicDial(s.boundIfIdx())}).DialContext(dctx, "tcp", net.JoinHostPort(ip4.String(), "443"))
+		},
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   6500 * time.Millisecond,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://accounts.spotify.com/en/login", nil)
+	if err != nil {
+		return "", 0, err.Error(), false
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, fmt.Sprintf("TLS %s: %v", ip4, err), false
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
+	if reason, ok := evaluateSpotifyProbeResponse(resp.StatusCode, resp.Header.Get("Location"), ip4.String()); ok {
+		return ip4.String(), time.Since(start).Milliseconds(), "", true
+	} else {
+		return "", 0, reason, false
+	}
+}
+
+func evaluateSpotifyProbeResponse(statusCode int, location, ipStr string) (string, bool) {
+	if statusCode == http.StatusOK {
+		return "", true
+	}
+	if statusCode >= 300 && statusCode < 400 {
+		if strings.Contains(strings.ToLower(location), "why-not-available") {
+			return fmt.Sprintf("геоблок Spotify (%s -> why-not-available)", ipStr), false
+		}
+		return "", true
+	}
+	return fmt.Sprintf("HTTP %d от %s", statusCode, ipStr), false
+}
+
 // ActiveTelegramWebFallbackIP returns the active verified official Telegram edge IP rescue override, or "".
 func (s *LocalServer) ActiveTelegramWebFallbackIP() string {
 	if s == nil {
@@ -986,7 +1348,7 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 				s.tgWebMu.Unlock()
 				if changed {
 					s.flushTelegramWebCache()
-					log.Printf("[dns] Telegram Mini-Apps/Web: основной IP %s недоступен — активирован официальный узел %s (%d ms) для telegram.org / t.me / web.telegram.org", primaryIP, candIP, latMs)
+					log.Printf("[dns] Telegram Mini-Apps/Web: основной IP %s недоступен — активирован официальный узел %s (%d ms) для telegram.org / t.me / web.telegram.org + DC2/DC4 WebSocket", primaryIP, candIP, latMs)
 				}
 				return
 			}
@@ -1591,6 +1953,9 @@ func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 				if s.twitchUnlock.Load() {
 					s.RefreshTwitchUpstreamPeriodic(ctx)
 				}
+				if s.spotifyUnlock.Load() {
+					s.RefreshSpotifyUpstreamPeriodic(ctx)
+				}
 				s.RefreshTelegramWebFallback(ctx)
 			} else {
 				if s.aiUnlock.Load() && s.isAIDegraded() {
@@ -1598,6 +1963,9 @@ func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 				}
 				if s.isTwitchDegraded() {
 					s.RefreshTwitchUpstreamPeriodic(ctx)
+				}
+				if s.isSpotifyDegraded() {
+					s.RefreshSpotifyUpstreamPeriodic(ctx)
 				}
 				if s.isTelegramWebDegraded() {
 					s.RefreshTelegramWebFallback(ctx)
@@ -1853,11 +2221,14 @@ func (s *LocalServer) servePacketConn(ctx context.Context, pc net.PacketConn) {
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
 
-		// Fast path: serve cache hits inline without spawning a goroutine (<0.05ms!)
+		// Fast path: serve cache hits inline without spawning a goroutine (<0.05ms!),
+		// bypassing cache for TCPBoost hosts so runtime readiness toggles apply instantly.
 		if qname, qtype, ok := parseQuestion(pkt); ok {
-			if cached, hit := s.getCached(qname, qtype, pkt[0], pkt[1]); hit {
-				_, _ = pc.WriteTo(cached, addr)
-				continue
+			if _, boosted := s.matchTCPBoost(qname); !boosted {
+				if cached, hit := s.getCached(qname, qtype, pkt[0], pkt[1]); hit {
+					_, _ = pc.WriteTo(cached, addr)
+					continue
+				}
 			}
 		}
 
@@ -2025,7 +2396,7 @@ func (s *LocalServer) getTwitchCleanIPs(qname string) []net.IP {
 func (s *LocalServer) flushAICache() {
 	s.cacheMu.Lock()
 	for k, v := range s.cache {
-		if v.isAI || isAIDomain(k.qname) || isTwitchManifestDomain(k.qname) {
+		if v.isAI || isAIDomain(k.qname) || isTwitchManifestDomain(k.qname) || isSpotifyUnlockDomain(k.qname) {
 			delete(s.cache, k)
 		}
 	}
@@ -2098,6 +2469,21 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 	if s.isBlockedYTClusterHost(qname) {
 		if nx := buildNXDOMAIN(query); nx != nil {
 			return nx, true
+		}
+	}
+
+	// Route allowlisted heavy TCP upload hosts (e.g. Discord GCS attachments) to Kordon's local
+	// TLS-passthrough TCP Smart-Port relay without caching so runtime toggles take effect instantly.
+	if boostIP, ok := s.matchTCPBoost(qname); ok {
+		if qtype == TypeHTTPS || qtype == TypeAAAA {
+			if empty := buildEmptyNOERROR(query); empty != nil {
+				return empty, true
+			}
+		}
+		if qtype == TypeA {
+			if pinned := buildSingleAResponse(query, boostIP, 30); pinned != nil {
+				return pinned, true
+			}
 		}
 	}
 
@@ -2262,6 +2648,43 @@ aiFallbackDoH:
 		}
 	}
 
+	// Spotify Desktop & Web HTTPS/WSS login & API unlock -> route ONLY control/login/API hosts via Smart-DoH SNI proxy!
+	// Binary Access Points (ap-*.spotify.com:4070), apresolve.spotify.com, audio, and album covers stay 100% direct.
+	if s.spotifyUnlock.Load() && isSpotifyUnlockDomain(qname) {
+		s.spotifyMu.RLock()
+		activeURL := s.spotifyActiveURL
+		spChecked := s.spotifyStatus.Checked
+		spPinnedIP := net.ParseIP(strings.TrimSpace(s.spotifyStatus.ProxyIP)).To4()
+		s.spotifyMu.RUnlock()
+		if activeURL != "" {
+			if qtype == TypeHTTPS || qtype == TypeAAAA {
+				if empty := buildEmptyNOERROR(query); empty != nil {
+					return empty, true
+				}
+			}
+			if qtype == TypeA && spChecked && spPinnedIP != nil {
+				if pinnedResp := buildSingleAResponse(query, spPinnedIP, 120); pinnedResp != nil {
+					s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+					return pinnedResp, true
+				}
+			}
+			spCtx, spCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			resp, err := s.Resolver.doDoHPost(spCtx, activeURL, dohQuery)
+			spCancel()
+			if err == nil {
+				if ips, ok := isValidSmartDoHReply(resp, qtype); ok && (qtype != TypeA || (!allUnspecifiedIPs(ips) && !isDirectSpotifyOrFastlyIP(ips[0].To4()))) {
+					if !spChecked {
+						s.putCachedTTL(qname, qtype, resp, true, 5)
+					} else {
+						s.putCached(qname, qtype, resp, true)
+					}
+					resp[0], resp[1] = txID0, txID1
+					return resp, true
+				}
+			}
+		}
+	}
+
 	// Telegram Mini-Apps/Web rescue: when default telegram.org IP (e.g. 149.154.167.99) is TCP-SYN blackholed,
 	// steer only the 5 verified official Telegram web hosts to the probed live official edge (e.g. 149.154.167.220).
 	if isTelegramWebDomain(qname) {
@@ -2320,7 +2743,7 @@ aiFallbackDoH:
 	// Meta domains try ControlD p0 -> Cloudflare -> Quad9 first and skip RKN-blackholed 31.13.x / 157.240.205.x POPs;
 	// Roblox CDN domains try Quad9 -> ControlD p0 first, and ANY TypeA NOERROR reply with 0 A records (e.g.
 	// tr.rbxcdn.com -> trns1.rbxcdn.com NODATA under RU ECS) fails over to the next upstream instead of caching empty!
-	isSpecial := isAIDomain(qname) || isTwitchManifestDomain(qname)
+	isSpecial := isAIDomain(qname) || isTwitchManifestDomain(qname) || isSpotifyUnlockDomain(qname)
 	metaHost := isMetaDomain(qname)
 	twitchCDNHost := isTwitchVideoCDNDomain(qname)
 	var metaFallbackResp []byte
@@ -2635,12 +3058,66 @@ func isTwitchManifestDomain(host string) bool {
 	return host == "usher.ttvnw.net" || host == "gql.twitch.tv"
 }
 
-// isTelegramWebDomain matches ONLY the 5 empirically verified official Telegram web hosts
-// supported on the fallback edge IP 149.154.167.220 (never kws*.web.telegram.org or www.telegram.org).
+// isSpotifyUnlockDomain matches ONLY Spotify HTTPS/WSS 443 control, login, and API endpoints.
+// It explicitly NEVER matches binary Access Points (ap-*.spotify.com:4070, ap.spotify.com,
+// apresolve.spotify.com) or heavy image/audio CDNs (*.scdn.co, *.spotifycdn.com, heads-fa.spotify.com).
+func isSpotifyUnlockDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	switch h {
+	case "spotify.com",
+		"www.spotify.com",
+		"open.spotify.com",
+		"accounts.spotify.com",
+		"login5.spotify.com",
+		"clienttoken.spotify.com",
+		"api.spotify.com",
+		"api-partner.spotify.com",
+		"spclient.wg.spotify.com",
+		"dealer.spotify.com",
+		"exp.wg.spotify.com",
+		"auth-callback.spotify.com",
+		"challenge.spotify.com",
+		"encore.spotify.com",
+		"generic.wg.spotify.com",
+		"link.tospotify.com":
+		return true
+	}
+	return strings.HasSuffix(h, "-spclient.spotify.com") ||
+		strings.HasSuffix(h, "-dealer.spotify.com") ||
+		strings.HasSuffix(h, "-exp.spotify.com") ||
+		strings.HasSuffix(h, ".accounts.spotify.com")
+}
+
+// isTelegramWebDomain matches ONLY the 24 empirically verified official Telegram web/API/OAuth
+// and DC2/DC4 WebSocket/media shard hosts with valid TLS certificates on fallback edge 149.154.167.220
+// (strictly excluding DC1/DC3/DC5 pluto/aurora/flora/kws1/kws5/cdn1/4 and www.telegram.org).
 func isTelegramWebDomain(host string) bool {
 	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 	switch h {
-	case "telegram.org", "t.me", "web.telegram.org", "desktop.telegram.org", "core.telegram.org":
+	case "telegram.org",
+		"t.me",
+		"web.telegram.org",
+		"desktop.telegram.org",
+		"core.telegram.org",
+		"api.telegram.org",
+		"oauth.telegram.org",
+		"my.telegram.org",
+		"telegram.me",
+		"macos.telegram.org",
+		"td.telegram.org",
+		"telesco.pe",
+		"venus.web.telegram.org",
+		"venus-1.web.telegram.org",
+		"vesta.web.telegram.org",
+		"vesta-1.web.telegram.org",
+		"kws2.web.telegram.org",
+		"kws2-1.web.telegram.org",
+		"kws4.web.telegram.org",
+		"kws4-1.web.telegram.org",
+		"zws2.web.telegram.org",
+		"zws2-1.web.telegram.org",
+		"zws4.web.telegram.org",
+		"zws4-1.web.telegram.org":
 		return true
 	default:
 		return false

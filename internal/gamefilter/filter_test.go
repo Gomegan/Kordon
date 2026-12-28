@@ -735,12 +735,15 @@ func TestEvaluateDSCPProbeVerdicts(t *testing.T) {
 		wantStat  string
 	}{
 		{"all_ok", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 32}, dscpProbeStats{3, 3, 35}, DSCPVoiceEF, DSCPGameCS4, "ok"},
-		{"ef_dropped_degrades_to_cs4", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 31}, dscpProbeStats{3, 0, 0}, DSCPGameCS4, DSCPGameCS4, "degraded_ef"},
-		{"ef_latency_spike_degrades_to_cs4", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 34}, dscpProbeStats{3, 3, 120}, DSCPGameCS4, DSCPGameCS4, "degraded_ef"},
+		{"ef_dropped_degrades_to_cs4", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 31}, dscpProbeStats{3, 0, 0}, DSCPDefault, DSCPDefault, "degraded_ef"},
+		{"ef_latency_spike_degrades_to_cs4", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 34}, dscpProbeStats{3, 3, 120}, DSCPDefault, DSCPDefault, "degraded_ef"},
 		{"cs4_dropped_keeps_ef", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 1, 30}, dscpProbeStats{3, 3, 32}, DSCPVoiceEF, DSCPDefault, "degraded_cs4"},
 		{"both_dropped_blocked", dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 0, 0}, dscpProbeStats{3, 1, 30}, DSCPDefault, DSCPDefault, "blocked"},
 		{"both_slow_blocked", dscpProbeStats{3, 3, 50}, dscpProbeStats{3, 3, 130}, dscpProbeStats{3, 3, 140}, DSCPDefault, DSCPDefault, "blocked"},
 		{"base_failed_unverified", dscpProbeStats{3, 1, 30}, dscpProbeStats{3, 3, 30}, dscpProbeStats{3, 3, 30}, DSCPDefault, DSCPDefault, "unverified"},
+		{"lossy_2_of_3_base_unverified", dscpProbeStats{3, 2, 100}, dscpProbeStats{3, 2, 102}, dscpProbeStats{3, 2, 92}, DSCPDefault, DSCPDefault, "unverified"},
+		{"ef_single_drop_disables_dscp", dscpProbeStats{3, 3, 25}, dscpProbeStats{3, 3, 25}, dscpProbeStats{3, 2, 26}, DSCPDefault, DSCPDefault, "degraded_ef"},
+		{"cs4_single_drop_keeps_ef_only", dscpProbeStats{3, 3, 25}, dscpProbeStats{3, 2, 25}, dscpProbeStats{3, 3, 26}, DSCPVoiceEF, DSCPDefault, "degraded_cs4"},
 	}
 	for _, tc := range cases {
 		got := evaluateDSCPProbe(tc.base, tc.cs4, tc.ef)

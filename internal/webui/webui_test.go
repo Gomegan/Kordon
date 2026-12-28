@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"kordon/internal/anticheat"
+	"kordon/internal/dns"
 	"kordon/internal/l3engine"
 	"kordon/internal/tgbridge"
 )
@@ -370,6 +371,9 @@ func TestDiagnosticsReportIncludesTGBridgeNRPTAndRedactsSecret(t *testing.T) {
 		Synthesizer: l3engine.NewSynthesizer(mgr, nil),
 		Guard:       anticheat.NewGuard(),
 		TGBridge:    tb,
+		SpotifyStatusFunc: func() dns.AIProviderStatus {
+			return dns.AIProviderStatus{Enabled: true, Checked: true, Provider: "geodema.love", ProxyIP: "2.27.169.10", PingMs: 250}
+		},
 	}
 
 	rec := httptest.NewRecorder()
@@ -384,7 +388,7 @@ func TestDiagnosticsReportIncludesTGBridgeNRPTAndRedactsSecret(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode report JSON: %v", err)
 	}
-	for _, must := range []string{"TGBridge:", "NRPT:", "Fallbacks:", "WinINETProxy:"} {
+	for _, must := range []string{"TGBridge:", "NRPT:", "Fallbacks:", "WinINETProxy:", "Spotify=true", "Spotify: enabled=true"} {
 		if !strings.Contains(resp.Report, must) {
 			t.Errorf("expected diagnostics report to contain %q, got:\n%s", must, resp.Report)
 		}

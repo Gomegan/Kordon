@@ -90,7 +90,7 @@ var baseQUICDropDomains = []string{
 	// Twitch web/JS/thumbnails/HLS weavers & video edges (Fastly & AWS UDP 443 routinely blackhole in RF, stalling Low-Latency streams)
 	"twitch.tv", "twitchcdn.net", "jtvnw.net", "ttvnw.net", "live-video.net",
 	// Telegram Mini-Apps/Web (ensure HTTP/1.1 or HTTP/2 over rescued TCP 443 edge without QUIC stalls)
-	"telegram.org", "t.me", "web.telegram.org",
+	"telegram.org", "t.me", "web.telegram.org", "telegram.me", "telesco.pe",
 }
 
 var aiQUICDropDomains = []string{
@@ -136,6 +136,7 @@ type Profile struct {
 	SynthOnStartup      bool      `json:"synth_on_startup"`
 	AIUnlockEnabled         bool      `json:"ai_unlock_enabled"`
 	TwitchUnlockEnabled     bool      `json:"twitch_unlock_enabled"`
+	SpotifyUnlockDisabled   bool      `json:"spotify_unlock_disabled,omitempty"`   // opt-out: Smart-DoH SNI-proxy unlock for Spotify Desktop & Web enabled by default
 	DisableAntiDropECH      bool      `json:"disable_anti_drop_ech,omitempty"`      // opt-out: spoofed RST drop + circular + DNS ECH/H3 strip enabled by default
 	DisableNoDriverFallback bool      `json:"disable_nodriver_fallback,omitempty"` // opt-out: zero-driver ByeDPI-grade proxy during FACEIT/Vanguard anti-cheat pause
 	TGBridgeDisabled        bool      `json:"tg_bridge_disabled,omitempty"`        // opt-out: built-in MTProto -> CF WebSocket bridge enabled by default (0 CPU when idle)
@@ -145,6 +146,11 @@ type Profile struct {
 	TGBridgeLAN             bool      `json:"tg_bridge_lan,omitempty"`
 	SynthVersion            int       `json:"synth_version,omitempty"`
 	LastSynthesized         time.Time `json:"last_synthesized,omitempty"`
+}
+
+// SpotifyUnlockEnabled reports whether Smart-DoH SNI-proxy unlock for Spotify Desktop & Web is enabled (on by default).
+func (p Profile) SpotifyUnlockEnabled() bool {
+	return !p.SpotifyUnlockDisabled
 }
 
 // DefaultProfile returns a strong out-of-the-box profile ready for Russian ISPs.
@@ -363,6 +369,10 @@ func EffectiveQUICDropDomains(p Profile) []string {
 			add(d)
 		}
 	}
+	if p.SpotifyUnlockEnabled() {
+		add("spotify.com")
+		add("i.scdn.co")
+	}
 	if p.AIUnlockEnabled {
 		for _, d := range aiQUICDropDomains {
 			add(d)
@@ -476,6 +486,13 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		// BattlEye anti-cheat attestation & CDN (never desync TLS — prevents Query Timeout kicks in PUBG)
 		"battleye.com",
 		"battleye.b-cdn.net",
+		// Spotify image, web static & audio CDNs (Akamai/Fastly — unblocked in RF; TLS desync/seqovl breaks album covers & causes 1s+ spikes)
+		"scdn.co",
+		"spotifycdn.com",
+		"spotifycdn.net",
+		"audio-ak-spotify-com.akamaized.net",
+		"heads-ak-spotify-com.akamaized.net",
+		"heads-fa.spotify.com",
 	}
 	if p.GamesStrategy == "direct_none" {
 		exclBase = append(exclBase,
@@ -595,6 +612,32 @@ func buildRobloxCDNChain(p Profile) []string {
 		}
 	}
 	for _, defID := range []string{"fake_tcpseg_md5", "fake_badsum_disorder", "fake_ts_up"} {
+		add(defID)
+	}
+	return out
+}
+
+// buildSpotifyCoversChain returns up to 3 strictly Akamai-safe non-direct strategies for i.scdn.co,
+// prioritizing already-synthesized Akamai-safe winners from p before empirically verified defaults.
+func buildSpotifyCoversChain(p Profile) []string {
+	seen := make(map[string]bool, 3)
+	out := make([]string, 0, 3)
+	add := func(id string) {
+		if id == "" || id == "direct_none" || !isAkamaiSafeStrategy(id) || seen[id] || len(out) >= 3 {
+			return
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	for _, id := range []string{p.GeneralStrategy, p.CloudflareStrategy, p.YouTubeStrategy, p.DiscordStrategy, p.GamesStrategy} {
+		add(id)
+	}
+	for _, cls := range []ServiceClass{ClassGeneral, ClassCloudflare, ClassYouTube, ClassDiscord, ClassGames} {
+		for _, id := range p.FallbackStrategies[cls] {
+			add(id)
+		}
+	}
+	for _, defID := range []string{"fake_clone_autottl", "fake_ts_up", "fake_tcpseg_md5", "fake_badsum_disorder"} {
 		add(defID)
 	}
 	return out
@@ -1001,6 +1044,21 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 			"--import=h",
 		)
 		args = appendClassChain(args, "robloxcdn", rbxChain[0], rbxChain[1:], false, true, enableBrain)
+		args = append(args, "--new")
+	}
+
+	// 5a2. Spotify Album/Track Covers CDN (i.scdn.co is TSPU SNI-blocked on Akamai & Fastly while
+	// all other *.scdn.co audio/mix hosts remain excluded in kordon-ru-exclude.txt; uses --import=i
+	// and strictly Akamai-safe strategies because seqovl/fakedsplit fail on Akamai 2.16.x edges).
+	if p.SpotifyUnlockEnabled() {
+		spChain := buildSpotifyCoversChain(p)
+		args = append(args,
+			"--name=SpotifyCoversCDN",
+			"--filter-tcp=80,443,8443",
+			"--hostlist-domains=i.scdn.co",
+			"--import=i",
+		)
+		args = appendClassChain(args, "spotifycdn", spChain[0], spChain[1:], false, false, enableBrain)
 		args = append(args, "--new")
 	}
 

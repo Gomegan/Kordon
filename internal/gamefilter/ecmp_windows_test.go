@@ -51,8 +51,9 @@ func TestECMPProbeServerSelectsFastestZeroLossBranch(t *testing.T) {
 				// Simulate bad ECMP bucket (~33% of ports): slow + drop packet #3
 				isBad := (clientAddr.Port % 3) == 0
 				ssrc := binary.BigEndian.Uint32(pktCopy[4:8])
+				probeIdx := (ssrc >> 5) & 0x07
 				if isBad {
-					if (ssrc & 0xC0) == 0x80 {
+					if probeIdx == 2 {
 						return // drop packet #3 on bad ECMP branch
 					}
 					time.Sleep(160 * time.Millisecond)
@@ -815,10 +816,10 @@ func TestDiscordECMPWaitersAssignDistinctCleanPortsAndNoPendingGap(t *testing.T)
 		close(probeStarted)
 		<-releaseProbe
 		return []probeResult{
-			{cand: &probeCandidate{port: p1, conn: c1}, replies: 3, avgMs: 22, scoreMs: 22},
-			{cand: &probeCandidate{port: p2, conn: c2}, replies: 3, avgMs: 25, scoreMs: 25},
-			{cand: &probeCandidate{port: p3, conn: c3}, replies: 3, avgMs: 27, scoreMs: 27},
-		}, 12
+			{cand: &probeCandidate{port: p1, conn: c1}, replies: ecmpDiscordProbeCount, avgMs: 22, scoreMs: 22},
+			{cand: &probeCandidate{port: p2, conn: c2}, replies: ecmpDiscordProbeCount, avgMs: 25, scoreMs: 25},
+			{cand: &probeCandidate{port: p3, conn: c3}, replies: ecmpDiscordProbeCount, avgMs: 27, scoreMs: 27},
+		}, ecmpDiscordProbeCandidates
 	}
 
 	var sentMu sync.Mutex
@@ -963,5 +964,272 @@ func TestOpenWinDivertWithRetryRecoversFromDisabledAndTransient(t *testing.T) {
 	)
 	if err3 == nil || attempts3 != 1 || repairs3 != 0 {
 		t.Fatalf("case 87 failed: err=%v attempts=%d repairs=%d", err3, attempts3, repairs3)
+	}
+}
+
+func TestDiscordProbeSSRCBitPackingNoCollision(t *testing.T) {
+	seen := make(map[uint32]bool, ecmpDiscordProbeCandidates*ecmpDiscordProbeCount)
+	for i := 0; i < ecmpDiscordProbeCandidates; i++ {
+		slot := uint8(i & 0x1F)
+		for p := 0; p < ecmpDiscordProbeCount; p++ {
+			ssrc := discordProbeSSRC(slot, p)
+			if (ssrc & ecmpProbeSSRCMask) != ecmpProbeSSRCMagic {
+				t.Fatalf("slot=%d probe=%d ssrc=0x%08x escaped KOR\\0 mask", slot, p, ssrc)
+			}
+			if seen[ssrc] {
+				t.Fatalf("collision detected for slot=%d probe=%d ssrc=0x%08x", slot, p, ssrc)
+			}
+			seen[ssrc] = true
+		}
+	}
+	want := ecmpDiscordProbeCandidates * ecmpDiscordProbeCount
+	if len(seen) != want {
+		t.Fatalf("expected %d unique SSRCs, got %d", want, len(seen))
+	}
+}
+
+func TestECMPStandbyWarmRejectsLossyAndSlowAndRetriesBounded(t *testing.T) {
+	makeCand := func(t *testing.T) (*net.UDPConn, uint16) {
+		t.Helper()
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		return c, uint16(c.LocalAddr().(*net.UDPAddr).Port)
+	}
+
+	// Subcase A: attempt 1 lossy (4/5), attempt 2 slow (110ms vs active 23ms), attempt 3 clean (5/5, 25ms).
+	m := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	m.standbyRetryDelay = 15 * time.Millisecond
+	defer m.Stop()
+
+	srv := ecmpServerKey{DstIP: "127.0.0.1", DstPort: 19333}
+	activeEntry := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: 59001, DstIP: srv.DstIP, DstPort: srv.DstPort},
+		mappedPort: 59001,
+		probeRTTMs: 23,
+		createdAt:  time.Now(),
+	}
+	activeEntry.lastSeen.Store(time.Now().UnixNano())
+	m.mu.Lock()
+	m.active[activeEntry.flow] = activeEntry
+	m.mu.Unlock()
+
+	c1, p1 := makeCand(t)
+	c2, p2 := makeCand(t)
+	c3, p3 := makeCand(t)
+
+	var mu sync.Mutex
+	calls := 0
+	m.probeServerHook = func(got ecmpServerKey) ([]probeResult, int) {
+		mu.Lock()
+		calls++
+		attempt := calls
+		mu.Unlock()
+		switch attempt {
+		case 1:
+			return []probeResult{{cand: &probeCandidate{port: p1, conn: c1}, replies: ecmpDiscordProbeCount - 1, avgMs: 22, scoreMs: 22}}, ecmpDiscordProbeCandidates
+		case 2:
+			return []probeResult{{cand: &probeCandidate{port: p2, conn: c2}, replies: ecmpDiscordProbeCount, avgMs: 110, scoreMs: 110}}, ecmpDiscordProbeCandidates
+		default:
+			return []probeResult{{cand: &probeCandidate{port: p3, conn: c3}, replies: ecmpDiscordProbeCount, avgMs: 25, scoreMs: 25}}, ecmpDiscordProbeCandidates
+		}
+	}
+
+	m.scheduleStandbyWarm(srv, 0)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		sb := m.standby[srv]
+		m.mu.Unlock()
+		if sb != nil {
+			if sb.port != p3 || sb.rttMs != 25 {
+				t.Fatalf("expected clean attempt #3 port=%d (25ms), got port=%d (%dms)", p3, sb.port, sb.rttMs)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 3 {
+		t.Fatalf("expected 3 probe attempts, got %d", gotCalls)
+	}
+
+	// Subcase B: all 3 attempts lossy (4/5) -> preserve existing healthy standby & stop after max attempts.
+	m2 := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	m2.standbyRetryDelay = 15 * time.Millisecond
+	defer m2.Stop()
+
+	oldConn, oldPort := makeCand(t)
+	activeEntry2 := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: 59002, DstIP: srv.DstIP, DstPort: srv.DstPort},
+		mappedPort: 59002,
+		probeRTTMs: 24,
+		createdAt:  time.Now(),
+	}
+	activeEntry2.lastSeen.Store(time.Now().UnixNano())
+	m2.mu.Lock()
+	m2.active[activeEntry2.flow] = activeEntry2
+	m2.standby[srv] = &standbyPort{port: oldPort, conn: oldConn, rttMs: 24, probedAt: time.Now()}
+	m2.mu.Unlock()
+
+	var mu2 sync.Mutex
+	calls2 := 0
+	m2.probeServerHook = func(got ecmpServerKey) ([]probeResult, int) {
+		mu2.Lock()
+		calls2++
+		mu2.Unlock()
+		lc, lp := makeCand(t)
+		return []probeResult{{cand: &probeCandidate{port: lp, conn: lc}, replies: ecmpDiscordProbeCount - 1, avgMs: 20, scoreMs: 20}}, ecmpDiscordProbeCandidates
+	}
+
+	m2.scheduleStandbyWarm(srv, 0)
+	deadline2 := time.Now().Add(time.Second)
+	for time.Now().Before(deadline2) {
+		m2.mu.Lock()
+		warming := m2.warming[srv]
+		m2.mu.Unlock()
+		if !warming {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	mu2.Lock()
+	gotCalls2 := calls2
+	mu2.Unlock()
+	if gotCalls2 != ecmpStandbyWarmMaxAttempts {
+		t.Fatalf("expected bounded %d attempts, got %d", ecmpStandbyWarmMaxAttempts, gotCalls2)
+	}
+	m2.mu.Lock()
+	keptSB := m2.standby[srv]
+	m2.mu.Unlock()
+	if keptSB == nil || keptSB.port != oldPort {
+		t.Fatalf("expected existing healthy standby port=%d preserved, got %+v", oldPort, keptSB)
+	}
+}
+
+func TestECMPInvalidateAndWarmStandbyEvictsOldAndRefreshes(t *testing.T) {
+	makeCand := func(t *testing.T) (*net.UDPConn, uint16) {
+		t.Helper()
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		return c, uint16(c.LocalAddr().(*net.UDPAddr).Port)
+	}
+
+	m := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	m.standbyRetryDelay = 15 * time.Millisecond
+	defer m.Stop()
+
+	srv := ecmpServerKey{DstIP: "127.0.0.1", DstPort: 19344}
+	oldConn, oldPort := makeCand(t)
+	newConn, newPort := makeCand(t)
+
+	entry := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: 59010, DstIP: srv.DstIP, DstPort: srv.DstPort},
+		mappedPort: 59010,
+		probeRTTMs: 24,
+		createdAt:  time.Now(),
+	}
+	entry.lastSeen.Store(time.Now().UnixNano())
+
+	m.mu.Lock()
+	m.active[entry.flow] = entry
+	m.standby[srv] = &standbyPort{port: oldPort, conn: oldConn, rttMs: 90, probedAt: time.Now()}
+	m.lastStandbyAttempt[srv] = time.Now()
+	m.mu.Unlock()
+
+	m.probeServerHook = func(got ecmpServerKey) ([]probeResult, int) {
+		return []probeResult{{cand: &probeCandidate{port: newPort, conn: newConn}, replies: ecmpDiscordProbeCount, avgMs: 24, scoreMs: 24}}, ecmpDiscordProbeCandidates
+	}
+
+	m.InvalidateAndWarmStandby(srv)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		sb := m.standby[srv]
+		m.mu.Unlock()
+		if sb != nil && sb.port == newPort {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	m.mu.Lock()
+	sb := m.standby[srv]
+	m.mu.Unlock()
+	t.Fatalf("expected standby refreshed to port=%d even with recent lastStandbyAttempt, got %+v", newPort, sb)
+}
+
+func TestSelectCleanSTUNSocketPicksFastZeroLossPort(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock STUN server: %v", err)
+	}
+	defer srvConn.Close()
+	stopSrv := make(chan struct{})
+	defer close(stopSrv)
+
+	var reqMu sync.Mutex
+	seenByPort := make(map[int]int)
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			_ = srvConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, addr, rerr := srvConn.ReadFromUDP(buf)
+			if rerr != nil {
+				select {
+				case <-stopSrv:
+					return
+				default:
+					continue
+				}
+			}
+			if n < 20 || buf[0] != 0x00 || buf[1] != 0x01 || binary.BigEndian.Uint32(buf[4:8]) != stunMagicCookie {
+				continue
+			}
+			pktCopy := append([]byte(nil), buf[:n]...)
+			clientAddr := *addr
+			reqMu.Lock()
+			seenByPort[clientAddr.Port]++
+			idx := seenByPort[clientAddr.Port]
+			reqMu.Unlock()
+
+			go func(probeNum int) {
+				if clientAddr.Port%4 != 0 {
+					if clientAddr.Port%2 == 1 && probeNum == 2 {
+						return // drop packet #2
+					}
+					time.Sleep(150 * time.Millisecond)
+				} else {
+					time.Sleep(10 * time.Millisecond)
+				}
+				rsp := make([]byte, 20)
+				rsp[0], rsp[1] = 0x01, 0x01
+				binary.BigEndian.PutUint32(rsp[4:8], stunMagicCookie)
+				copy(rsp[8:20], pktCopy[8:20])
+				_, _ = srvConn.WriteToUDP(rsp, &clientAddr)
+			}(idx)
+		}
+	}()
+
+	stopCh := make(chan struct{})
+	conn, avgMs := selectCleanSTUNSocket(srvConn.LocalAddr().(*net.UDPAddr), 0, stopCh)
+	if conn == nil {
+		t.Fatalf("expected non-nil winning STUN socket")
+	}
+	defer conn.Close()
+
+	winPort := conn.LocalAddr().(*net.UDPAddr).Port
+	if winPort%4 != 0 {
+		t.Fatalf("expected fast clean port %% 4 == 0, got port=%d (avgMs=%d)", winPort, avgMs)
+	}
+	if avgMs <= 0 || avgMs > 60 {
+		t.Fatalf("expected avgMs in 1..60, got %d (port=%d)", avgMs, winPort)
 	}
 }

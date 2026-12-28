@@ -19,24 +19,28 @@ import (
 )
 
 const (
-	maxActiveNATMappings            = 24
-	ecmpProbeCandidates             = 8
-	ecmpDiscordProbeCandidates      = 12
-	ecmpRobloxRaceCandidates        = 16
-	ecmpDiscordProbeCount           = 3
-	ecmpProbeSpacing                = 25 * time.Millisecond
-	ecmpGameProbeCount              = 4
-	ecmpGameProbeSpacing            = 45 * time.Millisecond
-	ecmpProbeHardTimeout            = 450 * time.Millisecond
-	ecmpGameProbeHardTimeout        = 500 * time.Millisecond
-	ecmpFirstReplyTimeout           = 650 * time.Millisecond
-	ecmpFirstReplyDrainWindow       = 550 * time.Millisecond
-	maxConcurrentGameProbes         = 3
-	maxConcurrentDiscordProbes      = 4
-	maxDiscordWaitersPerServer      = 4
-	ecmpStandbyTTL                  = 2 * time.Minute
-	ecmpStandbyRefreshAge           = 60 * time.Second
-	ecmpFallbackCooldown            = 3 * time.Minute
+	maxActiveNATMappings             = 24
+	ecmpProbeCandidates              = 8
+	ecmpDiscordProbeCandidates       = 20
+	ecmpRobloxRaceCandidates         = 16
+	ecmpDiscordProbeCount            = 5
+	ecmpDiscordEarlyGraceThresholdMs = 60
+	ecmpProbeSpacing                 = 25 * time.Millisecond
+	ecmpGameProbeCount               = 4
+	ecmpGameProbeSpacing             = 45 * time.Millisecond
+	ecmpProbeHardTimeout             = 550 * time.Millisecond
+	ecmpGameProbeHardTimeout         = 500 * time.Millisecond
+	ecmpFirstReplyTimeout            = 650 * time.Millisecond
+	ecmpFirstReplyDrainWindow        = 550 * time.Millisecond
+	maxConcurrentGameProbes          = 3
+	maxConcurrentDiscordProbes       = 4
+	maxDiscordWaitersPerServer       = 4
+	ecmpStandbyTTL                   = 2 * time.Minute
+	ecmpStandbyRefreshAge            = 60 * time.Second
+	ecmpStandbyWarmMaxAttempts       = 3
+	ecmpStandbyWarmRetryDelay        = 5 * time.Second
+	ecmpStandbyMaxRTTDeltaMs         = 35
+	ecmpFallbackCooldown             = 3 * time.Minute
 	discordInboundSilenceThreshold  = 5 * time.Second
 	discordRepunchCooldown          = 10 * time.Second
 	discordRepunchMaxAttempts       = 3
@@ -69,6 +73,7 @@ type activeNATEntry struct {
 	probeRTTMs   int64
 	isGame       bool
 	isQoS        bool
+	dscpDisabled atomic.Bool
 	createdAt    time.Time
 	lastSeen     atomic.Int64  // UnixNano
 	lastOutSeen  atomic.Int64  // UnixNano of last outbound packet
@@ -147,9 +152,13 @@ type probeCandidate struct {
 	slot  uint8
 	port  uint16
 	conn  *net.UDPConn
-	ssrc1 uint32
-	ssrc2 uint32
-	ssrc3 uint32
+	ssrcs [ecmpDiscordProbeCount]uint32
+}
+
+// discordProbeSSRC packs up to 32 candidate slots (5 low bits) and up to 8 probe indices
+// (3 middle bits) inside Kordon's ecmpProbeSSRCMagic (0x4B4F5200..0x4B4F52FF) namespace.
+func discordProbeSSRC(slot uint8, probeIdx int) uint32 {
+	return ecmpProbeSSRCMagic | (uint32(probeIdx&0x07) << 5) | uint32(slot&0x1F)
 }
 
 type probeResult struct {
@@ -201,6 +210,7 @@ type ecmpManager struct {
 	probingDiscord      map[ecmpServerKey]bool
 	pendingWaiters      map[ecmpServerKey][]FlowTuple
 	probeServerHook     func(srv ecmpServerKey) ([]probeResult, int)
+	standbyRetryDelay   time.Duration
 
 	inMu     sync.Mutex
 	inHandle syscall.Handle
@@ -463,11 +473,17 @@ func (m *ecmpManager) ReprobeActiveServers() (probed int, bestRTTMs int64) {
 	}
 
 	for srv := range srvSet {
-		results, totalTested := m.probeServer(srv)
+		results, totalTested := m.runDiscordProbe(srv)
 		if len(results) == 0 {
 			continue
 		}
 		winner := results[0]
+		if winner.replies < ecmpDiscordProbeCount {
+			closeProbeResults(results, -1, -1)
+			log.Printf("[gamefilter] ECMP Smart-Port: для %s:%d не найдена ветка без потерь (%d/%d ответов из %d портов) — прежний резерв сохранён",
+				srv.DstIP, srv.DstPort, winner.replies, ecmpDiscordProbeCount, totalTested)
+			continue
+		}
 		closeProbeResults(results, 0, -1)
 		probed++
 		if winner.avgMs > 0 && (bestRTTMs == 0 || winner.avgMs < bestRTTMs) {
@@ -606,6 +622,35 @@ func (m *ecmpManager) StartProbeAndBind(flow FlowTuple, ownerExe string, pkt []b
 	return true
 }
 
+func (m *ecmpManager) runDiscordProbe(srv ecmpServerKey) ([]probeResult, int) {
+	if m.probeServerHook != nil {
+		return m.probeServerHook(srv)
+	}
+	return m.probeServer(srv)
+}
+
+// InvalidateAndWarmStandby drops any cached standby port for srv, resets its 60s refresh throttle,
+// and immediately triggers a bounded background search for a fresh 0%-loss branch.
+func (m *ecmpManager) InvalidateAndWarmStandby(srv ecmpServerKey) {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return
+	}
+	var oldConn *net.UDPConn
+	if old := m.standby[srv]; old != nil {
+		oldConn = old.conn
+		delete(m.standby, srv)
+	}
+	delete(m.lastStandbyAttempt, srv)
+	m.mu.Unlock()
+
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
+	m.scheduleStandbyWarm(srv, 0)
+}
+
 func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ecmpOutboundSender) {
 	srv := ecmpServerKey{DstIP: flow.DstIP, DstPort: flow.DstPort}
 	defer func() {
@@ -616,15 +661,7 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 		}
 		m.mu.Unlock()
 	}()
-	var (
-		results     []probeResult
-		totalTested int
-	)
-	if m.probeServerHook != nil {
-		results, totalTested = m.probeServerHook(srv)
-	} else {
-		results, totalTested = m.probeServer(srv)
-	}
+	results, totalTested := m.runDiscordProbe(srv)
 
 	type assignedWaiter struct {
 		pf    *pendingFlow
@@ -702,7 +739,7 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 	var assignedWaiters []assignedWaiter
 	var fallbackWaiters []*pendingFlow
 	for _, wpf := range waiterPFs {
-		if nextIdx < len(results) && results[nextIdx].replies >= 2 && results[nextIdx].scoreMs <= winner.scoreMs+35 {
+		if nextIdx < len(results) && results[nextIdx].replies >= ecmpDiscordProbeCount && results[nextIdx].scoreMs <= winner.scoreMs+35 {
 			wr := results[nextIdx]
 			kept[nextIdx] = true
 			nextIdx++
@@ -722,7 +759,7 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 	}
 
 	standbyAssigned := false
-	if nextIdx < len(results) && results[nextIdx].replies >= 2 && results[nextIdx].scoreMs <= winner.scoreMs+25 {
+	if nextIdx < len(results) && results[nextIdx].replies >= ecmpDiscordProbeCount && results[nextIdx].scoreMs <= winner.scoreMs+25 {
 		sr := results[nextIdx]
 		kept[nextIdx] = true
 		if old := m.standby[srv]; old != nil && old.conn != nil {
@@ -803,12 +840,13 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 		if ownerExe != "" {
 			procTag = "[" + ownerExe + "] "
 		}
+		lossPct := max(0, ((ecmpDiscordProbeCount-winner.replies)*100)/ecmpDiscordProbeCount)
 		if len(assignedWaiters) > 0 {
-			log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (+%d сокет(а) на резервных ветках | %d мс, 0%% потерь | ответило %d/%d, разброс %d..%d мс)",
-				procTag, srv.DstIP, srv.DstPort, entry.mappedPort, len(assignedWaiters), winner.avgMs, len(results), totalTested, minMs, maxMs)
+			log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (+%d сокет(а) на резервных ветках | %d мс, %d%% потерь | ответило %d/%d, разброс %d..%d мс)",
+				procTag, srv.DstIP, srv.DstPort, entry.mappedPort, len(assignedWaiters), winner.avgMs, lossPct, len(results), totalTested, minMs, maxMs)
 		} else {
-			log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (%d мс, 0%% потерь | ответило %d/%d, разброс %d..%d мс)",
-				procTag, srv.DstIP, srv.DstPort, entry.mappedPort, winner.avgMs, len(results), totalTested, minMs, maxMs)
+			log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d -> чистый порт :%d (%d мс, %d%% потерь | ответило %d/%d, разброс %d..%d мс)",
+				procTag, srv.DstIP, srv.DstPort, entry.mappedPort, winner.avgMs, lossPct, len(results), totalTested, minMs, maxMs)
 		}
 	}
 
@@ -835,53 +873,77 @@ func (m *ecmpManager) scheduleStandbyWarm(srv ecmpServerKey, delay time.Duration
 			m.mu.Unlock()
 		}()
 
-		select {
-		case <-m.stopCh:
-			return
-		case <-time.After(delay):
+		retryDelay := m.standbyRetryDelay
+		if retryDelay <= 0 {
+			retryDelay = ecmpStandbyWarmRetryDelay
 		}
 
-		// Skip warming if no active flow still uses this server
-		m.mu.Lock()
-		stillUsed := false
-		for _, entry := range m.active {
-			if entry.flow.DstIP == srv.DstIP && entry.flow.DstPort == srv.DstPort {
-				stillUsed = true
-				break
+		for attempt := 0; attempt < ecmpStandbyWarmMaxAttempts; attempt++ {
+			waitFor := delay
+			if attempt > 0 {
+				waitFor = retryDelay
 			}
-		}
-		if !stillUsed || m.stopped {
-			m.mu.Unlock()
-			return
-		}
-		m.mu.Unlock()
+			if waitFor > 0 {
+				timer := time.NewTimer(waitFor)
+				select {
+				case <-m.stopCh:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
 
-		results, _ := m.probeServer(srv)
-		if len(results) == 0 {
-			return
-		}
-		best := results[0]
-		closeProbeResults(results, 0, -1)
-
-		m.mu.Lock()
-		if m.stopped {
+			// Skip warming if no active flow still uses this server
+			m.mu.Lock()
+			stillUsed := false
+			var activeBestRTTMs int64
+			for _, entry := range m.active {
+				if entry.isGame || entry.flow.DstIP != srv.DstIP || entry.flow.DstPort != srv.DstPort {
+					continue
+				}
+				stillUsed = true
+				if entry.probeRTTMs > 0 && (activeBestRTTMs == 0 || entry.probeRTTMs < activeBestRTTMs) {
+					activeBestRTTMs = entry.probeRTTMs
+				}
+			}
+			if !stillUsed || m.stopped {
+				m.mu.Unlock()
+				return
+			}
 			m.mu.Unlock()
-			_ = best.cand.conn.Close()
+
+			results, _ := m.runDiscordProbe(srv)
+			if len(results) == 0 {
+				continue
+			}
+			best := results[0]
+			if best.replies < ecmpDiscordProbeCount || (activeBestRTTMs > 0 && best.avgMs > activeBestRTTMs+ecmpStandbyMaxRTTDeltaMs) {
+				closeProbeResults(results, -1, -1)
+				continue
+			}
+			closeProbeResults(results, 0, -1)
+
+			m.mu.Lock()
+			if m.stopped {
+				m.mu.Unlock()
+				_ = best.cand.conn.Close()
+				return
+			}
+			var oldConn *net.UDPConn
+			if old := m.standby[srv]; old != nil && old.conn != nil {
+				oldConn = old.conn
+			}
+			m.standby[srv] = &standbyPort{
+				port:     best.cand.port,
+				conn:     best.cand.conn,
+				rttMs:    best.avgMs,
+				probedAt: time.Now(),
+			}
+			m.mu.Unlock()
+			if oldConn != nil {
+				_ = oldConn.Close()
+			}
 			return
-		}
-		var oldConn *net.UDPConn
-		if old := m.standby[srv]; old != nil && old.conn != nil {
-			oldConn = old.conn
-		}
-		m.standby[srv] = &standbyPort{
-			port:     best.cand.port,
-			conn:     best.cand.conn,
-			rttMs:    best.avgMs,
-			probedAt: time.Now(),
-		}
-		m.mu.Unlock()
-		if oldConn != nil {
-			_ = oldConn.Close()
 		}
 	}()
 }
@@ -1741,10 +1803,10 @@ collectLoop:
 	return good, len(cands)
 }
 
-// probeServer opens up to ecmpDiscordProbeCandidates local UDP sockets in parallel, sends 3 Discord
-// IP Discovery ("echo") requests on each, tolerates oversized 1200B QUIC replies without aborting,
-// and returns surviving candidates sorted best-first by reply count then (maxMs + jitterMs).
-// Caller owns closing the net.UDPConn of every returned probeResult!
+// probeServer opens up to ecmpDiscordProbeCandidates local UDP sockets in parallel, sends
+// ecmpDiscordProbeCount Discord IP Discovery ("echo") requests on each, tolerates oversized
+// 1200B QUIC replies without aborting, and returns surviving candidates sorted best-first by
+// reply count then (maxMs + jitterMs). Caller owns closing the net.UDPConn of every returned probeResult!
 func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 	dstIP := net.ParseIP(srv.DstIP).To4()
 	if dstIP == nil || srv.DstPort == 0 {
@@ -1759,15 +1821,16 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 			continue
 		}
 		lp := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
-		slot := uint8(i & 0x3F)
-		cands = append(cands, &probeCandidate{
-			slot:  slot,
-			port:  lp,
-			conn:  conn,
-			ssrc1: ecmpProbeSSRCMagic | uint32(slot),
-			ssrc2: ecmpProbeSSRCMagic | 0x40 | uint32(slot),
-			ssrc3: ecmpProbeSSRCMagic | 0x80 | uint32(slot),
-		})
+		slot := uint8(i & 0x1F)
+		cand := &probeCandidate{
+			slot: slot,
+			port: lp,
+			conn: conn,
+		}
+		for s := 0; s < ecmpDiscordProbeCount; s++ {
+			cand.ssrcs[s] = discordProbeSSRC(slot, s)
+		}
+		cands = append(cands, cand)
 	}
 	if len(cands) == 0 {
 		return nil, 0
@@ -1801,7 +1864,7 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 			defer probeWG.Done()
 			_ = cand.conn.SetReadDeadline(hardDeadline)
 
-			ssrcs := [ecmpDiscordProbeCount]uint32{cand.ssrc1, cand.ssrc2, cand.ssrc3}
+			ssrcs := cand.ssrcs
 			var reqs [ecmpDiscordProbeCount][]byte
 			for i := 0; i < ecmpDiscordProbeCount; i++ {
 				reqs[i] = BuildDiscordDiscoveryRequest(ssrcs[i])
@@ -1902,6 +1965,7 @@ func (m *ecmpManager) probeServer(srv ecmpServerKey) ([]probeResult, int) {
 	var good []probeResult
 	var failed []*probeCandidate
 	fullCount := 0
+	fastFullCount := 0
 	received := 0
 
 	var graceTimer <-chan time.Time
@@ -1919,8 +1983,11 @@ collectLoop:
 				good = append(good, r)
 				if r.replies >= ecmpDiscordProbeCount {
 					fullCount++
-					if fullCount == 3 && graceTimer == nil {
-						graceTimer = time.After(25 * time.Millisecond)
+					if r.avgMs <= ecmpDiscordEarlyGraceThresholdMs {
+						fastFullCount++
+					}
+					if graceTimer == nil && (fastFullCount >= 3 || fullCount >= 6) {
+						graceTimer = time.After(30 * time.Millisecond)
 					}
 				}
 			} else {
