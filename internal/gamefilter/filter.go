@@ -586,6 +586,59 @@ var (
 	stunMagicCookie = uint32(0x2112A442)
 )
 
+const (
+	rakNetProbeMagic     uint64 = 0x4B4F524E00000000 // "KORN\0\0\0\0"
+	rakNetProbeMagicMask uint64 = 0xFFFFFFFFFFFF0000
+)
+
+// BuildRakNetUnconnectedPing builds a 33-byte RakNet ID_UNCONNECTED_PING (0x01) probe packet
+// embedding Kordon's "KORN" magic, candidate slot, and probe index in the echoed timestamp.
+func BuildRakNetUnconnectedPing(slot uint8, probeIdx int) []byte {
+	pkt := make([]byte, 33)
+	pkt[0] = 0x01
+	binary.BigEndian.PutUint64(pkt[1:9], rakNetProbeMagic|(uint64(slot)<<8)|uint64(probeIdx&0xFF))
+	copy(pkt[9:25], rakNetMagic)
+	binary.BigEndian.PutUint64(pkt[25:33], rakNetProbeMagic|uint64(slot))
+	return pkt
+}
+
+// ParseRakNetUnconnectedPong validates a RakNet ID_UNCONNECTED_PONG (0x1C) reply against
+// Kordon's "KORN" timestamp tag and candidate slot, returning the echoed probe index.
+func ParseRakNetUnconnectedPong(payload []byte, expectedSlot uint8) (probeIdx int, ok bool) {
+	if len(payload) < 33 || payload[0] != 0x1C || !bytes.Equal(payload[17:33], rakNetMagic) {
+		return 0, false
+	}
+	ts := binary.BigEndian.Uint64(payload[1:9])
+	if (ts&rakNetProbeMagicMask) != rakNetProbeMagic || uint8((ts>>8)&0xFF) != expectedSlot {
+		return 0, false
+	}
+	return int(ts & 0xFF), true
+}
+
+// IsKordonRakNetProbeReply reports whether a raw inbound IPv4+UDP packet is a delayed
+// RakNet ID_UNCONNECTED_PONG (0x1C) reply carrying Kordon's "KORN" probe tag.
+func IsKordonRakNetProbeReply(pkt []byte) bool {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return false
+	}
+	end := len(pkt)
+	if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
+	}
+	p := pkt[ihl+8 : end]
+	if len(p) < 33 || p[0] != 0x1C || !bytes.Equal(p[17:33], rakNetMagic) {
+		return false
+	}
+	return (binary.BigEndian.Uint64(p[1:9]) & rakNetProbeMagicMask) == rakNetProbeMagic
+}
+
 // IsUnrealGameExe reports whether exeName belongs to a known Unreal Engine game using
 // StatelessConnectHandlerComponent (excluding any anti-cheat/non-game process).
 func IsUnrealGameExe(exeName string) bool {
@@ -623,8 +676,7 @@ func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakePro
 		return ProtoNone, nil
 	}
 	dstPort := binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
-	if IsRegionalQoSPort(dstPort) || dstPort == 443 || dstPort == 53 ||
-		IsDiscordVoicePort(dstPort) || IsExcludedNonGameProcess(ownerExe) {
+	if dstPort == 443 || dstPort == 53 || IsExcludedNonGameProcess(ownerExe) {
 		return ProtoNone, nil
 	}
 	end := len(pkt)
@@ -639,22 +691,28 @@ func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakePro
 		return ProtoNone, nil
 	}
 
+	// Explicit-magic stateless protocols are matched BEFORE regional QoS / Discord port guards
+	// so Minecraft Bedrock servers listening on port 3478 (e.g. Cloudflare Spectrum) are never skipped.
 	// 1. RakNet OpenConnectionRequest1 (Roblox, Minecraft Bedrock, etc.)
 	if len(payload) >= 18 && payload[0] == 0x05 && bytes.Equal(payload[1:17], rakNetMagic) {
 		return ProtoRakNet, payload
 	}
-	// 2. DTLS ClientHello with cookie_len == 0 (stateless HelloVerifyRequest phase)
+	// 2. Source / GoldSrc / Quake3 stateless getchallenge (0xFFFFFFFF + 'q' or "getchallenge")
+	if len(payload) >= 9 && len(payload) <= 96 &&
+		payload[0] == 0xFF && payload[1] == 0xFF && payload[2] == 0xFF && payload[3] == 0xFF &&
+		(payload[4] == 'q' || bytes.HasPrefix(payload[4:], []byte("getchallenge"))) {
+		return ProtoSource, payload
+	}
+
+	if IsRegionalQoSPort(dstPort) || IsDiscordVoicePort(dstPort) {
+		return ProtoNone, nil
+	}
+	// 3. DTLS ClientHello with cookie_len == 0 (stateless HelloVerifyRequest phase)
 	if len(payload) >= 61 && payload[0] == 0x16 && payload[1] == 0xFE && (payload[2] == 0xFD || payload[2] == 0xFF) && payload[13] == 0x01 {
 		sessLen := int(payload[59])
 		if 60+sessLen < len(payload) && payload[60+sessLen] == 0 {
 			return ProtoDTLS, payload
 		}
-	}
-	// 3. Source / GoldSrc / Quake3 stateless getchallenge (0xFFFFFFFF + 'q' or "getchallenge")
-	if len(payload) >= 9 && len(payload) <= 96 &&
-		payload[0] == 0xFF && payload[1] == 0xFF && payload[2] == 0xFF && payload[3] == 0xFF &&
-		(payload[4] == 'q' || bytes.HasPrefix(payload[4:], []byte("getchallenge"))) {
-		return ProtoSource, payload
 	}
 	// 4. Unreal Engine StatelessConnectHandlerComponent initial handshake packet
 	if IsUnrealGameExe(ownerExe) && len(payload) >= 20 && len(payload) <= 128 {

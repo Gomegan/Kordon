@@ -176,8 +176,8 @@ func TestECMPGameProbeSelectsFastPortWithinReservedBand(t *testing.T) {
 	results, tested := mgr.probeGameServer(ecmpServerKey{DstIP: "127.0.0.1", DstPort: srvPort}, ProtoRakNet, req)
 	defer closeProbeResults(results, -1, -1)
 
-	if tested != ecmpProbeCandidates {
-		t.Fatalf("expected %d game ECMP candidates tested, got %d", ecmpProbeCandidates, tested)
+	if tested != ecmpRakNetProbeCandidates {
+		t.Fatalf("expected %d game ECMP candidates tested, got %d", ecmpRakNetProbeCandidates, tested)
 	}
 	if len(results) == 0 {
 		t.Fatalf("expected surviving RakNet ECMP candidates, got 0")
@@ -192,6 +192,145 @@ func TestECMPGameProbeSelectsFastPortWithinReservedBand(t *testing.T) {
 	}
 	if mgr.ProbePortKind(winner.cand.port) != probeKindNone {
 		t.Fatalf("game probe port %d was not unregistered after probeGameServer returned", winner.cand.port)
+	}
+}
+
+func TestECMPGameProbeRakNetPingSelectsCleanZeroLossBranch(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("listen mock RakNet ping server: %v", err)
+	}
+	defer srvConn.Close()
+	srvPort := uint16(srvConn.LocalAddr().(*net.UDPAddr).Port)
+	stopSrv := make(chan struct{})
+	defer close(stopSrv)
+
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			_ = srvConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+			n, addr, rerr := srvConn.ReadFromUDP(buf)
+			if rerr != nil {
+				select {
+				case <-stopSrv:
+					return
+				default:
+					continue
+				}
+			}
+			// Respond ONLY to UnconnectedPing (0x01), ignoring OCR1 (0x05) like an anti-DDoS drop.
+			if n < 33 || buf[0] != 0x01 {
+				continue
+			}
+			reqCopy := append([]byte(nil), buf[:n]...)
+			clientAddr := *addr
+			go func() {
+				pIdx := int(reqCopy[8])
+				var delay time.Duration
+				switch clientAddr.Port % 4 {
+				case 0:
+					delay = 10 * time.Millisecond
+				case 1:
+					if pIdx == 2 {
+						return // drop probe #2 (4/5) -> must lose to 5/5
+					}
+					delay = 10 * time.Millisecond
+				case 2:
+					delay = 140 * time.Millisecond
+				default:
+					if pIdx == 1 || pIdx == 3 {
+						delay = 150 * time.Millisecond
+					} else {
+						delay = 10 * time.Millisecond
+					}
+				}
+				time.Sleep(delay)
+				pong := make([]byte, 40)
+				pong[0] = 0x1C
+				copy(pong[1:9], reqCopy[1:9])
+				binary.BigEndian.PutUint64(pong[9:17], 0xCAFEBABE12345678)
+				copy(pong[17:33], rakNetMagic)
+				_, _ = srvConn.WriteToUDP(pong, &clientAddr)
+			}()
+		}
+	}()
+
+	mgr := newECMPManager(nil, Options{IncludeGames: true, GameECMPPinning: true})
+	defer mgr.Stop()
+
+	ocr1 := make([]byte, 64)
+	ocr1[0] = 0x05
+	copy(ocr1[1:17], rakNetMagic)
+	ocr1[17] = 11
+
+	results, tested := mgr.probeGameServer(ecmpServerKey{DstIP: "127.0.0.1", DstPort: srvPort}, ProtoRakNet, ocr1)
+	defer closeProbeResults(results, -1, -1)
+
+	if tested != ecmpRakNetProbeCandidates {
+		t.Fatalf("expected %d RakNet candidates tested, got %d", ecmpRakNetProbeCandidates, tested)
+	}
+	if len(results) == 0 {
+		t.Fatalf("expected surviving RakNet ping candidates, got 0")
+	}
+	winner := results[0]
+	if winner.replies != ecmpRakNetPingCount || winner.sent != ecmpRakNetPingCount {
+		t.Fatalf("expected 5/5 winner, got %d/%d", winner.replies, winner.sent)
+	}
+	if winner.cand.port%4 != 0 || winner.avgMs > 45 {
+		t.Fatalf("expected clean flat port%%4==0 <=45ms winner, got port=%d avgMs=%d maxMs=%d scoreMs=%d",
+			winner.cand.port, winner.avgMs, winner.maxMs, winner.scoreMs)
+	}
+
+	// Verify late KORN 0x1C replies are silently dropped on active game NAT entries
+	// while regular game UDP packets continue to be forwarded with DNAT rewriting.
+	flow := FlowTuple{SrcPort: 54321, DstIP: "127.0.0.1", DstPort: srvPort}
+	mgr.mu.Lock()
+	mgr.insertActiveLocked(&activeNATEntry{
+		flow:       flow,
+		mappedPort: winner.cand.port,
+		isGame:     true,
+		createdAt:  time.Now(),
+	})
+	mgr.mu.Unlock()
+
+	buildInPkt := func(payload []byte) []byte {
+		pkt := make([]byte, 20+8+len(payload))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = 17
+		copy(pkt[12:16], net.IPv4(127, 0, 0, 1).To4())
+		copy(pkt[16:20], net.IPv4(192, 168, 0, 100).To4())
+		binary.BigEndian.PutUint16(pkt[20:22], srvPort)
+		binary.BigEndian.PutUint16(pkt[22:24], winner.cand.port)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
+		copy(pkt[28:], payload)
+		return pkt
+	}
+
+	forwarded := 0
+	var lastDstPort uint16
+	sendFn := func(out []byte, _ *wdAddress) {
+		forwarded++
+		lastDstPort = binary.BigEndian.Uint16(out[22:24])
+	}
+	var dummyAddr wdAddress
+	latePong := make([]byte, 40)
+	latePong[0] = 0x1C
+	binary.BigEndian.PutUint64(latePong[1:9], rakNetProbeMagic|(uint64(winner.cand.slot)<<8)|1)
+	copy(latePong[17:33], rakNetMagic)
+	mgr.handleInboundPacket(buildInPkt(latePong), &dummyAddr, sendFn)
+	if forwarded != 0 {
+		t.Fatalf("expected delayed KORN 0x1C pong dropped on active game NAT entry, got forwarded=%d", forwarded)
+	}
+
+	gameReply := make([]byte, 32)
+	gameReply[0] = 0x06
+	copy(gameReply[1:17], rakNetMagic)
+	mgr.handleInboundPacket(buildInPkt(gameReply), &dummyAddr, sendFn)
+	if forwarded != 1 || lastDstPort != flow.SrcPort {
+		t.Fatalf("expected regular game reply forwarded with dstPort=%d, got forwarded=%d dstPort=%d",
+			flow.SrcPort, forwarded, lastDstPort)
 	}
 }
 
@@ -685,24 +824,24 @@ func TestDiscordInboundSilenceAutoRepunchAndRecovery(t *testing.T) {
 		t.Fatalf("expected no repunch below 5s silence threshold")
 	}
 
-	// 3. >=5s inbound silence triggers attempt #1, enforces 10s cooldown, #2 at +10s, #3 at +20s, caps at 3.
+	// 3. >=5s inbound silence triggers attempt #1, enforces 3s cooldown, #2 at +3s, #3 at +6s, caps at 3.
 	t5 := t0 + int64(5*time.Second)
 	att, sil, ok := entry.noteOutbound(t5)
 	if !ok || att != 1 || sil != 5 {
 		t.Fatalf("expected attempt #1 at 5s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
 	}
-	if _, _, ok := entry.noteOutbound(t5 + int64(9*time.Second)); ok {
-		t.Fatalf("expected 10s cooldown to block retry at +9s")
+	if _, _, ok := entry.noteOutbound(t5 + int64(2*time.Second)); ok {
+		t.Fatalf("expected 3s cooldown to block retry at +2s")
 	}
-	att, sil, ok = entry.noteOutbound(t5 + int64(10*time.Second))
-	if !ok || att != 2 || sil != 15 {
-		t.Fatalf("expected attempt #2 at 15s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	att, sil, ok = entry.noteOutbound(t5 + int64(3*time.Second))
+	if !ok || att != 2 || sil != 8 {
+		t.Fatalf("expected attempt #2 at 8s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
 	}
-	att, sil, ok = entry.noteOutbound(t5 + int64(20*time.Second))
-	if !ok || att != 3 || sil != 25 {
-		t.Fatalf("expected attempt #3 at 25s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	att, sil, ok = entry.noteOutbound(t5 + int64(6*time.Second))
+	if !ok || att != 3 || sil != 11 {
+		t.Fatalf("expected attempt #3 at 11s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
 	}
-	if _, _, ok := entry.noteOutbound(t5 + int64(35*time.Second)); ok {
+	if _, _, ok := entry.noteOutbound(t5 + int64(15*time.Second)); ok {
 		t.Fatalf("expected repunch cap at %d attempts", discordRepunchMaxAttempts)
 	}
 
@@ -1164,6 +1303,165 @@ func TestECMPInvalidateAndWarmStandbyEvictsOldAndRefreshes(t *testing.T) {
 	sb := m.standby[srv]
 	m.mu.Unlock()
 	t.Fatalf("expected standby refreshed to port=%d even with recent lastStandbyAttempt, got %+v", newPort, sb)
+}
+
+func TestECMPRotateFlowToStandbyLiveFailoverAndEmergencyWarm(t *testing.T) {
+	makeCand := func(t *testing.T) (*net.UDPConn, uint16) {
+		t.Helper()
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP: %v", err)
+		}
+		return c, uint16(c.LocalAddr().(*net.UDPAddr).Port)
+	}
+
+	// Subtest A: Live atomic failover replaces activeNATEntry without mutating old entry,
+	// disables DSCP, updates inSnap/outSnap atomically, closes oldConn, and rejects empty/expired standby.
+	m := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	m.standbyRetryDelay = 15 * time.Millisecond
+	defer m.Stop()
+
+	srv := ecmpServerKey{DstIP: "127.0.0.1", DstPort: 19326}
+	oldConn, oldPort := makeCand(t)
+	newConn, newPort := makeCand(t)
+	replenishConn, replenishPort := makeCand(t)
+
+	m.probeServerHook = func(got ecmpServerKey) ([]probeResult, int) {
+		return []probeResult{{cand: &probeCandidate{port: replenishPort, conn: replenishConn}, replies: ecmpDiscordProbeCount, avgMs: 29, scoreMs: 29}}, ecmpDiscordProbeCandidates
+	}
+
+	flow := FlowTuple{SrcPort: 59120, DstIP: srv.DstIP, DstPort: srv.DstPort}
+	t0 := time.Now().Add(-8 * time.Second).UnixNano()
+	oldEntry := &activeNATEntry{
+		flow:        flow,
+		mappedPort:  oldPort,
+		reserveConn: oldConn,
+		probeRTTMs:  24,
+		createdAt:   time.Now().Add(-20 * time.Minute),
+	}
+	oldEntry.lastSeen.Store(time.Now().UnixNano())
+	oldEntry.lastInSeen.Store(t0)
+	oldEntry.repunchCount.Store(2)
+
+	m.mu.Lock()
+	m.active[flow] = oldEntry
+	m.publishSnapshotsLocked()
+	// Empty standby must fail cleanly without disturbing active flow.
+	m.mu.Unlock()
+	if got, p, ok := m.RotateFlowToStandby(flow); ok || got != nil || p != 0 {
+		t.Fatalf("expected RotateFlowToStandby false on empty standby, got (%v, %d, %v)", got, p, ok)
+	}
+
+	// Expired standby must fail cleanly.
+	expConn, expPort := makeCand(t)
+	defer expConn.Close()
+	m.mu.Lock()
+	m.standby[srv] = &standbyPort{port: expPort, conn: expConn, rttMs: 25, probedAt: time.Now().Add(-ecmpStandbyTTL - time.Second)}
+	m.mu.Unlock()
+	if got, p, ok := m.RotateFlowToStandby(flow); ok || got != nil || p != 0 {
+		t.Fatalf("expected RotateFlowToStandby false on expired standby, got (%v, %d, %v)", got, p, ok)
+	}
+
+	// Fresh standby triggers atomic failover.
+	m.mu.Lock()
+	m.standby[srv] = &standbyPort{port: newPort, conn: newConn, rttMs: 27, probedAt: time.Now()}
+	m.mu.Unlock()
+
+	rotated, gotOldPort, ok := m.RotateFlowToStandby(flow)
+	if !ok || rotated == nil || gotOldPort != oldPort {
+		t.Fatalf("expected RotateFlowToStandby success oldPort=%d, got ok=%v oldPort=%d", oldPort, ok, gotOldPort)
+	}
+	if rotated == oldEntry || oldEntry.mappedPort != oldPort {
+		t.Fatalf("RotateFlowToStandby must allocate new immutable entry without mutating old entry")
+	}
+	if rotated.mappedPort != newPort || rotated.probeRTTMs != 27 || !rotated.dscpDisabled.Load() {
+		t.Fatalf("unexpected rotated entry: mapped=%d rtt=%d dscpDisabled=%v", rotated.mappedPort, rotated.probeRTTMs, rotated.dscpDisabled.Load())
+	}
+	if cur := m.LookupOutbound(flow); cur != rotated {
+		t.Fatalf("LookupOutbound did not return rotated entry")
+	}
+
+	// Verify oldConn was closed outside m.mu.
+	if _, err := oldConn.WriteToUDP([]byte{0x00}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(srv.DstPort)}); err == nil {
+		t.Fatalf("expected oldConn closed after RotateFlowToStandby")
+	}
+
+	// Verify inSnap dropped oldPort and routes newPort -> flow.SrcPort while clearing repunchCount.
+	inMap := m.inSnap.Load()
+	if inMap == nil || (*inMap)[natInKey{SrcIP: srv.DstIP, SrcPort: srv.DstPort, MappedDstPort: oldPort}] != nil {
+		t.Fatalf("expected oldPort %d removed from inSnap", oldPort)
+	}
+	inPkt := make([]byte, 20+8+16)
+	inPkt[0] = 0x45
+	binary.BigEndian.PutUint16(inPkt[2:4], uint16(len(inPkt)))
+	inPkt[8] = 64
+	inPkt[9] = 17
+	copy(inPkt[12:16], net.IPv4(127, 0, 0, 1).To4())
+	copy(inPkt[16:20], net.IPv4(192, 168, 0, 100).To4())
+	binary.BigEndian.PutUint16(inPkt[20:22], srv.DstPort)
+	binary.BigEndian.PutUint16(inPkt[22:24], newPort)
+	binary.BigEndian.PutUint16(inPkt[24:26], uint16(8+16))
+	inPkt[28] = 0x80 // RTP voice packet
+
+	var dummy wdAddress
+	forwarded := false
+	var gotDst uint16
+	m.handleInboundPacket(inPkt, &dummy, func(out []byte, _ *wdAddress) {
+		forwarded = true
+		gotDst = binary.BigEndian.Uint16(out[22:24])
+	})
+	if !forwarded || gotDst != flow.SrcPort {
+		t.Fatalf("expected inbound packet on newPort %d forwarded to %d, got forwarded=%v dst=%d", newPort, flow.SrcPort, forwarded, gotDst)
+	}
+	if rc := rotated.repunchCount.Load(); rc != 0 {
+		t.Fatalf("expected repunchCount cleared after inbound packet on rotated port, got %d", rc)
+	}
+
+	// Subtest B: Emergency warm accepts 5/5 port even when ISP base RTT drifted (+68ms > +35ms cap).
+	m2 := newECMPManager(nil, Options{IncludeDiscordVoice: true, DiscordECMPPinning: true})
+	m2.standbyRetryDelay = 15 * time.Millisecond
+	defer m2.Stop()
+
+	srv2 := ecmpServerKey{DstIP: "127.0.0.1", DstPort: 19335}
+	driftConn, driftPort := makeCand(t)
+	active2 := &activeNATEntry{
+		flow:       FlowTuple{SrcPort: 59121, DstIP: srv2.DstIP, DstPort: srv2.DstPort},
+		mappedPort: 59121,
+		probeRTTMs: 24,
+		createdAt:  time.Now(),
+	}
+	active2.lastSeen.Store(time.Now().UnixNano())
+	m2.mu.Lock()
+	m2.active[active2.flow] = active2
+	m2.mu.Unlock()
+
+	calls := 0
+	var callsMu sync.Mutex
+	m2.probeServerHook = func(got ecmpServerKey) ([]probeResult, int) {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		return []probeResult{{cand: &probeCandidate{port: driftPort, conn: driftConn}, replies: ecmpDiscordProbeCount, avgMs: 92, scoreMs: 92}}, ecmpDiscordProbeCandidates
+	}
+
+	m2.InvalidateAndWarmStandby(srv2)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		m2.mu.Lock()
+		sb := m2.standby[srv2]
+		m2.mu.Unlock()
+		if sb != nil && sb.port == driftPort {
+			callsMu.Lock()
+			gotCalls := calls
+			callsMu.Unlock()
+			if gotCalls != 1 {
+				t.Fatalf("expected emergency warm to accept 92ms 5/5 on attempt #1, got %d attempts", gotCalls)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("emergency warm failed to accept 92ms 5/5 port under ISP RTT drift")
 }
 
 func TestSelectCleanSTUNSocketPicksFastZeroLossPort(t *testing.T) {

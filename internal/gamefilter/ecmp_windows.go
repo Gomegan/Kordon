@@ -22,9 +22,15 @@ const (
 	maxActiveNATMappings             = 24
 	ecmpProbeCandidates              = 8
 	ecmpDiscordProbeCandidates       = 20
+	ecmpRakNetProbeCandidates        = 16
 	ecmpRobloxRaceCandidates         = 16
 	ecmpDiscordProbeCount            = 5
 	ecmpDiscordEarlyGraceThresholdMs = 60
+	ecmpRakNetPingCount              = 5
+	ecmpRakNetPingSpacing            = 30 * time.Millisecond
+	ecmpRakNetPingDetectTimeout      = 220 * time.Millisecond
+	ecmpRakNetPingHardTimeout        = 550 * time.Millisecond
+	ecmpRakNetEarlyGraceThresholdMs  = 60
 	ecmpProbeSpacing                 = 25 * time.Millisecond
 	ecmpGameProbeCount               = 4
 	ecmpGameProbeSpacing             = 45 * time.Millisecond
@@ -35,15 +41,15 @@ const (
 	maxConcurrentGameProbes          = 3
 	maxConcurrentDiscordProbes       = 4
 	maxDiscordWaitersPerServer       = 4
-	ecmpStandbyTTL                   = 2 * time.Minute
-	ecmpStandbyRefreshAge            = 60 * time.Second
+	ecmpStandbyTTL                   = 90 * time.Second
+	ecmpStandbyRefreshAge            = 45 * time.Second
 	ecmpStandbyWarmMaxAttempts       = 3
 	ecmpStandbyWarmRetryDelay        = 5 * time.Second
 	ecmpStandbyMaxRTTDeltaMs         = 35
 	ecmpFallbackCooldown             = 3 * time.Minute
-	discordInboundSilenceThreshold  = 5 * time.Second
-	discordRepunchCooldown          = 10 * time.Second
-	discordRepunchMaxAttempts       = 3
+	discordInboundSilenceThreshold   = 5 * time.Second
+	discordRepunchCooldown           = 3 * time.Second
+	discordRepunchMaxAttempts        = 3
 	probeKindNone             uint8 = 0
 	probeKindDiscord          uint8 = 1
 	probeKindGame             uint8 = 2
@@ -163,6 +169,7 @@ func discordProbeSSRC(slot uint8, probeIdx int) uint32 {
 
 type probeResult struct {
 	cand     *probeCandidate
+	sent     int
 	replies  int
 	avgMs    int64
 	minMs    int64
@@ -629,8 +636,9 @@ func (m *ecmpManager) runDiscordProbe(srv ecmpServerKey) ([]probeResult, int) {
 	return m.probeServer(srv)
 }
 
-// InvalidateAndWarmStandby drops any cached standby port for srv, resets its 60s refresh throttle,
-// and immediately triggers a bounded background search for a fresh 0%-loss branch.
+// InvalidateAndWarmStandby drops any cached standby port for srv, resets its refresh throttle,
+// and immediately triggers an emergency bounded background search for a fresh branch (immune to
+// base-RTT drift so mid-call blackout failover never starves).
 func (m *ecmpManager) InvalidateAndWarmStandby(srv ecmpServerKey) {
 	m.mu.Lock()
 	if m.stopped {
@@ -648,7 +656,58 @@ func (m *ecmpManager) InvalidateAndWarmStandby(srv ecmpServerKey) {
 	if oldConn != nil {
 		_ = oldConn.Close()
 	}
-	m.scheduleStandbyWarm(srv, 0)
+	m.scheduleStandbyWarmOpts(srv, 0, true)
+}
+
+// RotateFlowToStandby atomically replaces a stalled active Discord Voice/Stream NAT mapping
+// with a fresh standby port (allocating a new immutable *activeNATEntry so lock-free readers
+// remain race-free), disables DSCP on the rotated entry, closes the old reservation socket
+// outside m.mu, and immediately schedules an emergency standby replenishment.
+func (m *ecmpManager) RotateFlowToStandby(flow FlowTuple) (*activeNATEntry, uint16, bool) {
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil, 0, false
+	}
+	old := m.active[flow]
+	if old == nil || old.isGame {
+		m.mu.Unlock()
+		return nil, 0, false
+	}
+	srv := ecmpServerKey{DstIP: old.flow.DstIP, DstPort: old.flow.DstPort}
+	sb := m.standby[srv]
+	if sb == nil || sb.conn == nil || sb.port == 0 || sb.port == old.mappedPort || time.Since(sb.probedAt) > ecmpStandbyTTL {
+		m.mu.Unlock()
+		return nil, 0, false
+	}
+	delete(m.standby, srv)
+
+	nowNS := time.Now().UnixNano()
+	newEntry := &activeNATEntry{
+		flow:        old.flow,
+		mappedPort:  sb.port,
+		reserveConn: sb.conn,
+		probeRTTMs:  sb.rttMs,
+		createdAt:   old.createdAt,
+	}
+	newEntry.dscpDisabled.Store(true)
+	newEntry.lastSeen.Store(nowNS)
+	newEntry.lastOutSeen.Store(nowNS)
+	newEntry.lastInSeen.Store(old.lastInSeen.Load())
+	newEntry.lastRepunch.Store(old.lastRepunch.Load())
+	newEntry.repunchCount.Store(old.repunchCount.Load())
+
+	oldPort := old.mappedPort
+	oldConn := old.reserveConn
+	m.active[flow] = newEntry
+	m.publishSnapshotsLocked()
+	m.mu.Unlock()
+
+	if oldConn != nil {
+		_ = oldConn.Close()
+	}
+	m.scheduleStandbyWarmOpts(srv, time.Second, true)
+	return newEntry, oldPort, true
 }
 
 func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ecmpOutboundSender) {
@@ -856,6 +915,10 @@ func (m *ecmpManager) runInitialProbe(flow FlowTuple, ownerExe string, sendFn ec
 }
 
 func (m *ecmpManager) scheduleStandbyWarm(srv ecmpServerKey, delay time.Duration) {
+	m.scheduleStandbyWarmOpts(srv, delay, false)
+}
+
+func (m *ecmpManager) scheduleStandbyWarmOpts(srv ecmpServerKey, delay time.Duration, emergency bool) {
 	m.mu.Lock()
 	if m.stopped || m.warming[srv] {
 		m.mu.Unlock()
@@ -917,7 +980,16 @@ func (m *ecmpManager) scheduleStandbyWarm(srv ecmpServerKey, delay time.Duration
 				continue
 			}
 			best := results[0]
-			if best.replies < ecmpDiscordProbeCount || (activeBestRTTMs > 0 && best.avgMs > activeBestRTTMs+ecmpStandbyMaxRTTDeltaMs) {
+			if emergency {
+				minReplies := ecmpDiscordProbeCount
+				if attempt == ecmpStandbyWarmMaxAttempts-1 {
+					minReplies = ecmpDiscordProbeCount - 1
+				}
+				if best.replies < minReplies {
+					closeProbeResults(results, -1, -1)
+					continue
+				}
+			} else if best.replies < ecmpDiscordProbeCount || (activeBestRTTMs > 0 && best.avgMs > activeBestRTTMs+ecmpStandbyMaxRTTDeltaMs) {
 				closeProbeResults(results, -1, -1)
 				continue
 			}
@@ -1100,8 +1172,13 @@ func (m *ecmpManager) runGameInitialProbe(flow FlowTuple, ownerExe string, proto
 		if ownerExe != "" {
 			procTag = "[" + ownerExe + "] "
 		}
-		log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d (%s) -> чистый порт :%d (%d мс, разброс ветки %d..%d мс, 0%% потерь | ответило %d/%d, порты %d..%d мс)",
-			procTag, srv.DstIP, srv.DstPort, proto, entry.mappedPort, winner.avgMs, winner.minMs, winner.maxMs, len(results), totalTested, minMs, maxMs)
+		sent := winner.sent
+		if sent <= 0 {
+			sent = ecmpGameProbeCount
+		}
+		lossPct := max(0, ((sent-winner.replies)*100)/sent)
+		log.Printf("[gamefilter] ECMP Smart-Port %s%s:%d (%s) -> чистый порт :%d (%d мс, разброс ветки %d..%d мс, %d%% потерь | ответило %d/%d, порты %d..%d мс)",
+			procTag, srv.DstIP, srv.DstPort, proto, entry.mappedPort, winner.avgMs, winner.minMs, winner.maxMs, lossPct, len(results), totalTested, minMs, maxMs)
 	}
 }
 
@@ -1592,10 +1669,223 @@ func (m *ecmpManager) bindGameCandidateSockets(count int) []*probeCandidate {
 	return cands
 }
 
-// probeGameServer opens up to ecmpProbeCandidates local UDP sockets strictly inside 43000..43127,
-// sends staggered stateless Probe #1 (punched with ACTIVE_GAME_UDP fakes in runLoop) plus 3 pure-RTT
-// probes spaced 45ms apart, and ranks candidates best-first by reply count then (maxMs + jitterMs)
-// so a flat low-jitter branch always beats an oscillating congested branch.
+// probeRakNetPing races ecmpRakNetPingCount correlated ID_UNCONNECTED_PING (0x01) probes per
+// candidate socket and matches each 0x1C pong by its echoed probe index (eliminating RTT shift
+// when probe #0 is dropped). If no candidate answers within ecmpRakNetPingDetectTimeout, it returns
+// nil WITHOUT closing cands so probeGameServer can fall back seamlessly to 0x05 OCR1.
+func (m *ecmpManager) probeRakNetPing(remote *net.UDPAddr, cands []*probeCandidate) []probeResult {
+	resCh := make(chan probeResult, len(cands))
+	hardDeadline := time.Now().Add(ecmpRakNetPingHardTimeout)
+
+	var probeWG sync.WaitGroup
+	for idx, c := range cands {
+		probeWG.Add(1)
+		go func(i int, cand *probeCandidate) {
+			defer probeWG.Done()
+			if i > 0 {
+				select {
+				case <-m.stopCh:
+					resCh <- probeResult{cand: cand, sent: ecmpRakNetPingCount}
+					return
+				case <-time.After(time.Duration(i*4) * time.Millisecond):
+				}
+			}
+			_ = cand.conn.SetReadDeadline(hardDeadline)
+
+			var sentNano [ecmpRakNetPingCount]atomic.Int64
+			sentNano[0].Store(time.Now().UnixNano())
+			if _, err := cand.conn.WriteToUDP(BuildRakNetUnconnectedPing(cand.slot, 0), remote); err != nil {
+				resCh <- probeResult{cand: cand, sent: ecmpRakNetPingCount}
+				return
+			}
+
+			probeDone := make(chan struct{})
+			sendDone := make(chan struct{})
+			go func() {
+				defer close(sendDone)
+				for s := 1; s < ecmpRakNetPingCount; s++ {
+					select {
+					case <-m.stopCh:
+						return
+					case <-probeDone:
+						return
+					case <-time.After(ecmpRakNetPingSpacing):
+					}
+					sentNano[s].Store(time.Now().UnixNano())
+					_, _ = cand.conn.WriteToUDP(BuildRakNetUnconnectedPing(cand.slot, s), remote)
+				}
+			}()
+
+			buf := make([]byte, 2048)
+			var seen [ecmpRakNetPingCount]bool
+			var rtts [ecmpRakNetPingCount]int64
+			gotCnt := 0
+			for gotCnt < ecmpRakNetPingCount {
+				n, _, err := cand.conn.ReadFromUDP(buf)
+				if err != nil {
+					if isUDPMsgSizeErr(err) {
+						continue
+					}
+					break
+				}
+				pIdx, ok := ParseRakNetUnconnectedPong(buf[:n], cand.slot)
+				if !ok || pIdx < 0 || pIdx >= ecmpRakNetPingCount || seen[pIdx] {
+					continue
+				}
+				seen[pIdx] = true
+				baseNano := sentNano[pIdx].Load()
+				if baseNano <= 0 {
+					continue
+				}
+				rtts[pIdx] = max(int64(1), time.Since(time.Unix(0, baseNano)).Milliseconds())
+				gotCnt++
+			}
+			close(probeDone)
+			<-sendDone
+
+			out := probeResult{cand: cand, sent: ecmpRakNetPingCount, replies: gotCnt}
+			if gotCnt > 0 {
+				var samples []int64
+				for s := 1; s < ecmpRakNetPingCount; s++ {
+					if seen[s] {
+						samples = append(samples, rtts[s])
+					}
+				}
+				if len(samples) == 0 && seen[0] {
+					samples = append(samples, rtts[0])
+				}
+				if len(samples) > 0 {
+					var sum int64
+					minV, maxV := samples[0], samples[0]
+					for _, v := range samples {
+						sum += v
+						if v < minV {
+							minV = v
+						}
+						if v > maxV {
+							maxV = v
+						}
+					}
+					out.avgMs = sum / int64(len(samples))
+					out.minMs = minV
+					out.maxMs = maxV
+					out.jitterMs = maxV - minV
+					out.scoreMs = out.maxMs + out.jitterMs
+				}
+			}
+			resCh <- out
+		}(idx, c)
+	}
+
+	var good []probeResult
+	var failed []*probeCandidate
+	anyReply := false
+	fullCount := 0
+	fastFullCount := 0
+	received := 0
+
+	detectTimer := time.NewTimer(ecmpRakNetPingDetectTimeout)
+	defer detectTimer.Stop()
+	var detectCh <-chan time.Time = detectTimer.C
+
+	var graceTimer <-chan time.Time
+	deadlineTimer := time.NewTimer(ecmpRakNetPingHardTimeout)
+	defer deadlineTimer.Stop()
+
+collectLoop:
+	for received < len(cands) {
+		select {
+		case <-m.stopCh:
+			break collectLoop
+		case r := <-resCh:
+			received++
+			if r.replies > 0 {
+				if !anyReply {
+					anyReply = true
+					detectTimer.Stop()
+					detectCh = nil
+				}
+				good = append(good, r)
+				if r.replies >= ecmpRakNetPingCount {
+					fullCount++
+					if r.avgMs <= ecmpRakNetEarlyGraceThresholdMs {
+						fastFullCount++
+					}
+					if (fastFullCount >= 3 || fullCount >= 6) && graceTimer == nil {
+						graceTimer = time.After(35 * time.Millisecond)
+					}
+				}
+			} else {
+				failed = append(failed, r.cand)
+			}
+		case <-detectCh:
+			if !anyReply {
+				break collectLoop
+			}
+		case <-graceTimer:
+			break collectLoop
+		case <-deadlineTimer.C:
+			break collectLoop
+		}
+	}
+
+	nowPast := time.Now().Add(-time.Second)
+	for _, c := range cands {
+		isKept := false
+		for _, g := range good {
+			if g.cand == c {
+				isKept = true
+				break
+			}
+		}
+		if !isKept {
+			_ = c.conn.SetReadDeadline(nowPast)
+		}
+	}
+	probeWG.Wait()
+
+	for len(resCh) > 0 {
+		r := <-resCh
+		if r.replies > 0 {
+			good = append(good, r)
+		} else {
+			failed = append(failed, r.cand)
+		}
+	}
+
+	if len(good) == 0 {
+		for _, c := range cands {
+			_ = c.conn.SetReadDeadline(time.Time{})
+		}
+		return nil
+	}
+
+	for _, c := range failed {
+		_ = c.conn.Close()
+	}
+	for _, g := range good {
+		_ = g.cand.conn.SetReadDeadline(time.Time{})
+	}
+
+	sort.Slice(good, func(i, j int) bool {
+		if good[i].replies != good[j].replies {
+			return good[i].replies > good[j].replies
+		}
+		if good[i].scoreMs != good[j].scoreMs {
+			return good[i].scoreMs < good[j].scoreMs
+		}
+		if good[i].avgMs != good[j].avgMs {
+			return good[i].avgMs < good[j].avgMs
+		}
+		return good[i].minMs < good[j].minMs
+	})
+	return good
+}
+
+// probeGameServer opens up to ecmpProbeCandidates (or ecmpRakNetProbeCandidates for RakNet)
+// local UDP sockets strictly inside 43000..43127, runs correlated 0x01->0x1C UnconnectedPing first
+// for ProtoRakNet (falling back cleanly to 0x05 OCR1 if disabled), and ranks candidates best-first
+// by reply count then (maxMs + jitterMs) so a flat low-jitter branch beats an oscillating branch.
 func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProto, reqPayload []byte) ([]probeResult, int) {
 	dstIP := net.ParseIP(srv.DstIP).To4()
 	if dstIP == nil || srv.DstPort == 0 || len(reqPayload) == 0 {
@@ -1603,7 +1893,11 @@ func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProt
 	}
 	remote := &net.UDPAddr{IP: dstIP, Port: int(srv.DstPort)}
 
-	cands := m.bindGameCandidateSockets(ecmpProbeCandidates)
+	candCount := ecmpProbeCandidates
+	if proto == ProtoRakNet {
+		candCount = ecmpRakNetProbeCandidates
+	}
+	cands := m.bindGameCandidateSockets(candCount)
 	if len(cands) == 0 {
 		return nil, 0
 	}
@@ -1624,6 +1918,26 @@ func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProt
 		m.mu.Unlock()
 	}()
 
+	if proto == ProtoRakNet {
+		if good := m.probeRakNetPing(remote, cands); len(good) > 0 {
+			return good, len(cands)
+		}
+		if m.stopping.Load() {
+			for _, c := range cands {
+				_ = c.conn.Close()
+			}
+			return nil, len(cands)
+		}
+		select {
+		case <-m.stopCh:
+			for _, c := range cands {
+				_ = c.conn.Close()
+			}
+			return nil, len(cands)
+		default:
+		}
+	}
+
 	resCh := make(chan probeResult, len(cands))
 	startAt := time.Now()
 	hardDeadline := startAt.Add(ecmpGameProbeHardTimeout)
@@ -1636,7 +1950,7 @@ func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProt
 			if i > 0 {
 				select {
 				case <-m.stopCh:
-					resCh <- probeResult{cand: cand}
+					resCh <- probeResult{cand: cand, sent: ecmpGameProbeCount}
 					return
 				case <-time.After(time.Duration(i*6) * time.Millisecond):
 				}
@@ -1647,7 +1961,7 @@ func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProt
 			t1 := time.Now()
 			sentNano[0].Store(t1.UnixNano())
 			if _, err := cand.conn.WriteToUDP(reqPayload, remote); err != nil {
-				resCh <- probeResult{cand: cand}
+				resCh <- probeResult{cand: cand, sent: ecmpGameProbeCount}
 				return
 			}
 
@@ -1696,7 +2010,7 @@ func (m *ecmpManager) probeGameServer(srv ecmpServerKey, proto GameHandshakeProt
 			close(probeDone)
 			<-sendDone
 
-			out := probeResult{cand: cand, replies: gotCnt}
+			out := probeResult{cand: cand, sent: ecmpGameProbeCount, replies: gotCnt}
 			if gotCnt > 0 {
 				samples := rtts[0:1]
 				if gotCnt >= 2 {
@@ -2262,6 +2576,9 @@ func (m *ecmpManager) handleInboundPacket(pkt []byte, addr *wdAddress, sendFn fu
 			// Drop delayed Kordon echo probe replies and stray QUIC v1 Long Header replies
 			// (triggered by ACTIVE_DISCORD_UDP.bin) on an already-promoted Discord NAT port.
 			if !entry.isGame && (IsKordonProbeDiscoveryResponse(pkt) || IsInboundQUICLongHeader(pkt)) {
+				return
+			}
+			if entry.isGame && IsKordonRakNetProbeReply(pkt) {
 				return
 			}
 			if recovered, attempts := entry.noteInbound(time.Now().UnixNano()); recovered && !entry.isGame {

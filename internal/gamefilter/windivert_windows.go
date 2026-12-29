@@ -678,9 +678,19 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		if ecmpMgr != nil {
 			if entry := ecmpMgr.LookupOutbound(key); entry != nil {
 				repunchAttempt, silentSec, shouldRepunch := entry.noteOutbound(time.Now().UnixNano())
-				if shouldRepunch && repunchAttempt == 1 {
-					entry.dscpDisabled.Store(true)
-					ecmpMgr.InvalidateAndWarmStandby(ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort})
+				var rotatedOldPort uint16
+				didRotate := false
+				if shouldRepunch {
+					if repunchAttempt == 1 {
+						entry.dscpDisabled.Store(true)
+						ecmpMgr.InvalidateAndWarmStandby(ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort})
+					} else if rotated, oldPort, ok := ecmpMgr.RotateFlowToStandby(entry.flow); ok {
+						entry = rotated
+						rotatedOldPort = oldPort
+						didRotate = true
+					} else {
+						ecmpMgr.InvalidateAndWarmStandby(ecmpServerKey{DstIP: entry.flow.DstIP, DstPort: entry.flow.DstPort})
+					}
 				}
 				RewriteUDPSrcPort(pkt, entry.mappedPort)
 				if e.dscpWanted.Load() && !entry.dscpDisabled.Load() {
@@ -700,6 +710,9 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 					if repunchAttempt == 1 {
 						log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — сброс DSCP в 0, перепрогрев standby и повторный пробой ТСПУ (#%d/%d)",
 							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+					} else if didRotate {
+						log.Printf("[gamefilter] Discord Voice/Stream %s:%d: порт :%d не ответил за %dс — аварийное переключение на свежий порт :%d (%d мс, DSCP=0, #%d/%d)",
+							entry.flow.DstIP, entry.flow.DstPort, rotatedOldPort, silentSec, entry.mappedPort, entry.probeRTTMs, repunchAttempt, discordRepunchMaxAttempts)
 					} else {
 						log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — повторный пробой ТСПУ (#%d/%d)",
 							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
@@ -768,25 +781,33 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// Skips the first 3s after GameFilter startup so mid-match sockets live before restart are untouched.
 		now := time.Now()
 		if !isDiscord && opts.IncludeGames && opts.GameECMPPinning && ecmpMgr != nil && ecmpMgr.Available() &&
-			flows[key] == nil && now.Sub(engineStartedAt) > 3*time.Second && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
-			if proto, payload := DetectGameStatelessHandshake(pkt, ownerExe); proto != ProtoNone {
+			(flows[key] == nil || flows[key].count <= 4) && now.Sub(engineStartedAt) > 3*time.Second && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
+			if flows[key] == nil {
+				if proto, payload := DetectGameStatelessHandshake(pkt, ownerExe); proto != ProtoNone {
+					if ecmpMgr.StartGameProbeAndBind(key, ownerExe, proto, payload, pkt, addr, asyncSender) {
+						e.handshakes.Add(1)
+						continue
+					}
+				} else if proto, rnaPayload := DetectRobloxRnaHandshake(pkt, ownerExe); proto != ProtoNone {
+					if ecmpMgr.StartFirstReplyRaceAndBind(key, ownerExe, proto, rnaPayload, pkt, addr, asyncSender) {
+						e.handshakes.Add(1)
+						continue
+					}
+				} else if ecmpMgr.HasActiveGameServer(dstIPStr) {
+					if _, qosPayload := DetectActiveMatchQoSHandshake(pkt, ownerExe); len(qosPayload) > 0 {
+						if entry, ok := ecmpMgr.TryAssignOrWarmGameQoS(key, ownerExe, qosPayload); ok {
+							RewriteUDPSrcPort(pkt, entry.mappedPort)
+							api.calcPacketChecksums(pkt, &addr)
+							api.sendPacket(curH, pkt, &addr)
+							continue
+						}
+					}
+				}
+			} else if proto, payload := DetectGameStatelessHandshake(pkt, ownerExe); proto == ProtoRakNet {
+				// Minecraft Bedrock may send 1-4 UnconnectedPing (0x01) packets on the same socket before OCR1 (0x05).
 				if ecmpMgr.StartGameProbeAndBind(key, ownerExe, proto, payload, pkt, addr, asyncSender) {
 					e.handshakes.Add(1)
 					continue
-				}
-			} else if proto, rnaPayload := DetectRobloxRnaHandshake(pkt, ownerExe); proto != ProtoNone {
-				if ecmpMgr.StartFirstReplyRaceAndBind(key, ownerExe, proto, rnaPayload, pkt, addr, asyncSender) {
-					e.handshakes.Add(1)
-					continue
-				}
-			} else if ecmpMgr.HasActiveGameServer(dstIPStr) {
-				if _, qosPayload := DetectActiveMatchQoSHandshake(pkt, ownerExe); len(qosPayload) > 0 {
-					if entry, ok := ecmpMgr.TryAssignOrWarmGameQoS(key, ownerExe, qosPayload); ok {
-						RewriteUDPSrcPort(pkt, entry.mappedPort)
-						api.calcPacketChecksums(pkt, &addr)
-						api.sendPacket(curH, pkt, &addr)
-						continue
-					}
 				}
 			}
 		}

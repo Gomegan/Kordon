@@ -341,13 +341,23 @@ func TestTier1GameStatelessHandshakeDetectionAndFilters(t *testing.T) {
 		return pkt
 	}
 
-	// 1. RakNet OpenConnectionRequest1 (Roblox)
+	// 1. RakNet OpenConnectionRequest1 (Roblox, Minecraft Bedrock including non-standard port 3478)
 	rakReq := make([]byte, 64)
 	rakReq[0] = 0x05
 	copy(rakReq[1:17], rakNetMagic)
 	rakReq[17] = 0x05
 	if proto, _ := DetectGameStatelessHandshake(buildPkt(53640, rakReq), "RobloxPlayerBeta.exe"); proto != ProtoRakNet {
 		t.Fatalf("expected ProtoRakNet for Roblox 0x05 magic, got %v", proto)
+	}
+	for _, mcPort := range []uint16{3478, 19132, 50005} {
+		if proto, _ := DetectGameStatelessHandshake(buildPkt(mcPort, rakReq), "Minecraft.Windows.exe"); proto != ProtoRakNet {
+			t.Fatalf("expected ProtoRakNet for Minecraft Bedrock on port %d, got %v", mcPort, proto)
+		}
+	}
+	for _, blockedExe := range []string{"chrome.exe", "discord.exe"} {
+		if proto, _ := DetectGameStatelessHandshake(buildPkt(3478, rakReq), blockedExe); proto != ProtoNone {
+			t.Fatalf("expected %s excluded from RakNet on port 3478, got %v", blockedExe, proto)
+		}
 	}
 	rakReply := make([]byte, 28)
 	rakReply[0] = 0x06
@@ -369,6 +379,9 @@ func TestTier1GameStatelessHandshakeDetectionAndFilters(t *testing.T) {
 	copy(stunReq[8:20], []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
 	if proto, _ := DetectGameStatelessHandshake(buildPkt(3478, stunReq), "RobloxPlayerBeta.exe"); proto != ProtoNone {
 		t.Fatalf("expected STUN :3478 rejected from Game ECMP (no STUN storm), got %v", proto)
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(3478, stunReq), "Minecraft.Windows.exe"); proto != ProtoNone {
+		t.Fatalf("expected STUN :3478 rejected for Minecraft.Windows.exe, got %v", proto)
 	}
 	if proto, _ := DetectGameStatelessHandshake(buildPkt(19302, stunReq), "game.exe"); proto != ProtoNone {
 		t.Fatalf("expected STUN :19302 rejected from Game ECMP, got %v", proto)
@@ -494,6 +507,76 @@ func TestTier1GameStatelessHandshakeDetectionAndFilters(t *testing.T) {
 				t.Fatalf("expected empty static filter when ECMP disabled, got %q", empty)
 			}
 		}
+	}
+}
+
+func TestRakNetUnconnectedPingPongAndProbeReplyFilter(t *testing.T) {
+	ping := BuildRakNetUnconnectedPing(7, 3)
+	if len(ping) != 33 || ping[0] != 0x01 {
+		t.Fatalf("expected 33-byte 0x01 ping, got len=%d first=0x%02x", len(ping), ping[0])
+	}
+	if !bytes.Equal(ping[9:25], rakNetMagic) {
+		t.Fatalf("missing RakNet magic in ping bytes [9:25]")
+	}
+	gotTS := binary.BigEndian.Uint64(ping[1:9])
+	wantTS := rakNetProbeMagic | (uint64(7) << 8) | 3
+	if gotTS != wantTS {
+		t.Fatalf("unexpected ping timestamp: got %016x want %016x", gotTS, wantTS)
+	}
+	if gotGUID := binary.BigEndian.Uint64(ping[25:33]); gotGUID != (rakNetProbeMagic | 7) {
+		t.Fatalf("unexpected ping client GUID: got %016x", gotGUID)
+	}
+
+	buildPong := func(ts uint64, magic []byte) []byte {
+		p := make([]byte, 40)
+		p[0] = 0x1C
+		binary.BigEndian.PutUint64(p[1:9], ts)
+		binary.BigEndian.PutUint64(p[9:17], 0x1122334455667788)
+		copy(p[17:33], magic)
+		return p
+	}
+	validPong := buildPong(wantTS, rakNetMagic)
+	if idx, ok := ParseRakNetUnconnectedPong(validPong, 7); !ok || idx != 3 {
+		t.Fatalf("expected valid pong (idx=3), got idx=%d ok=%v", idx, ok)
+	}
+	if _, ok := ParseRakNetUnconnectedPong(validPong, 8); ok {
+		t.Fatalf("expected wrong slot rejected")
+	}
+	if _, ok := ParseRakNetUnconnectedPong(buildPong(0x123456789ABCDEF0, rakNetMagic), 7); ok {
+		t.Fatalf("expected non-KORN timestamp rejected")
+	}
+	badMagic := append([]byte(nil), rakNetMagic...)
+	badMagic[15] ^= 0xFF
+	if _, ok := ParseRakNetUnconnectedPong(buildPong(wantTS, badMagic), 7); ok {
+		t.Fatalf("expected wrong RakNet magic rejected")
+	}
+
+	wrapIPv4UDP := func(payload []byte) []byte {
+		pkt := make([]byte, 20+8+len(payload))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		pkt[8] = 64
+		pkt[9] = 17
+		copy(pkt[12:16], net.IPv4(40, 223, 15, 108).To4())
+		copy(pkt[16:20], net.IPv4(192, 168, 0, 100).To4())
+		binary.BigEndian.PutUint16(pkt[20:22], 3478)
+		binary.BigEndian.PutUint16(pkt[22:24], 43010)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
+		copy(pkt[28:], payload)
+		return pkt
+	}
+	if !IsKordonRakNetProbeReply(wrapIPv4UDP(validPong)) {
+		t.Fatalf("expected Kordon KORN 0x1C pong matched by IsKordonRakNetProbeReply")
+	}
+	normalPong := buildPong(0x00000192AABBCCDD, rakNetMagic)
+	if IsKordonRakNetProbeReply(wrapIPv4UDP(normalPong)) {
+		t.Fatalf("normal client RakNet 0x1C pong must NOT be dropped")
+	}
+	ocrReply := make([]byte, 36)
+	ocrReply[0] = 0x06
+	copy(ocrReply[1:17], rakNetMagic)
+	if IsKordonRakNetProbeReply(wrapIPv4UDP(ocrReply)) {
+		t.Fatalf("RakNet 0x06 OpenConnectionReply1 must NOT be dropped")
 	}
 }
 
