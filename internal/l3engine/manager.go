@@ -80,10 +80,15 @@ type StatusSnapshot struct {
 
 // NewManager initializes a Manager for the given engine directory and profile JSON file.
 func NewManager(engineDir, profilePath string) *Manager {
+	p, promotedTo, migrated := loadProfileWithMigration(profilePath)
+	if migrated && profilePath != "" {
+		log.Printf("[l3engine] авто-миграция Discord: fake_badsum_disorder -> %s (из проверенного резерва, 0 сек простоя)", promotedTo)
+		_ = SaveProfile(profilePath, p)
+	}
 	return &Manager{
 		EngineDir:   engineDir,
 		ProfilePath: profilePath,
-		profile:     LoadProfile(profilePath),
+		profile:     p,
 		gameFilter:  gamefilter.NewEngine(),
 	}
 }

@@ -721,10 +721,11 @@ func isFakeStrategy(id string) bool {
 	return id != "seqovl_clean" && id != "hostfakesplit_ts" && id != "direct_none"
 }
 
-// isCleanCFStrategy penalizes fake_rst_disorder on Cloudflare ties because fake RST eviction
-// adds 1.3s stalls on Telegram CF domains and throttles 188.114.96.1 from ~23.8 Mbps down to ~2.8 Mbps.
+// isCleanCFStrategy penalizes fake_rst_disorder (adds 1.3s stalls and throttles CF) and
+// fake_badsum_disorder (bad TCP checksum fakes are dropped by many home routers/NATs, causing
+// occasional 30s Discord gateway WebSocket stalls) on Passed ties for Discord and Cloudflare.
 func isCleanCFStrategy(id string) bool {
-	return id != "fake_rst_disorder"
+	return id != "fake_rst_disorder" && id != "fake_badsum_disorder"
 }
 
 // ytStrategyTier ranks hop-independent YouTube strategies on Passed ties (lower is better):

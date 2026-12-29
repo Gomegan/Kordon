@@ -70,6 +70,15 @@ func (s *ISPProfileStore) Lookup(networkKey string) (ISPProfileEntry, bool) {
 	ent, ok := s.data[networkKey]
 	if ok {
 		ent.FallbackStrategies = cloneFallbackMap(ent.FallbackStrategies)
+		if ent.DiscordStrategy == "fake_badsum_disorder" {
+			if nextDC, nextFB, changed := promoteCleanDiscordFallback(ent.DiscordStrategy, ent.FallbackStrategies[ClassDiscord]); changed {
+				ent.DiscordStrategy = nextDC
+				if ent.FallbackStrategies == nil {
+					ent.FallbackStrategies = make(map[ServiceClass][]string)
+				}
+				ent.FallbackStrategies[ClassDiscord] = nextFB
+			}
+		}
 	}
 	return ent, ok
 }

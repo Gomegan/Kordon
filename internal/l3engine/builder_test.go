@@ -2,6 +2,7 @@ package l3engine
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1209,6 +1210,115 @@ func TestPickTopForClassYouTubePrefersHopIndependentOnTie(t *testing.T) {
 	}
 	if loaded := LoadProfile(newPath); loaded.YouTubeWSMode != "ws-disorder" {
 		t.Fatalf("expected v12 explicit ws-disorder profile to stay ws-disorder, got %q", loaded.YouTubeWSMode)
+	}
+}
+
+func TestDiscordBadsumTiePenaltyAndAutoMigration(t *testing.T) {
+	// 1. Tie-breaking ranks clean strategies ahead of faster-ms fake_badsum_disorder on Discord & Cloudflare.
+	tied := []ClassScore{
+		{StrategyID: "fake_badsum_disorder", Passed: 4, Total: 4, AvgLatencyMs: 80},
+		{StrategyID: "fake_sochi_disorder", Passed: 4, Total: 4, AvgLatencyMs: 140},
+		{StrategyID: "fake_ts_up", Passed: 4, Total: 4, AvgLatencyMs: 160},
+		{StrategyID: "seqovl_clean", Passed: 4, Total: 4, AvgLatencyMs: 60},
+	}
+	for _, cls := range []ServiceClass{ClassDiscord, ClassCloudflare} {
+		got := pickTopForClass(cls, tied, "fake_ts_up", 4)
+		if len(got) != 4 || got[0] != "fake_sochi_disorder" || got[1] != "fake_ts_up" || got[2] != "fake_badsum_disorder" || got[3] != "seqovl_clean" {
+			t.Fatalf("pickTopForClass(%s, tied) = %v, want [fake_sochi_disorder fake_ts_up fake_badsum_disorder seqovl_clean]", cls, got)
+		}
+	}
+
+	// 2. Strictly higher Passed still allows fake_badsum_disorder to win #1 unconditionally.
+	higherPass := []ClassScore{
+		{StrategyID: "fake_sochi_disorder", Passed: 3, Total: 4, AvgLatencyMs: 90},
+		{StrategyID: "fake_badsum_disorder", Passed: 4, Total: 4, AvgLatencyMs: 190},
+	}
+	if got := pickTopForClass(ClassDiscord, higherPass, "fake_ts_up", 2); len(got) == 0 || got[0] != "fake_badsum_disorder" {
+		t.Fatalf("expected strictly higher Passed fake_badsum_disorder (4/4) to win #1, got %v", got)
+	}
+
+	// 3. LoadProfile auto-promotes verified clean fallback ahead of fake_badsum_disorder once.
+	dir := t.TempDir()
+	legacyPath := filepath.Join(dir, "legacy.json")
+	legacyJSON := `{"discord_strategy":"fake_badsum_disorder","fallback_strategies":{"discord":["fake_badsum_disorder","fake_sochi_disorder","fake_ts_up"]}}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy profile: %v", err)
+	}
+	loaded := LoadProfile(legacyPath)
+	if loaded.DiscordStrategy != "fake_sochi_disorder" {
+		t.Fatalf("expected DiscordStrategy promoted to fake_sochi_disorder, got %q", loaded.DiscordStrategy)
+	}
+	wantFB := []string{"fake_sochi_disorder", "fake_ts_up", "fake_badsum_disorder"}
+	gotFB := loaded.FallbackStrategies[ClassDiscord]
+	if len(gotFB) != len(wantFB) || gotFB[0] != wantFB[0] || gotFB[1] != wantFB[1] || gotFB[2] != wantFB[2] {
+		t.Fatalf("unexpected reordered fallback list: got %v want %v", gotFB, wantFB)
+	}
+	if !loaded.DiscordBadsumMigrated {
+		t.Fatalf("expected DiscordBadsumMigrated=true after LoadProfile")
+	}
+
+	// 4. Explicit manual choice saved after migration (discord_badsum_migrated=true) is respected.
+	manualPath := filepath.Join(dir, "manual.json")
+	manualJSON := `{"discord_strategy":"fake_badsum_disorder","discord_badsum_migrated":true,"fallback_strategies":{"discord":["fake_badsum_disorder","fake_sochi_disorder"]}}`
+	if err := os.WriteFile(manualPath, []byte(manualJSON), 0o600); err != nil {
+		t.Fatalf("write manual profile: %v", err)
+	}
+	manual := LoadProfile(manualPath)
+	if manual.DiscordStrategy != "fake_badsum_disorder" {
+		t.Fatalf("expected manual fake_badsum_disorder preserved when already migrated, got %q", manual.DiscordStrategy)
+	}
+
+	// 5. No clean verified fallback -> keep fake_badsum_disorder untouched (never guess untested strategy).
+	solePath := filepath.Join(dir, "sole.json")
+	soleJSON := `{"discord_strategy":"fake_badsum_disorder","fallback_strategies":{"discord":["fake_badsum_disorder"]}}`
+	if err := os.WriteFile(solePath, []byte(soleJSON), 0o600); err != nil {
+		t.Fatalf("write sole profile: %v", err)
+	}
+	sole := LoadProfile(solePath)
+	if sole.DiscordStrategy != "fake_badsum_disorder" || !sole.DiscordBadsumMigrated {
+		t.Fatalf("expected sole fake_badsum_disorder untouched with flag set, got strat=%q migrated=%v", sole.DiscordStrategy, sole.DiscordBadsumMigrated)
+	}
+
+	// 6. NewManager persists the migrated profile to disk.
+	mgrPath := filepath.Join(dir, "mgr-profile.json")
+	if err := os.WriteFile(mgrPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write mgr profile: %v", err)
+	}
+	mgr := NewManager(dir, mgrPath)
+	if mgr.Profile().DiscordStrategy != "fake_sochi_disorder" {
+		t.Fatalf("expected NewManager profile promoted, got %q", mgr.Profile().DiscordStrategy)
+	}
+	raw, err := os.ReadFile(mgrPath)
+	if err != nil {
+		t.Fatalf("re-read migrated profile: %v", err)
+	}
+	var persisted Profile
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatalf("unmarshal persisted profile: %v", err)
+	}
+	if persisted.DiscordStrategy != "fake_sochi_disorder" || !persisted.DiscordBadsumMigrated {
+		t.Fatalf("expected persisted migration on disk, got strat=%q migrated=%v", persisted.DiscordStrategy, persisted.DiscordBadsumMigrated)
+	}
+
+	// 7. ISPProfileStore.Lookup promotes clean verified Discord fallback on cache hit.
+	storePath := filepath.Join(dir, "isp.json")
+	store := NewISPProfileStore(storePath)
+	sig := NetworkSignature{Key: "eth-test", InterfaceName: "Ethernet"}
+	if err := store.Save(sig, Profile{
+		DiscordStrategy: "fake_badsum_disorder",
+		FallbackStrategies: map[ServiceClass][]string{
+			ClassDiscord: {"fake_badsum_disorder", "fake_sochi_disorder", "fake_ts_up"},
+		},
+	}); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+	ent, ok := store.Lookup(sig.Key)
+	if !ok || ent.DiscordStrategy != "fake_sochi_disorder" {
+		t.Fatalf("expected ISPProfileStore.Lookup promoted fake_sochi_disorder, got ok=%v strat=%q", ok, ent.DiscordStrategy)
+	}
+	entFB := ent.FallbackStrategies[ClassDiscord]
+	if len(entFB) != 3 || entFB[0] != "fake_sochi_disorder" || entFB[2] != "fake_badsum_disorder" {
+		t.Fatalf("unexpected ISPProfileStore reordered fallback list: %v", entFB)
 	}
 }
 

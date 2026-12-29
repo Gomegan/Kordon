@@ -139,6 +139,7 @@ type Profile struct {
 	SpotifyUnlockDisabled   bool      `json:"spotify_unlock_disabled,omitempty"`   // opt-out: Smart-DoH SNI-proxy unlock for Spotify Desktop & Web enabled by default
 	DisableAntiDropECH      bool      `json:"disable_anti_drop_ech,omitempty"`      // opt-out: spoofed RST drop + circular + DNS ECH/H3 strip enabled by default
 	DisableNoDriverFallback bool      `json:"disable_nodriver_fallback,omitempty"` // opt-out: zero-driver ByeDPI-grade proxy during FACEIT/Vanguard anti-cheat pause
+	DiscordBadsumMigrated   bool      `json:"discord_badsum_migrated,omitempty"`   // one-time migration guard promoting a verified clean fallback ahead of fake_badsum_disorder
 	TGBridgeDisabled        bool      `json:"tg_bridge_disabled,omitempty"`        // opt-out: built-in MTProto -> CF WebSocket bridge enabled by default (0 CPU when idle)
 	TGBridgePort            int       `json:"tg_bridge_port,omitempty"`
 	TGBridgeSecret          string    `json:"tg_bridge_secret,omitempty"`
@@ -173,22 +174,62 @@ func DefaultProfile() Profile {
 		CoverageMode:        "all_foreign",
 		WatchdogEnabled:     true,
 		AntiCheatAuto:       true,
-		SynthOnStartup:      true,
-		AIUnlockEnabled:     true,
-		TwitchUnlockEnabled: true,
+		SynthOnStartup:        true,
+		AIUnlockEnabled:       true,
+		TwitchUnlockEnabled:   true,
+		DiscordBadsumMigrated: true,
 	}
+}
+
+// promoteCleanDiscordFallback promotes the first verified clean fake strategy from fallbacks
+// ahead of fake_badsum_disorder (keeping fake_badsum_disorder at the tail as a live backup).
+func promoteCleanDiscordFallback(cur string, fallbacks []string) (string, []string, bool) {
+	if cur != "fake_badsum_disorder" {
+		return cur, fallbacks, false
+	}
+	chosen := ""
+	for _, cand := range fallbacks {
+		if cand == "" || cand == "fake_badsum_disorder" || !isFakeStrategy(cand) || !isCleanCFStrategy(cand) {
+			continue
+		}
+		if FindStrategy(cand).ID == cand {
+			chosen = cand
+			break
+		}
+	}
+	if chosen == "" {
+		return cur, fallbacks, false
+	}
+	next := make([]string, 0, len(fallbacks)+1)
+	seen := make(map[string]bool, len(fallbacks)+1)
+	next = append(next, chosen)
+	seen[chosen] = true
+	for _, cand := range fallbacks {
+		if cand == "" || cand == "fake_badsum_disorder" || seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		next = append(next, cand)
+	}
+	next = append(next, "fake_badsum_disorder")
+	return chosen, next, true
 }
 
 // LoadProfile reads a saved profile or returns DefaultProfile.
 func LoadProfile(path string) Profile {
+	p, _, _ := loadProfileWithMigration(path)
+	return p
+}
+
+func loadProfileWithMigration(path string) (Profile, string, bool) {
 	def := DefaultProfile()
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return def
+		return def, "", false
 	}
 	var p Profile
 	if err := json.Unmarshal(raw, &p); err != nil {
-		return def
+		return def, "", false
 	}
 	if p.YouTubeStrategy == "" {
 		p.YouTubeStrategy = def.YouTubeStrategy
@@ -227,7 +268,21 @@ func LoadProfile(path string) Profile {
 	if p.CoverageMode == "" {
 		p.CoverageMode = "all_foreign"
 	}
-	return p
+	var promotedTo string
+	var migrated bool
+	if !p.DiscordBadsumMigrated {
+		if nextDC, nextFB, changed := promoteCleanDiscordFallback(p.DiscordStrategy, p.FallbackStrategies[ClassDiscord]); changed {
+			p.DiscordStrategy = nextDC
+			if p.FallbackStrategies == nil {
+				p.FallbackStrategies = make(map[ServiceClass][]string)
+			}
+			p.FallbackStrategies[ClassDiscord] = nextFB
+			promotedTo = nextDC
+			migrated = true
+		}
+		p.DiscordBadsumMigrated = true
+	}
+	return p, promotedTo, migrated
 }
 
 var saveProfileMu sync.Mutex
