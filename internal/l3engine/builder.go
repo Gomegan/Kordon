@@ -3,7 +3,7 @@ package l3engine
 import (
 	"encoding/json"
 	"fmt"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"kordon/internal/coexist"
+	"kordon/internal/dns"
+	"kordon/internal/winsys"
 )
 
 // CurrentSynthVersion is bumped whenever health checks, ranking logic, or core strategy selection
@@ -87,6 +89,9 @@ var baseQUICDropDomains = []string{
 	"discord.com", "cdn.discordapp.com", "media.discordapp.net",
 	"discord-attachments-uploads-prd.storage.googleapis.com",
 	"x.com", "twitter.com", "twimg.com", "vidiq.com",
+	// YouTube GGC media nodes (rrN---sn-*.googlevideo.com): TSPU routinely drops UDP 443 QUIC,
+	// causing 250-1500 ms Chrome HTTP/3 stalls on video start/seek while www.youtube.com stays on HTTP/3.
+	"googlevideo.com",
 	// Twitch web/JS/thumbnails/HLS weavers & video edges (Fastly & AWS UDP 443 routinely blackhole in RF, stalling Low-Latency streams)
 	"twitch.tv", "twitchcdn.net", "jtvnw.net", "ttvnw.net", "live-video.net",
 	// Telegram Mini-Apps/Web (ensure HTTP/1.1 or HTTP/2 over rescued TCP 443 edge without QUIC stalls)
@@ -223,12 +228,18 @@ func LoadProfile(path string) Profile {
 
 func loadProfileWithMigration(path string) (Profile, string, bool) {
 	def := DefaultProfile()
-	raw, err := os.ReadFile(path)
+	raw, err := winsys.ReadFileBoundedNoReparse(path, 512<<10)
 	if err != nil {
 		return def, "", false
 	}
 	var p Profile
 	if err := json.Unmarshal(raw, &p); err != nil {
+		if len(raw) > 0 {
+			corruptPath := path + ".corrupt"
+			if _, serr := os.Lstat(corruptPath); os.IsNotExist(serr) {
+				_ = winsys.AtomicWriteDurable(corruptPath, raw, 0o600)
+			}
+		}
 		return def, "", false
 	}
 	if p.YouTubeStrategy == "" {
@@ -279,8 +290,10 @@ func loadProfileWithMigration(path string) (Profile, string, bool) {
 			p.FallbackStrategies[ClassDiscord] = nextFB
 			promotedTo = nextDC
 			migrated = true
+			p.DiscordBadsumMigrated = true
+		} else if p.DiscordStrategy != "fake_badsum_disorder" {
+			p.DiscordBadsumMigrated = true
 		}
-		p.DiscordBadsumMigrated = true
 	}
 	return p, promotedTo, migrated
 }
@@ -324,49 +337,316 @@ func (p Profile) Clone() Profile {
 	return cp
 }
 
-// SaveProfile atomically writes the profile to disk using a serialized unique temp file.
+const maxProfileListLen = 512
+
+// IsValidDomain reports whether raw is a syntactically valid, injection-safe DNS domain name
+// (strictly lowercase/ASCII labels [a-z0-9-], >= 2 labels, <= 253 bytes, no wildcards/flags/delimiters).
+func IsValidDomain(raw string) bool {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if len(s) < 3 || len(s) > 253 || strings.HasPrefix(s, "-") || strings.HasPrefix(s, ".") {
+		return false
+	}
+	if strings.ContainsAny(s, " \t\r\n,;:/\\@<>|?*\"'=") {
+		return false
+	}
+	labels := strings.Split(s, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isKnownStrategyID(id string, allowDirect bool) bool {
+	if id == "" {
+		return false
+	}
+	if id == "direct_none" && !allowDirect {
+		return false
+	}
+	for _, s := range Catalog {
+		if s.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeExcludePrefix(pfx netip.Prefix) bool {
+	if !pfx.IsValid() {
+		return false
+	}
+	if pfx.Addr().Is4() {
+		return pfx.Bits() >= 8
+	}
+	return pfx.Bits() >= 32
+}
+
+// ValidateAndNormalize validates all strategy IDs, enums, domains, CIDRs, app names, pins,
+// YouTube clusters, and Telegram Bridge parameters before persisting or emitting winws2 arguments.
+func (p *Profile) ValidateAndNormalize() error {
+	def := DefaultProfile()
+
+	if p.YouTubeStrategy == "" {
+		p.YouTubeStrategy = def.YouTubeStrategy
+	} else if !isKnownStrategyID(p.YouTubeStrategy, false) {
+		return fmt.Errorf("неизвестная стратегия YouTube: %q", p.YouTubeStrategy)
+	}
+	if p.DiscordStrategy == "" {
+		p.DiscordStrategy = def.DiscordStrategy
+	} else if !isKnownStrategyID(p.DiscordStrategy, false) {
+		return fmt.Errorf("неизвестная стратегия Discord: %q", p.DiscordStrategy)
+	}
+	if p.GeneralStrategy == "" {
+		p.GeneralStrategy = def.GeneralStrategy
+	} else if !isKnownStrategyID(p.GeneralStrategy, false) {
+		return fmt.Errorf("неизвестная стратегия General: %q", p.GeneralStrategy)
+	}
+	if p.CloudflareStrategy == "" {
+		p.CloudflareStrategy = p.GeneralStrategy
+	} else if !isKnownStrategyID(p.CloudflareStrategy, false) {
+		return fmt.Errorf("неизвестная стратегия Cloudflare: %q", p.CloudflareStrategy)
+	}
+	if p.GamesStrategy == "" {
+		p.GamesStrategy = def.GamesStrategy
+	} else if !isKnownStrategyID(p.GamesStrategy, true) {
+		return fmt.Errorf("неизвестная стратегия Games: %q", p.GamesStrategy)
+	}
+
+	switch p.YouTubeWSMode {
+	case "":
+		p.YouTubeWSMode = "disabled"
+	case "disabled", "ws-disorder", "ws-disorder2", "ws-fake":
+	default:
+		return fmt.Errorf("некорректный режим YouTubeWSMode: %q", p.YouTubeWSMode)
+	}
+	switch p.DiscordVoiceMode {
+	case "":
+		p.DiscordVoiceMode = "zero_ping"
+	case "zero_ping", "boost", "standard":
+	default:
+		return fmt.Errorf("некорректный режим DiscordVoiceMode: %q", p.DiscordVoiceMode)
+	}
+	switch p.GameFilterMode {
+	case "":
+		p.GameFilterMode = "handshake"
+	case "handshake", "off", "smart", "all":
+	default:
+		return fmt.Errorf("некорректный режим GameFilterMode: %q", p.GameFilterMode)
+	}
+	switch p.CoverageMode {
+	case "":
+		p.CoverageMode = "all_foreign"
+	case "all_foreign", "autohostlist", "lists_only":
+	default:
+		return fmt.Errorf("некорректный режим CoverageMode: %q", p.CoverageMode)
+	}
+
+	if len(p.FallbackStrategies) > 0 {
+		cleanFB := make(map[ServiceClass][]string, len(p.FallbackStrategies))
+		for cls, list := range p.FallbackStrategies {
+			switch cls {
+			case ClassYouTube, ClassDiscord, ClassCloudflare, ClassGames, ClassGeneral:
+			default:
+				return fmt.Errorf("неизвестный класс FallbackStrategies: %q", cls)
+			}
+			if len(list) > 16 {
+				return fmt.Errorf("слишком длинный список fallback для %s", cls)
+			}
+			seen := make(map[string]bool, len(list))
+			out := make([]string, 0, len(list))
+			for _, raw := range list {
+				id := strings.TrimSpace(raw)
+				if id == "" {
+					continue
+				}
+				if !isKnownStrategyID(id, cls == ClassGames) {
+					return fmt.Errorf("недопустимая fallback-стратегия %q для %s", id, cls)
+				}
+				if !seen[id] {
+					seen[id] = true
+					out = append(out, id)
+				}
+			}
+			if len(out) > 0 {
+				cleanFB[cls] = out
+			}
+		}
+		p.FallbackStrategies = cleanFB
+	}
+
+	cleanDomains := func(field string, in []string) ([]string, error) {
+		if len(in) > maxProfileListLen {
+			return nil, fmt.Errorf("слишком много записей в %s (%d > %d)", field, len(in), maxProfileListLen)
+		}
+		if len(in) == 0 {
+			return nil, nil
+		}
+		seen := make(map[string]bool, len(in))
+		out := make([]string, 0, len(in))
+		for _, raw := range in {
+			d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+			if d == "" {
+				continue
+			}
+			if !IsValidDomain(d) {
+				return nil, fmt.Errorf("некорректный домен в %s: %q", field, raw)
+			}
+			if !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+		return out, nil
+	}
+
+	var err error
+	if p.CustomDomains, err = cleanDomains("custom_domains", p.CustomDomains); err != nil {
+		return err
+	}
+	if p.QUICDropDomains, err = cleanDomains("quic_drop_domains", p.QUICDropDomains); err != nil {
+		return err
+	}
+
+	if len(p.ExcludeDomains) > maxProfileListLen {
+		return fmt.Errorf("слишком много записей в exclude_domains (%d > %d)", len(p.ExcludeDomains), maxProfileListLen)
+	}
+	if len(p.ExcludeDomains) > 0 {
+		seen := make(map[string]bool, len(p.ExcludeDomains))
+		out := make([]string, 0, len(p.ExcludeDomains))
+		for _, raw := range p.ExcludeDomains {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			if pfx, perr := netip.ParsePrefix(s); perr == nil {
+				pfx = pfx.Masked()
+				if !isSafeExcludePrefix(pfx) {
+					return fmt.Errorf("небезопасно широкая подсеть в exclude_domains: %q", raw)
+				}
+				norm := pfx.String()
+				if !seen[norm] {
+					seen[norm] = true
+					out = append(out, norm)
+				}
+				continue
+			}
+			if addr, aerr := netip.ParseAddr(s); aerr == nil {
+				norm := addr.Unmap().String()
+				if !seen[norm] {
+					seen[norm] = true
+					out = append(out, norm)
+				}
+				continue
+			}
+			d := strings.TrimSuffix(strings.ToLower(s), ".")
+			if !IsValidDomain(d) {
+				return fmt.Errorf("некорректная запись в exclude_domains: %q", raw)
+			}
+			if !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+		p.ExcludeDomains = out
+	}
+
+	if len(p.ExcludeApps) > maxProfileListLen {
+		return fmt.Errorf("слишком много записей в exclude_apps (%d > %d)", len(p.ExcludeApps), maxProfileListLen)
+	}
+	if len(p.ExcludeApps) > 0 {
+		normApps := NormalizeExcludeApps(p.ExcludeApps)
+		if len(normApps) == 0 {
+			p.ExcludeApps = nil
+		} else {
+			p.ExcludeApps = normApps
+		}
+	}
+
+	if len(p.PinnedStrategies) > maxProfileListLen {
+		return fmt.Errorf("слишком много записей в pinned_strategies (%d > %d)", len(p.PinnedStrategies), maxProfileListLen)
+	}
+	if len(p.PinnedStrategies) > 0 {
+		cleanPins := make(map[string]string, len(p.PinnedStrategies))
+		for rawHost, rawStrat := range p.PinnedStrategies {
+			h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+			if !IsValidDomain(h) {
+				return fmt.Errorf("некорректный домен в pinned_strategies: %q", rawHost)
+			}
+			sid := strings.TrimSpace(rawStrat)
+			if !isKnownStrategyID(sid, true) {
+				return fmt.Errorf("неизвестная стратегия %q для домена %q", sid, h)
+			}
+			cleanPins[h] = sid
+		}
+		p.PinnedStrategies = cleanPins
+	}
+
+	if len(p.BlockedYTClusters) > maxProfileListLen {
+		return fmt.Errorf("слишком много записей в blocked_yt_clusters (%d > %d)", len(p.BlockedYTClusters), maxProfileListLen)
+	}
+	if len(p.BlockedYTClusters) > 0 {
+		seen := make(map[string]bool, len(p.BlockedYTClusters))
+		out := make([]string, 0, len(p.BlockedYTClusters))
+		for _, raw := range p.BlockedYTClusters {
+			cid := dns.NormalizeYTClusterID(raw)
+			if cid == "" {
+				return fmt.Errorf("некорректный идентификатор кластера YouTube: %q", raw)
+			}
+			if !seen[cid] {
+				seen[cid] = true
+				out = append(out, cid)
+			}
+		}
+		p.BlockedYTClusters = out
+	}
+
+	if p.TGBridgePort != 0 && (p.TGBridgePort < 1024 || p.TGBridgePort > 65535) {
+		return fmt.Errorf("некорректный порт TGBridgePort: %d", p.TGBridgePort)
+	}
+	if p.TGBridgeSecret != "" {
+		sec := strings.TrimSpace(p.TGBridgeSecret)
+		if len(sec) > 256 || strings.ContainsAny(sec, " \t\r\n") {
+			return fmt.Errorf("некорректный формат TGBridgeSecret")
+		}
+		p.TGBridgeSecret = sec
+	}
+	if w := strings.TrimSpace(p.TGBridgeWorker); w != "" {
+		wl := strings.ToLower(strings.TrimSuffix(w, "."))
+		if !IsValidDomain(wl) {
+			return fmt.Errorf("некорректный хост TGBridgeWorker: %q", w)
+		}
+		p.TGBridgeWorker = wl
+	}
+
+	return nil
+}
+
+// SaveProfile atomically and durably writes the profile to disk without following reparse points.
 func SaveProfile(path string, p Profile) error {
 	saveProfileMu.Lock()
 	defer saveProfileMu.Unlock()
 
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir, "kordon-profile-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return winsys.AtomicWriteDurable(path, data, 0o600)
 }
 
 // NormalizeExcludeApps sanitizes user-provided executable names for winws2 v1.0.9 --applist.
 // Accepts full paths or bare names (e.g. "C:\Steam\steam.exe" or "steam"), strips directories,
-// lowercases, ensures a ".exe" suffix, deduplicates, and rejects unsafe characters.
+// lowercases, ensures a ".exe" suffix, deduplicates, and rejects unsafe characters or flag prefixes.
 func NormalizeExcludeApps(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
@@ -383,7 +663,18 @@ func NormalizeExcludeApps(raw []string) []string {
 			s = s[idx+1:]
 		}
 		s = strings.ToLower(strings.TrimSpace(s))
-		if s == "" || strings.ContainsAny(s, ",;: \t\r\n<>|?*@") {
+		if s == "" || len(s) > 128 || strings.HasPrefix(s, "-") || strings.ContainsAny(s, ",;: \t\r\n<>|?*@=\"'") {
+			continue
+		}
+		valid := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+				valid = false
+				break
+			}
+		}
+		if !valid {
 			continue
 		}
 		if !strings.HasSuffix(s, ".exe") && !strings.Contains(s, ".") {
@@ -439,7 +730,9 @@ func EffectiveQUICDropDomains(p Profile) []string {
 		add("rbxcdn.com")
 	}
 	for _, d := range p.QUICDropDomains {
-		add(d)
+		if IsValidDomain(d) {
+			add(d)
+		}
 	}
 	return out
 }
@@ -447,14 +740,17 @@ func EffectiveQUICDropDomains(p Profile) []string {
 // EnsureUserLists creates/updates user domain files and Cloudflare IP set inside engineDir/lists.
 func EnsureUserLists(engineDir string, p Profile) error {
 	listsDir := filepath.Join(engineDir, "lists")
-	if err := os.MkdirAll(listsDir, 0o755); err != nil {
+	if err := winsys.CheckNoReparseComponents(listsDir); err != nil {
+		return fmt.Errorf("unsafe lists directory %q: %w", listsDir, err)
+	}
+	if err := os.MkdirAll(listsDir, 0o700); err != nil {
 		return err
 	}
 
 	writeIfMissing := func(name, content string) error {
 		fp := filepath.Join(listsDir, name)
 		if _, err := os.Stat(fp); os.IsNotExist(err) {
-			return os.WriteFile(fp, []byte(content), 0o644)
+			return winsys.AtomicWriteDurable(fp, []byte(content), 0o644)
 		}
 		return nil
 	}
@@ -467,23 +763,23 @@ func EnsureUserLists(engineDir string, p Profile) error {
 	}
 
 	// Official Cloudflare IPv4 + IPv6 prefix list for dedicated CloudflareCDN strategy routing
-	if err := os.WriteFile(filepath.Join(listsDir, "ipset-cloudflare.txt"), []byte(cloudflareIPSet), 0o644); err != nil {
+	if err := winsys.AtomicWriteDurable(filepath.Join(listsDir, "ipset-cloudflare.txt"), []byte(cloudflareIPSet), 0o644); err != nil {
 		return err
 	}
 
-	// Custom user bypass domains
+	// Custom user bypass domains (strictly validated against flag/newline injection)
 	var customLines []string
 	customLines = append(customLines, "# Kordon user bypass domains")
-	if len(p.CustomDomains) == 0 {
-		customLines = append(customLines, "domain.example.abc")
-	} else {
-		for _, d := range p.CustomDomains {
-			if d = strings.TrimSpace(d); d != "" {
-				customLines = append(customLines, d)
-			}
+	for _, d := range p.CustomDomains {
+		norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		if IsValidDomain(norm) {
+			customLines = append(customLines, norm)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(listsDir, "list-general-user.txt"), []byte(strings.Join(customLines, "\n")+"\n"), 0o644); err != nil {
+	if len(customLines) == 1 {
+		customLines = append(customLines, "domain.example.abc")
+	}
+	if err := winsys.AtomicWriteDurable(filepath.Join(listsDir, "list-general-user.txt"), []byte(strings.Join(customLines, "\n")+"\n"), 0o644); err != nil {
 		return err
 	}
 
@@ -571,7 +867,7 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		)
 	}
 	ruExclude := strings.Join(exclBase, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(listsDir, "kordon-ru-exclude.txt"), []byte(ruExclude), 0o644); err != nil {
+	if err := winsys.AtomicWriteDurable(filepath.Join(listsDir, "kordon-ru-exclude.txt"), []byte(ruExclude), 0o644); err != nil {
 		return err
 	}
 
@@ -587,16 +883,21 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		if entry == "" {
 			continue
 		}
-		if ip := net.ParseIP(entry); ip != nil {
-			if ip.To4() != nil {
-				exclIPs = append(exclIPs, entry+"/32")
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			addr = addr.Unmap()
+			if addr.Is4() {
+				exclIPs = append(exclIPs, addr.String()+"/32")
 			} else {
-				exclIPs = append(exclIPs, entry+"/128")
+				exclIPs = append(exclIPs, addr.String()+"/128")
 			}
-		} else if _, _, err := net.ParseCIDR(entry); err == nil {
-			exclIPs = append(exclIPs, entry)
-		} else {
-			exclDomains = append(exclDomains, entry)
+		} else if pfx, err := netip.ParsePrefix(entry); err == nil {
+			pfx = pfx.Masked()
+			// Reject /0 and overly broad prefixes (< /8 IPv4, < /32 IPv6) even if manually placed on disk.
+			if isSafeExcludePrefix(pfx) {
+				exclIPs = append(exclIPs, pfx.String())
+			}
+		} else if norm := strings.TrimSuffix(strings.ToLower(entry), "."); IsValidDomain(norm) {
+			exclDomains = append(exclDomains, norm)
 		}
 	}
 	if len(exclDomains) == 1 {
@@ -605,10 +906,10 @@ func EnsureUserLists(engineDir string, p Profile) error {
 	if len(exclIPs) == 0 {
 		exclIPs = append(exclIPs, "203.0.113.113/32")
 	}
-	if err := os.WriteFile(filepath.Join(listsDir, "list-exclude-user.txt"), []byte(strings.Join(exclDomains, "\n")+"\n"), 0o644); err != nil {
+	if err := winsys.AtomicWriteDurable(filepath.Join(listsDir, "list-exclude-user.txt"), []byte(strings.Join(exclDomains, "\n")+"\n"), 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(listsDir, "ipset-exclude-user.txt"), []byte(strings.Join(exclIPs, "\n")+"\n"), 0o644); err != nil {
+	if err := winsys.AtomicWriteDurable(filepath.Join(listsDir, "ipset-exclude-user.txt"), []byte(strings.Join(exclIPs, "\n")+"\n"), 0o644); err != nil {
 		return err
 	}
 
@@ -632,8 +933,6 @@ func isAkamaiSafeStrategy(id string) bool {
 	switch id {
 	case "direct_none",
 		"fake_tcpseg_md5",
-		"fake_badsum_disorder",
-		"fake_ts_up",
 		"fake_clone_autottl":
 		return true
 	default:
@@ -666,7 +965,7 @@ func buildRobloxCDNChain(p Profile) []string {
 			add(id)
 		}
 	}
-	for _, defID := range []string{"fake_tcpseg_md5", "fake_badsum_disorder", "fake_ts_up"} {
+	for _, defID := range []string{"fake_tcpseg_md5", "fake_clone_autottl"} {
 		add(defID)
 	}
 	return out
@@ -692,7 +991,7 @@ func buildSpotifyCoversChain(p Profile) []string {
 			add(id)
 		}
 	}
-	for _, defID := range []string{"fake_clone_autottl", "fake_ts_up", "fake_tcpseg_md5", "fake_badsum_disorder"} {
+	for _, defID := range []string{"fake_clone_autottl", "fake_tcpseg_md5"} {
 		add(defID)
 	}
 	return out
@@ -832,15 +1131,7 @@ func EnsureCoexistIPSet(engineDir string, serverIPs []string) error {
 		lines = append(lines, "203.0.113.114/32")
 	}
 	dst := filepath.Join(listsDir, "ipset-exclude-coex.txt")
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return os.WriteFile(dst, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
-	}
-	return nil
+	return winsys.AtomicWriteDurable(dst, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 }
 
 // BuildWinwsArgs synthesizes the complete command-line arguments for winws2.exe from a Profile.
@@ -975,9 +1266,14 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 			)
 		case "ws-disorder2":
 			args = append(args, "--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero")
-		default: // ws-disorder: combine wssize_fixer with synthesized YouTubeStrategy YTArgs (fakes + multidisorder/multisplit)
+		default: // ws-disorder: combine wssize_fixer with synthesized YouTubeStrategy PreArgs+YTArgs
 			ytSpec := FindStrategy(p.YouTubeStrategy)
 			if p.YouTubeStrategy != "" && p.YouTubeStrategy != "direct_none" && len(ytSpec.YTArgs) > 0 {
+				if len(ytSpec.PreArgs) > 0 {
+					args = append(args, "--payload=empty")
+					args = append(args, ytSpec.PreArgs...)
+					args = append(args, "--payload=tls_client_hello")
+				}
 				args = append(args, ytSpec.YTArgs...)
 			} else {
 				args = append(args,
@@ -997,7 +1293,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		for rawHost, stratID := range p.PinnedStrategies {
 			h := NormalizeHostInput(rawHost)
 			sid := strings.TrimSpace(stratID)
-			if h == "" || sid == "" {
+			if h == "" || !IsValidDomain(h) || sid == "" || !isKnownStrategyID(sid, true) {
 				continue
 			}
 			byStrat[sid] = append(byStrat[sid], h)
@@ -1109,7 +1405,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		spChain := buildSpotifyCoversChain(p)
 		args = append(args,
 			"--name=SpotifyCoversCDN",
-			"--filter-tcp=80,443,8443",
+			"--filter-tcp=443,8443",
 			"--hostlist-domains=i.scdn.co",
 			"--import=i",
 		)
@@ -1122,7 +1418,7 @@ func BuildWinwsArgsWithCoexist(engineDir string, p Profile, coex CoexistOptions)
 		args = append(args,
 			"--name=GamesSignalingTCP",
 			"--filter-tcp=80,443,5222,5223,8443",
-			"--hostlist-domains=epicgames.com,ol.epicgames.com,epicgames.dev,unrealengine.com,fortnite.com,easyanticheat.net,steamcommunity.com,roblox.com",
+			"--hostlist-domains=epicgames.com,ol.epicgames.com,epicgames.dev,unrealengine.com,fortnite.com,steamcommunity.com,roblox.com",
 			"--import=h",
 			"--hostlist-exclude-domains=cdn1.epicgames.com,cdn2.epicgames.com,static-assets-prod.epicgames.com,download.epicgames.com,ak.epicgames.com,distro.on.epicgames.com,store.epicgames.com,www.epicgames.com",
 		)
@@ -1268,11 +1564,17 @@ func BuildProbeWinwsArgsWithIfIndex(engineDir string, catalog []StrategySpec, bo
 		"--lua-init=zero256=string.rep(string.char(0),256)",
 		"--name=KordonProbeMatrix",
 		"--filter-tcp=80,443,2053,2083,2087,2096,8443",
+	}
+	coexPath := filepath.Join(engineDir, "lists", "ipset-exclude-coex.txt")
+	if info, err := os.Stat(coexPath); err == nil && !info.IsDir() {
+		args = append(args, "--ipset-exclude="+coexPath)
+	}
+	args = append(args,
 		"--payload=all",
 		"--lua-desync=kordon_rstdrop",
 		fmt.Sprintf("--lua-desync=kordon_probe_dispatch:base=%d:stride=%d", ProbePortBase, ProbePortStride),
 		"--payload=tls_client_hello",
-	}
+	)
 
 	nextSlot := 1
 	for _, spec := range catalog {

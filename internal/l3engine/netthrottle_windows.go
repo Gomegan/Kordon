@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"log"
 	"sync"
-	"syscall"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -19,7 +19,7 @@ const (
 )
 
 var (
-	modKernel32NT      = syscall.NewLazyDLL("kernel32.dll")
+	modKernel32NT      = windows.NewLazySystemDLL("kernel32.dll")
 	procGetTickCount64 = modKernel32NT.NewProc("GetTickCount64")
 
 	netThrottleCacheMu   sync.Mutex
@@ -40,12 +40,15 @@ func (winNetThrottleStore) Read() (uint32, bool, error) {
 	}
 	defer k.Close()
 
-	val, _, err := k.GetIntegerValue(networkThrottlingValue)
+	val, valType, err := k.GetIntegerValue(networkThrottlingValue)
 	if err != nil {
 		if errors.Is(err, registry.ErrNotExist) {
 			return 0, false, nil
 		}
 		return 0, false, err
+	}
+	if valType != registry.DWORD {
+		return 0, false, fmt.Errorf("unexpected registry type %d for %s", valType, networkThrottlingValue)
 	}
 	return uint32(val), true, nil
 }
@@ -85,32 +88,43 @@ func (winNetThrottleStore) BootTime() time.Time {
 
 // GetNetThrottleStatus returns the cached live status of Windows NetworkThrottlingIndex
 // so frequent UI /api/status polling performs zero repeated registry or disk I/O.
+// Transient read errors are not cached permanently.
 func GetNetThrottleStatus(backupPath string) NetThrottleStatus {
 	netThrottleCacheMu.Lock()
 	defer netThrottleCacheMu.Unlock()
 	if netThrottleCacheSet && netThrottleCachePath == backupPath {
 		return netThrottleCached
 	}
-	st := queryNetThrottleStatus(winNetThrottleStore{}, backupPath)
-	netThrottleCachePath = backupPath
-	netThrottleCached = st
-	netThrottleCacheSet = true
+	store := winNetThrottleStore{}
+	_, _, readErr := store.Read()
+	st := queryNetThrottleStatus(store, backupPath)
+	if readErr == nil {
+		netThrottleCachePath = backupPath
+		netThrottleCached = st
+		netThrottleCacheSet = true
+	}
 	return st
 }
 
 // SetNetThrottleDisabled toggles Windows NetworkThrottlingIndex (0xFFFFFFFF vs saved backup/default 10).
 func SetNetThrottleDisabled(backupPath string, disableThrottle bool) (NetThrottleStatus, error) {
-	st, err := setNetThrottle(winNetThrottleStore{}, backupPath, disableThrottle, time.Now())
 	netThrottleCacheMu.Lock()
-	netThrottleCachePath = backupPath
-	netThrottleCached = st
-	netThrottleCacheSet = true
+	st, err := setNetThrottle(winNetThrottleStore{}, backupPath, disableThrottle, time.Now())
+	if err == nil {
+		netThrottleCachePath = backupPath
+		netThrottleCached = st
+		netThrottleCacheSet = true
+	} else {
+		netThrottleCacheSet = false
+	}
 	netThrottleCacheMu.Unlock()
 	if err == nil {
 		if disableThrottle {
 			log.Printf("[system] NetworkThrottlingIndex отключён (0xFFFFFFFF, бэкап сохранён) — вступит в силу после перезагрузки ПК")
-		} else {
+		} else if st.HasValue {
 			log.Printf("[system] NetworkThrottlingIndex возвращён к исходному значению Windows (%d)", st.CurrentValue)
+		} else {
+			log.Printf("[system] NetworkThrottlingIndex удалён (значение по умолчанию Windows: 10)")
 		}
 	}
 	return st, err
@@ -118,9 +132,9 @@ func SetNetThrottleDisabled(backupPath string, disableThrottle bool) (NetThrottl
 
 // RestoreNetThrottleIfManaged reverts NetworkThrottlingIndex ONLY if Kordon created a backup file.
 func RestoreNetThrottleIfManaged(backupPath string) error {
-	err := restoreNetThrottleIfManaged(winNetThrottleStore{}, backupPath)
 	netThrottleCacheMu.Lock()
+	defer netThrottleCacheMu.Unlock()
+	err := restoreNetThrottleIfManaged(winNetThrottleStore{}, backupPath)
 	netThrottleCacheSet = false
-	netThrottleCacheMu.Unlock()
 	return err
 }

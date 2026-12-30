@@ -34,6 +34,11 @@ func scanNRPTConflicts(matchHost string, maxResults int) []NRPTMatch {
 				continue
 			}
 
+			if cfgOpts, _, cerr := subKey.GetIntegerValue("ConfigOptions"); cerr == nil && cfgOpts&0x08 == 0 {
+				subKey.Close()
+				continue
+			}
+
 			var namespaces []string
 			if nsList, _, nerr := subKey.GetStringsValue("Name"); nerr == nil && len(nsList) > 0 {
 				namespaces = nsList
@@ -42,6 +47,11 @@ func scanNRPTConflicts(matchHost string, maxResults int) []NRPTMatch {
 			}
 
 			servers, _, _ := subKey.GetStringValue("GenericDNSServers")
+			if strings.TrimSpace(servers) == "" {
+				if srvList, _, slerr := subKey.GetStringsValue("GenericDNSServers"); slerr == nil && len(srvList) > 0 {
+					servers = strings.Join(srvList, ";")
+				}
+			}
 			comment, _, _ := subKey.GetStringValue("Comment")
 			subKey.Close()
 

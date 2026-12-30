@@ -99,6 +99,7 @@ func TestZeroDriverProxyConnectRelaysSplitClientHello(t *testing.T) {
 	}()
 
 	prx := NewProxy()
+	prx.allowPrivate = true
 	addr, err := prx.Start("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start proxy: %v", err)
@@ -424,6 +425,7 @@ func TestProxyStopUnblocksHangingPlainHTTP(t *testing.T) {
 	}()
 
 	prx := NewProxy()
+	prx.allowPrivate = true
 	pAddr, err := prx.Start("127.0.0.1:0", nil)
 	if err != nil {
 		t.Fatalf("start proxy: %v", err)

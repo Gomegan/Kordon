@@ -17,6 +17,7 @@ const (
 	typeSRV   uint16 = 33
 	typeDNAME uint16 = 39
 	typeOPT   uint16 = 41
+	typeRRSIG uint16 = 46
 	typeSVCB  uint16 = 64
 	typeCAA   uint16 = 257
 
@@ -39,7 +40,7 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
 	nsCount := int(binary.BigEndian.Uint16(msg[8:10]))
 	arCount := int(binary.BigEndian.Uint16(msg[10:12]))
-	if anCount == 0 {
+	if anCount == 0 && arCount == 0 {
 		return msg, false
 	}
 
@@ -73,11 +74,8 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 		}
 		pos = rdataEnd
 	}
-	if !needsChange {
-		return msg, false
-	}
 
-	// Skip Authority section; locate any EDNS0 OPT record in Additional to preserve cleanly.
+	// Skip Authority section; locate EDNS0 OPT and check Additional Type 65 HTTPS records.
 	for i := 0; i < nsCount; i++ {
 		next, err := skipDNSName(msg, pos)
 		if err != nil || next+10 > len(msg) {
@@ -89,6 +87,7 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 			return msg, false
 		}
 	}
+	arStart := pos
 	var optRecords [][]byte
 	for i := 0; i < arCount; i++ {
 		rrStart := pos
@@ -98,9 +97,15 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 		}
 		rrType := binary.BigEndian.Uint16(msg[next : next+2])
 		rdLen := int(binary.BigEndian.Uint16(msg[next+8 : next+10]))
-		rrEnd := next + 10 + rdLen
+		rdataStart := next + 10
+		rrEnd := rdataStart + rdLen
 		if rrEnd > len(msg) {
 			break
+		}
+		if rrType == TypeHTTPS {
+			if _, changed, ok := sanitizeHTTPSRData(msg[rdataStart:rrEnd], stripECH, stripH3); ok && changed {
+				needsChange = true
+			}
 		}
 		// OPT owner name must be root (single 0x00 byte) -> zero compression pointers inside header
 		if rrType == typeOPT && next == rrStart+1 && msg[rrStart] == 0 {
@@ -108,26 +113,15 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 		}
 		pos = rrEnd
 	}
-
-	// Pass 2: rebuild header + decompressed Questions + decompressed/sanitized Answers + preserved OPT.
-	var out bytes.Buffer
-	out.Grow(len(msg))
-	var hdr [12]byte
-	copy(hdr[:], msg[:12])
-	binary.BigEndian.PutUint16(hdr[8:10], 0)                    // NSCOUNT = 0 (avoid dangling pointers in authority)
-	binary.BigEndian.PutUint16(hdr[10:12], uint16(len(optRecords))) // ARCOUNT = preserved EDNS0 OPT count
-	out.Write(hdr[:])
-
-	pos = 12
-	for i := 0; i < qdCount; i++ {
-		qname, next, err := readDecompressedDNSName(msg, pos)
-		if err != nil || next+4 > len(msg) {
-			return msg, false
-		}
-		writeWireDNSName(&out, qname)
-		out.Write(msg[next : next+4])
-		pos = next + 4
+	if !needsChange {
+		return msg, false
 	}
+
+	// Pass 2: rebuild header + decompressed Questions + decompressed/sanitized Answers (stripping RRSIG) + preserved OPT/sanitized Additional HTTPS.
+	var rebuiltAnswers bytes.Buffer
+	keptAnswers := uint16(0)
+	var rebuiltAdd bytes.Buffer
+	keptAdd := uint16(0)
 
 	pos = anStart
 	for i := 0; i < anCount; i++ {
@@ -145,6 +139,12 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 			return msg, false
 		}
 
+		// Strip RRSIG whenever rewriting records so DNSSEC never forces fail-open return of raw ECH/h3.
+		if rrType == typeRRSIG {
+			pos = rdataEnd
+			continue
+		}
+
 		var newRData []byte
 		switch rrType {
 		case TypeHTTPS:
@@ -156,8 +156,8 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 		case TypeA, TypeAAAA, typeTXT, typeSVCB, typeCAA:
 			newRData = msg[rdataStart:rdataEnd]
 		case typeCNAME, typeNS, typePTR, typeDNAME:
-			target, _, derr := readDecompressedDNSName(msg, rdataStart)
-			if derr != nil {
+			target, p2, derr := readDecompressedDNSName(msg, rdataStart)
+			if derr != nil || p2 > rdataEnd {
 				return msg, false
 			}
 			var rb bytes.Buffer
@@ -167,8 +167,8 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 			if rdLen < 3 {
 				return msg, false
 			}
-			exch, _, derr := readDecompressedDNSName(msg, rdataStart+2)
-			if derr != nil {
+			exch, p2, derr := readDecompressedDNSName(msg, rdataStart+2)
+			if derr != nil || p2 > rdataEnd {
 				return msg, false
 			}
 			var rb bytes.Buffer
@@ -179,8 +179,8 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 			if rdLen < 7 {
 				return msg, false
 			}
-			target, _, derr := readDecompressedDNSName(msg, rdataStart+6)
-			if derr != nil {
+			target, p2, derr := readDecompressedDNSName(msg, rdataStart+6)
+			if derr != nil || p2 > rdataEnd {
 				return msg, false
 			}
 			var rb bytes.Buffer
@@ -189,7 +189,7 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 			newRData = rb.Bytes()
 		case typeSOA:
 			mname, p2, derr := readDecompressedDNSName(msg, rdataStart)
-			if derr != nil {
+			if derr != nil || p2 > rdataEnd {
 				return msg, false
 			}
 			rname, p3, derr := readDecompressedDNSName(msg, p2)
@@ -209,20 +209,76 @@ func SanitizeHTTPSResponse(msg []byte, stripECH, stripH3 bool) ([]byte, bool) {
 		if len(newRData) > 65535 {
 			return msg, false
 		}
-		writeWireDNSName(&out, owner)
+		writeWireDNSName(&rebuiltAnswers, owner)
 		var meta [10]byte
 		binary.BigEndian.PutUint16(meta[0:2], rrType)
 		binary.BigEndian.PutUint16(meta[2:4], rrClass)
 		binary.BigEndian.PutUint32(meta[4:8], rrTTL)
 		binary.BigEndian.PutUint16(meta[8:10], uint16(len(newRData)))
-		out.Write(meta[:])
-		out.Write(newRData)
+		rebuiltAnswers.Write(meta[:])
+		rebuiltAnswers.Write(newRData)
+		keptAnswers++
 		pos = rdataEnd
 	}
 
-	for _, opt := range optRecords {
-		out.Write(opt)
+	// Sanitize any Additional Type 65 HTTPS records and preserve EDNS0 OPT records.
+	pos = arStart
+	for i := 0; i < arCount; i++ {
+		owner, next, err := readDecompressedDNSName(msg, pos)
+		if err != nil || next+10 > len(msg) {
+			break
+		}
+		rrType := binary.BigEndian.Uint16(msg[next : next+2])
+		rrClass := binary.BigEndian.Uint16(msg[next+2 : next+4])
+		rrTTL := binary.BigEndian.Uint32(msg[next+4 : next+8])
+		rdLen := int(binary.BigEndian.Uint16(msg[next+8 : next+10]))
+		rdataStart := next + 10
+		rdataEnd := rdataStart + rdLen
+		if rdataEnd > len(msg) {
+			break
+		}
+		if rrType == TypeHTTPS {
+			san, _, ok := sanitizeHTTPSRData(msg[rdataStart:rdataEnd], stripECH, stripH3)
+			if ok && len(san) <= 65535 {
+				writeWireDNSName(&rebuiltAdd, owner)
+				var meta [10]byte
+				binary.BigEndian.PutUint16(meta[0:2], rrType)
+				binary.BigEndian.PutUint16(meta[2:4], rrClass)
+				binary.BigEndian.PutUint32(meta[4:8], rrTTL)
+				binary.BigEndian.PutUint16(meta[8:10], uint16(len(san)))
+				rebuiltAdd.Write(meta[:])
+				rebuiltAdd.Write(san)
+				keptAdd++
+			}
+		}
+		pos = rdataEnd
 	}
+	for _, opt := range optRecords {
+		rebuiltAdd.Write(opt)
+		keptAdd++
+	}
+
+	var out bytes.Buffer
+	out.Grow(len(msg))
+	var hdr [12]byte
+	copy(hdr[:], msg[:12])
+	binary.BigEndian.PutUint16(hdr[6:8], keptAnswers)
+	binary.BigEndian.PutUint16(hdr[8:10], 0) // NSCOUNT = 0 (avoid dangling pointers in authority)
+	binary.BigEndian.PutUint16(hdr[10:12], keptAdd)
+	out.Write(hdr[:])
+
+	pos = 12
+	for i := 0; i < qdCount; i++ {
+		qname, next, err := readDecompressedDNSName(msg, pos)
+		if err != nil || next+4 > len(msg) {
+			return msg, false
+		}
+		writeWireDNSName(&out, qname)
+		out.Write(msg[next : next+4])
+		pos = next + 4
+	}
+	out.Write(rebuiltAnswers.Bytes())
+	out.Write(rebuiltAdd.Bytes())
 	return out.Bytes(), true
 }
 
@@ -235,8 +291,8 @@ func sanitizeHTTPSRData(rdata []byte, stripECH, stripH3 bool) ([]byte, bool, boo
 		// AliasMode: no SvcParams to sanitize.
 		return rdata, false, true
 	}
-	// RFC 9460 §2.2: TargetName in SVCB/HTTPS RDATA is uncompressed wire format.
-	rpos, err := skipDNSName(rdata, 2)
+	// RFC 9460 §2.2: TargetName in SVCB/HTTPS RDATA MUST be uncompressed wire format.
+	rpos, err := skipUncompressedDNSName(rdata, 2)
 	if err != nil {
 		return rdata, false, false
 	}
@@ -326,6 +382,7 @@ func readDecompressedDNSName(msg []byte, offset int) ([]string, int, error) {
 	pos := offset
 	nextPos := -1
 	jumped := false
+	totalLen := 1 // root null byte
 	for jumps := 0; jumps < 32; jumps++ {
 		if pos >= len(msg) {
 			return nil, 0, errors.New("dns name out of bounds")
@@ -342,7 +399,7 @@ func readDecompressedDNSName(msg []byte, offset int) ([]string, int, error) {
 				return nil, 0, errors.New("truncated dns compression pointer")
 			}
 			ptr := int(binary.BigEndian.Uint16(msg[pos:pos+2]) & 0x3FFF)
-			if ptr >= len(msg) {
+			if ptr >= len(msg) || ptr >= pos {
 				return nil, 0, errors.New("invalid dns compression pointer")
 			}
 			if !jumped {
@@ -354,6 +411,10 @@ func readDecompressedDNSName(msg []byte, offset int) ([]string, int, error) {
 		}
 		if l&0xC0 != 0 || pos+1+l > len(msg) {
 			return nil, 0, errors.New("invalid dns label")
+		}
+		totalLen += l + 1
+		if totalLen > 255 {
+			return nil, 0, errors.New("dns name exceeds 255 bytes")
 		}
 		labels = append(labels, string(msg[pos+1:pos+1+l]))
 		pos += 1 + l

@@ -7,10 +7,12 @@ import (
 	"net"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
-	modWs2_32  = syscall.NewLazyDLL("ws2_32.dll")
+	modWs2_32  = windows.NewLazySystemDLL("ws2_32.dll")
 	procWsSend = modWs2_32.NewProc("send")
 )
 

@@ -131,6 +131,20 @@ func newYTProbeHTTPClient(resolver *dns.Resolver, timeout time.Duration) *http.C
 	dialer := &net.Dialer{Timeout: 5 * time.Second, Control: netif.ControlBindPublicDial(boundIfIdx)}
 	return &http.Client{
 		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many YouTube probe redirects")
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("blocked non-HTTPS redirect %q", req.URL.Scheme)
+			}
+			h := strings.ToLower(strings.TrimSuffix(req.URL.Hostname(), "."))
+			if h == "youtube.com" || strings.HasSuffix(h, ".youtube.com") ||
+				h == "youtu.be" || strings.HasSuffix(h, ".googlevideo.com") {
+				return nil
+			}
+			return fmt.Errorf("blocked off-domain redirect host %q", h)
+		},
 		Transport: &http.Transport{
 			DisableKeepAlives:   true,
 			ForceAttemptHTTP2:   false, // HTTP/1.1 avoids slow H2 preamble under wssize:wsize=1
@@ -349,7 +363,15 @@ func measureGoogleVideoNode(ctx context.Context, client *http.Client, playbackUR
 	var start time.Time
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
-			time.Sleep(150 * time.Millisecond)
+			timer := time.NewTimer(150 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				res.Status = "unreachable"
+				res.Error = ctx.Err().Error()
+				return res
+			}
 		}
 		reqCtx, cancel := context.WithTimeout(ctx, ytProbeNodeTimeout)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, playbackURL, nil)
@@ -514,9 +536,11 @@ func ClassifyYouTubeClusterResults(nodes []YouTubeNodeResult, activeBlocked []st
 // ProbeYouTubeClusters runs an on-demand live throughput check against real YouTube googlevideo nodes.
 func ProbeYouTubeClusters(ctx context.Context, resolver *dns.Resolver, videoURL string, activeBlocked []string) YouTubeClusterReport {
 	started := time.Now()
+	pCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
 	client := newYTProbeHTTPClient(resolver, ytProbeNodeTimeout+2*time.Second)
 
-	urls := fetchYouTubePlaybackURLs(ctx, client, videoURL)
+	urls := fetchYouTubePlaybackURLs(pCtx, client, videoURL)
 	if len(urls) == 0 {
 		rep := ClassifyYouTubeClusterResults(nil, activeBlocked)
 		rep.StartedAt = started
@@ -533,7 +557,7 @@ func ProbeYouTubeClusters(ctx context.Context, resolver *dns.Resolver, videoURL 
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			nodes[idx] = measureGoogleVideoNode(ctx, client, rawURL)
+			nodes[idx] = measureGoogleVideoNode(pCtx, client, rawURL)
 		}(i, u)
 	}
 	wg.Wait()

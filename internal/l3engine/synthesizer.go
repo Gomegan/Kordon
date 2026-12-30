@@ -237,8 +237,15 @@ func (s *Synthesizer) Synthesize(parentCtx context.Context) (*SynthesisReport, e
 	parallelOK := false
 	probeArgs, slotMap := BuildProbeWinwsArgsWithIfIndex(s.Manager.EngineDir, Catalog, s.Manager.CoexistOptions().BoundIfIndex)
 	if stopProbe, perr := s.Manager.StartProbeProcess(probeArgs); perr == nil {
-		s.synthesizeParallel(ctx, slotMap, synthTargets, matrix)
-		stopProbe()
+		func() {
+			defer stopProbe()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[synth] panic in synthesizeParallel: %v", r)
+				}
+			}()
+			s.synthesizeParallel(ctx, slotMap, synthTargets, matrix)
+		}()
 		parallelOK = ctx.Err() == nil
 	} else if errors.Is(perr, ErrPausedAntiCheat) || s.Manager.Status().PausedAntiCheat {
 		return nil, fmt.Errorf("синтез отменён: %w", ErrPausedAntiCheat)
@@ -325,7 +332,12 @@ func (s *Synthesizer) Synthesize(parentCtx context.Context) (*SynthesisReport, e
 		}
 		FlushWindowsDNS()
 		// Brief settle window so newly started winws2.exe finishes WinDivert/Lua init before final health probe
-		time.Sleep(450 * time.Millisecond)
+		timer := time.NewTimer(450 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
 	}
 
 	if s.ISPStore != nil {
@@ -457,59 +469,99 @@ func (s *Synthesizer) synthesizeParallel(ctx context.Context, slotMap map[string
 
 	results := make([]map[ServiceClass]ClassScore, len(Catalog))
 	var completed atomic.Int32
-	sem := make(chan struct{}, 32)
-	var wg sync.WaitGroup
 
-	for _, job := range jobs {
-		wg.Add(1)
-		go func(j stratJob) {
-			defer wg.Done()
-			var slotCounter uint32 = uint32(time.Now().UnixNano() % ProbePortStride)
-			var jobFails atomic.Int32
-			r1 := make([]HealthResult, len(j.targets))
-			r2 := make([]HealthResult, len(j.targets))
+	type probeTask struct {
+		jobPos int
+		tIdx   int
+		round  int
+		tgt    HealthTarget
+	}
+	type jobState struct {
+		job         stratJob
+		slotCounter uint32
+		jobFails    atomic.Int32
+		r1          []HealthResult
+		r2          []HealthResult
+		shouldRetry func(ServiceClass) bool
+		twg         sync.WaitGroup
+	}
 
-			var twg sync.WaitGroup
-			allowRetryDirect := j.spec.ID == "direct_none"
-			shouldRetry := func(cls ServiceClass) bool {
-				if allowRetryDirect {
-					return true
+	states := make([]*jobState, len(jobs))
+	totalTasks := 0
+	for i, j := range jobs {
+		st := &jobState{
+			job:         j,
+			slotCounter: uint32(time.Now().UnixNano() % ProbePortStride),
+			r1:          make([]HealthResult, len(j.targets)),
+			r2:          make([]HealthResult, len(j.targets)),
+		}
+		allowRetryDirect := j.spec.ID == "direct_none"
+		st.shouldRetry = func(cls ServiceClass) bool {
+			if allowRetryDirect {
+				return true
+			}
+			// Skip slow retries once a strategy already failed 4+ probes; keep retry accuracy on healthy ones.
+			return st.jobFails.Add(1) <= 3 && (cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare || cls == ClassGames)
+		}
+		st.twg.Add(len(j.targets) * 2)
+		states[i] = st
+		totalTasks += len(j.targets) * 2
+	}
+
+	taskCh := make(chan probeTask, totalTasks)
+	for i, st := range states {
+		for tIdx, tgt := range st.job.targets {
+			taskCh <- probeTask{jobPos: i, tIdx: tIdx, round: 1, tgt: tgt}
+			taskCh <- probeTask{jobPos: i, tIdx: tIdx, round: 2, tgt: tgt}
+		}
+	}
+	close(taskCh)
+
+	workers := 32
+	if totalTasks < workers {
+		workers = totalTasks
+	}
+	var poolWG sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		poolWG.Add(1)
+		go func() {
+			defer poolWG.Done()
+			for task := range taskCh {
+				st := states[task.jobPos]
+				res := s.probeOneFromSlotCond(ctx, task.tgt, st.job.slot, &st.slotCounter, st.shouldRetry)
+				if task.round == 1 {
+					st.r1[task.tIdx] = res
+				} else {
+					st.r2[task.tIdx] = res
 				}
-				// Skip slow retries once a strategy already failed 4+ probes; keep retry accuracy on healthy ones.
-				return jobFails.Add(1) <= 3 && (cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare || cls == ClassGames)
+				st.twg.Done()
 			}
-			for tIdx, tgt := range j.targets {
-				twg.Add(2)
-				go func(idx int, t HealthTarget) {
-					defer twg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					r1[idx] = s.probeOneFromSlotCond(ctx, t, j.slot, &slotCounter, shouldRetry)
-				}(tIdx, tgt)
-				go func(idx int, t HealthTarget) {
-					defer twg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					r2[idx] = s.probeOneFromSlotCond(ctx, t, j.slot, &slotCounter, shouldRetry)
-				}(tIdx, tgt)
-			}
-			twg.Wait()
+		}()
+	}
 
+	var scoreWG sync.WaitGroup
+	for _, st := range states {
+		scoreWG.Add(1)
+		go func(st *jobState) {
+			defer scoreWG.Done()
+			st.twg.Wait()
+			j := st.job
 			classScores := make(map[ServiceClass]ClassScore, len(allSynthClasses))
 			if j.spec.ID == "direct_none" {
-				classScores[ClassGames] = scoreClassPair(ClassGames, j.spec.ID, r1, r2, true)
+				classScores[ClassGames] = scoreClassPair(ClassGames, j.spec.ID, st.r1, st.r2, true)
 			} else {
 				for _, cls := range allSynthClasses {
-					classScores[cls] = scoreClassPair(cls, j.spec.ID, r1, r2, false)
+					classScores[cls] = scoreClassPair(cls, j.spec.ID, st.r1, st.r2, false)
 				}
 			}
 			results[j.idx] = classScores
 
 			done := int(completed.Add(1))
 			s.setProgressStep(done, totalJobs, fmt.Sprintf("Параллельный подбор: %d из %d (%s)", done, totalJobs, j.spec.Name))
-		}(job)
+		}(st)
 	}
-	wg.Wait()
+	poolWG.Wait()
+	scoreWG.Wait()
 
 	// Append scores in deterministic Catalog order
 	for i := range Catalog {
@@ -648,7 +700,12 @@ func (s *Synthesizer) RunWatchdog(ctx context.Context, interval time.Duration) {
 			return
 		case <-ticker.C:
 			st := s.Manager.Status()
-			if !st.Running || st.PausedAntiCheat || !st.Profile.WatchdogEnabled || s.IsSynthesizing() {
+			if st.PausedAntiCheat {
+				consecutiveFails = 0
+				lastFailAt = time.Time{}
+				continue
+			}
+			if !st.Running || !st.Profile.WatchdogEnabled || s.IsSynthesizing() {
 				continue
 			}
 			if s.IsGameRunning != nil && s.IsGameRunning() != "" {
@@ -677,6 +734,12 @@ func (s *Synthesizer) RunWatchdog(ctx context.Context, interval time.Duration) {
 				log.Printf("[watchdog] обнаружена деградация %d/%d ключевых сервисов (подряд: %d/2 | fail: %s)",
 					criticalDown, len(watchdogCanaryTargets), consecutiveFails, strings.Join(failedHosts, ", "))
 				if consecutiveFails >= 2 {
+					st2 := s.Manager.Status()
+					if !st2.Running || st2.PausedAntiCheat || !st2.Profile.WatchdogEnabled {
+						consecutiveFails = 0
+						lastFailAt = time.Time{}
+						continue
+					}
 					if s.IsGameRunning != nil && s.IsGameRunning() != "" {
 						consecutiveFails = 0
 						lastFailAt = time.Time{}
@@ -745,6 +808,68 @@ func ytStrategyTier(id string) int {
 	}
 }
 
+func strategyMechanismFamily(id string) string {
+	switch id {
+	case "fake_ts_sferum", "fake_ts_up", "fakedsplit_clean", "fakeddisorder_ts":
+		return "tcp_ts"
+	case "fake_sochi_disorder", "fake_seqack_disorder":
+		return "seqack"
+	case "fake_clone_autottl", "fake_clone_md5":
+		return "clone"
+	case "fake_tcpseg_md5":
+		return "tcpseg_md5"
+	case "fake_autottl_disorder":
+		return "autottl"
+	case "fake_badsum_disorder":
+		return "badsum"
+	case "fake_rst_disorder":
+		return "rst"
+	case "fake_syndata_disorder":
+		return "syndata"
+	case "hostfakesplit_ts":
+		return "hostfakesplit"
+	case "seqovl_clean":
+		return "seqovl_clean"
+	case "direct_none":
+		return "direct"
+	default:
+		return id
+	}
+}
+
+func classPriorityTier(cls ServiceClass, sc ClassScore) int {
+	if sc.Passed <= 0 {
+		return 99
+	}
+	switch cls {
+	case ClassYouTube:
+		return ytStrategyTier(sc.StrategyID)
+	case ClassGames:
+		if sc.StrategyID == "direct_none" {
+			return 0
+		}
+		if isAkamaiSafeStrategy(sc.StrategyID) {
+			return 1
+		}
+		return 2
+	case ClassDiscord, ClassCloudflare:
+		clean := isCleanCFStrategy(sc.StrategyID)
+		fake := isFakeStrategy(sc.StrategyID)
+		switch {
+		case clean && fake:
+			return 0
+		case clean:
+			return 1
+		case fake:
+			return 2
+		default:
+			return 3
+		}
+	default:
+		return 0
+	}
+}
+
 func pickWinnerForClass(cls ServiceClass, scores []ClassScore, fallback string) string {
 	return pickTopForClass(cls, scores, fallback, 1)[0]
 }
@@ -752,6 +877,8 @@ func pickWinnerForClass(cls ServiceClass, scores []ClassScore, fallback string) 
 // pickTopForClass ranks strategy scores (higher Passed, hop-independent TCP fooling on YouTube ties,
 // direct/Akamai-safe preference on Games ties, fake/clean preference on Discord/Cloudflare ties,
 // then lower AvgLatencyMs) and returns up to maxN distinct winning strategy IDs.
+// Within each contiguous (Passed, classPriorityTier) bucket, slots prefer orthogonal mechanism
+// families before filling remaining slots in strict latency order, keeping slot #1 untouched.
 func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, maxN int) []string {
 	if maxN <= 0 {
 		maxN = 1
@@ -791,15 +918,15 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 			}
 		}
 		if a.Passed > 0 && preferFake {
-			af, bf := isFakeStrategy(a.StrategyID), isFakeStrategy(b.StrategyID)
-			if af != bf {
-				return af
-			}
 			if cls == ClassCloudflare || cls == ClassDiscord {
 				ac, bc := isCleanCFStrategy(a.StrategyID), isCleanCFStrategy(b.StrategyID)
 				if ac != bc {
 					return ac
 				}
+			}
+			af, bf := isFakeStrategy(a.StrategyID), isFakeStrategy(b.StrategyID)
+			if af != bf {
+				return af
 			}
 		}
 		aLat, bLat := a.AvgLatencyMs, b.AvgLatencyMs
@@ -817,20 +944,46 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 	}
 
 	seen := make(map[string]bool, maxN)
+	usedFamilies := make(map[string]bool, maxN)
 	out := make([]string, 0, maxN)
-	for _, sc := range ranked {
-		if sc.StrategyID == "" || seen[sc.StrategyID] {
-			continue
-		}
-		// Never populate fallback slots with completely dead strategies (0 passed) when winners exist
-		if len(out) > 0 && sc.Passed <= 0 {
+	for start := 0; start < len(ranked) && len(out) < maxN; {
+		if len(out) > 0 && ranked[start].Passed <= 0 {
 			break
 		}
-		seen[sc.StrategyID] = true
-		out = append(out, sc.StrategyID)
-		if len(out) >= maxN {
-			break
+		tier := classPriorityTier(cls, ranked[start])
+		passed := ranked[start].Passed
+		end := start + 1
+		for end < len(ranked) && ranked[end].Passed == passed && classPriorityTier(cls, ranked[end]) == tier {
+			end++
 		}
+		// Pass 1: pick distinct mechanism families within the same quality bucket.
+		for _, sc := range ranked[start:end] {
+			if sc.StrategyID == "" || seen[sc.StrategyID] {
+				continue
+			}
+			fam := strategyMechanismFamily(sc.StrategyID)
+			if usedFamilies[fam] {
+				continue
+			}
+			seen[sc.StrategyID] = true
+			usedFamilies[fam] = true
+			out = append(out, sc.StrategyID)
+			if len(out) >= maxN {
+				break
+			}
+		}
+		// Pass 2: fill any remaining slots in strict latency order from this bucket.
+		for _, sc := range ranked[start:end] {
+			if len(out) >= maxN {
+				break
+			}
+			if sc.StrategyID == "" || seen[sc.StrategyID] {
+				continue
+			}
+			seen[sc.StrategyID] = true
+			out = append(out, sc.StrategyID)
+		}
+		start = end
 	}
 	if len(out) == 0 {
 		if fallback == "" {
@@ -869,20 +1022,6 @@ func (s *Synthesizer) probeTargetsWithAttempts(ctx context.Context, targets []He
 	return out
 }
 
-func (s *Synthesizer) probeOne(ctx context.Context, t HealthTarget) HealthResult {
-	return s.probeOneFromSlot(ctx, t, -1, nil)
-}
-
-func (s *Synthesizer) probeOneFromSlot(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32) HealthResult {
-	return s.probeOneFromSlotWithRetry(ctx, t, slot, slotCounter, false)
-}
-
-func (s *Synthesizer) probeOneFromSlotWithRetry(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32, forceRetry bool) HealthResult {
-	return s.probeOneFromSlotCond(ctx, t, slot, slotCounter, func(cls ServiceClass) bool {
-		return forceRetry || cls == ClassYouTube || cls == ClassDiscord || cls == ClassCloudflare
-	})
-}
-
 func (s *Synthesizer) probeOneFromSlotCond(ctx context.Context, t HealthTarget, slot int, slotCounter *uint32, shouldRetry func(ServiceClass) bool) HealthResult {
 	maxAttempts := 2
 	// Give direct_none (slot 0 in parallel synth) 3 attempts so one unlucky congested Rostelecom
@@ -899,12 +1038,23 @@ func (s *Synthesizer) probeOneFromSlotAttempts(ctx context.Context, t HealthTarg
 	}
 	var last HealthResult
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			last.Error = ctx.Err().Error()
+			return last
+		}
 		last = s.probeAttempt(ctx, t, slot, slotCounter)
 		if last.OK {
 			return last
 		}
 		if attempt+1 < maxAttempts && shouldRetry != nil && shouldRetry(t.Class) {
-			time.Sleep(220 * time.Millisecond)
+			timer := time.NewTimer(220 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				last.Error = ctx.Err().Error()
+				return last
+			}
 			continue
 		}
 		break
@@ -955,8 +1105,12 @@ func (s *Synthesizer) probeAttempt(ctx context.Context, t HealthTarget, slot int
 		Host:  t.Host,
 	}
 
+	if s.Resolver == nil {
+		res.Error = "dns: resolver not configured"
+		return res
+	}
 	dnsRes, err := s.Resolver.Resolve(ctx, t.Host, false)
-	if err != nil || len(dnsRes.IPs) == 0 {
+	if err != nil || dnsRes == nil || len(dnsRes.IPs) == 0 {
 		res.Error = fmt.Sprintf("dns: %v", err)
 		return res
 	}
@@ -1123,16 +1277,30 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 	if s.Manager.Status().PausedAntiCheat {
 		return nil, fmt.Errorf("тест стратегий недоступен: активна пауза античита")
 	}
+	if s.Resolver == nil {
+		return nil, fmt.Errorf("DNS-резолвер не инициализирован")
+	}
+	probeCtx, probeCancel := context.WithCancel(ctx)
+	s.mu.Lock()
+	s.activeCancel = probeCancel
+	s.mu.Unlock()
+	defer func() {
+		probeCancel()
+		s.mu.Lock()
+		s.activeCancel = nil
+		s.mu.Unlock()
+	}()
 
 	startAll := time.Now()
-	dnsRes, err := s.Resolver.Resolve(ctx, host, false)
-	if err != nil || len(dnsRes.IPs) == 0 {
+	dnsRes, err := s.Resolver.Resolve(probeCtx, host, false)
+	if err != nil || dnsRes == nil || len(dnsRes.IPs) == 0 {
 		return nil, fmt.Errorf("не удалось определить IP для %s: %v", host, err)
 	}
 	resolvedIP := dnsRes.IPs[0]
 	targetClass := classifyHostForStrategy(host, resolvedIP)
 
-	probeArgs, slotMap := BuildProbeWinwsArgsWithIfIndex(s.Manager.EngineDir, Catalog, s.Manager.CoexistOptions().BoundIfIndex)
+	boundIfIdx := s.Manager.CoexistOptions().BoundIfIndex
+	probeArgs, slotMap := BuildProbeWinwsArgsWithIfIndex(s.Manager.EngineDir, Catalog, boundIfIdx)
 	stopProbe, perr := s.Manager.StartProbeProcess(probeArgs)
 	if perr != nil {
 		return nil, fmt.Errorf("не удалось запустить изолированный тест стратегий: %v", perr)
@@ -1167,10 +1335,15 @@ func (s *Synthesizer) ProbeSiteStrategies(ctx context.Context, rawHost string) (
 		wg.Add(1)
 		go func(idx int, sp StrategySpec, sl int) {
 			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[synth] panic in ProbeSiteStrategies worker: %v", r)
+				}
+			}()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			var counter uint32 = uint32((time.Now().UnixNano() + int64(idx*7)) % ProbePortStride)
-			hr := s.probeAttempt(ctx, tgt, sl, &counter)
+			hr := s.probeAttempt(probeCtx, tgt, sl, &counter)
 			results[idx] = SiteStrategyResult{
 				StrategyID:   sp.ID,
 				StrategyName: sp.Name,

@@ -841,14 +841,19 @@ func TestDiscordInboundSilenceAutoRepunchAndRecovery(t *testing.T) {
 	if !ok || att != 3 || sil != 11 {
 		t.Fatalf("expected attempt #3 at 11s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
 	}
-	if _, _, ok := entry.noteOutbound(t5 + int64(15*time.Second)); ok {
-		t.Fatalf("expected repunch cap at %d attempts", discordRepunchMaxAttempts)
+	// Emergency attempt #4 fires at >=16s silence (AUD-056 fix) and then caps at 4.
+	att, sil, ok = entry.noteOutbound(t5 + int64(15*time.Second))
+	if !ok || att != 4 || sil != 20 {
+		t.Fatalf("expected emergency attempt #4 at 20s silence, got (att=%d, sil=%d, ok=%v)", att, sil, ok)
+	}
+	if _, _, ok := entry.noteOutbound(t5 + int64(25*time.Second)); ok {
+		t.Fatalf("expected repunch cap at %d attempts (3 normal + 1 emergency)", discordRepunchMaxAttempts+1)
 	}
 
-	// 4. Inbound recovery returns (true, 3) and resets state so a future stall triggers #1 again.
+	// 4. Inbound recovery returns (true, 4) and resets state so a future stall triggers #1 again.
 	tRec := t5 + int64(36*time.Second)
-	if rec, prev := entry.noteInbound(tRec); !rec || prev != 3 {
-		t.Fatalf("expected recovery (true, 3), got (%v, %d)", rec, prev)
+	if rec, prev := entry.noteInbound(tRec); !rec || prev != 4 {
+		t.Fatalf("expected recovery (true, 4), got (%v, %d)", rec, prev)
 	}
 	tRec2 := tRec + int64(100*time.Millisecond)
 	if rec, prev := entry.noteInbound(tRec2); rec || prev != 0 {

@@ -29,7 +29,7 @@ const (
 	h2MaxChannelRequests = 12
 	h2MaxChannelBytes    = 8 * 1024 * 1024
 	h2MaxLaneRequests    = 64
-	h2MaxLaneBytes       = 32 * 1024 * 1024
+	h2MaxLaneBytes       = 16 * 1024 * 1024
 	h2ReplyQueueCap      = 16
 
 	h2TransportLanes    = 5
@@ -219,12 +219,13 @@ type h2MediaClient struct {
 
 func newH2Transport(resolver *dns.Resolver, slotIdx int, resetSeq *atomic.Uint64) *http.Transport {
 	return &http.Transport{
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout:     50 * time.Second, // strictly below Cloudflare's 100s idle drop
-		TLSHandshakeTimeout: h2TLSHandshakeTimeout,
-		TLSClientConfig:     tgBridgeTLSConfig("", []string{"h2", "http/1.1"}),
+		ForceAttemptHTTP2:      true,
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    4,
+		MaxResponseHeaderBytes: 64 << 10,
+		IdleConnTimeout:        50 * time.Second, // strictly below Cloudflare's 100s idle drop
+		TLSHandshakeTimeout:    h2TLSHandshakeTimeout,
+		TLSClientConfig:        tgBridgeTLSConfig("", []string{"h2", "http/1.1"}),
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -358,6 +359,7 @@ func (h *h2MediaClient) maybeRotateSlowSlot(idx int, slot *h2TransportSlot) {
 	if slot.lastReset.CompareAndSwap(prev, nowNs) {
 		slot.ewmaMs.Store(0)
 		slot.ewmaKBps.Store(0)
+		slot.consecErrs.Store(0)
 		slot.resetSeq.Add(1)
 		slot.client.CloseIdleConnections()
 		h.rotations.Add(1)
@@ -553,6 +555,26 @@ func (e h2TransportError) Error() string {
 	return fmt.Sprintf("mtproto HTTP transport error %d", e.code)
 }
 
+func sanitizeCFRay(v string) string {
+	const maxLen = 64
+	if len(v) > maxLen {
+		v = v[:maxLen]
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c >= 0x20 && c < 0x7F {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isUnencryptedMTProto(body []byte) bool {
+	return len(body) >= 8 && binary.LittleEndian.Uint64(body[:8]) == 0
+}
+
 func readBodyWithStallTimeout(body io.ReadCloser, maxBytes int, stallTimeout time.Duration, cancelAttempt context.CancelFunc) ([]byte, bool, error) {
 	if stallTimeout <= 0 {
 		raw, err := io.ReadAll(io.LimitReader(body, int64(maxBytes+1)))
@@ -709,12 +731,13 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 		return resp, reused.Load(), wroteReq.Load(), gotFirstByte.Load(), dur, err
 	}
 
+	isUnenc := isUnencryptedMTProto(body)
 	for attempt := 0; attempt < 2; attempt++ {
 		attemptCtx, attemptCancel := context.WithCancel(reqCtx)
 		resp, reused, wroteReq, gotFirstByte, durMs, err := doAttempt(attemptCtx, cl)
 		if err != nil {
 			attemptCancel()
-			canRetry := attempt == 0 && ctx.Err() == nil && reqCtx.Err() == nil &&
+			canRetry := attempt == 0 && !isUnenc && ctx.Err() == nil && reqCtx.Err() == nil &&
 				((slot != nil && (reused || !gotFirstByte)) || (slot == nil && (reused || !wroteReq)))
 			if canRetry {
 				switchToBackupSlot(cl)
@@ -731,14 +754,28 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 		}
 
 		if resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 429 || resp.StatusCode == 444 {
+			ray := sanitizeCFRay(resp.Header.Get("cf-ray"))
+			status := resp.StatusCode
 			_ = resp.Body.Close()
 			attemptCancel()
-			return nil, slotIdx, h2TransportError{code: -int32(resp.StatusCode)}
+			if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+				slot.consecErrs.Add(1)
+			}
+			if attempt == 0 && !isUnenc && ctx.Err() == nil && reqCtx.Err() == nil {
+				switchToBackupSlot(cl)
+				continue
+			}
+			return nil, slotIdx, fmt.Errorf("CF /api upstream HTTP %d (ray=%s)", status, ray)
 		}
 		if resp.StatusCode != http.StatusOK {
+			ray := sanitizeCFRay(resp.Header.Get("cf-ray"))
+			status := resp.StatusCode
 			_ = resp.Body.Close()
 			attemptCancel()
-			return nil, slotIdx, fmt.Errorf("CF /api HTTP %d (ray=%s)", resp.StatusCode, resp.Header.Get("cf-ray"))
+			if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+				slot.consecErrs.Add(1)
+			}
+			return nil, slotIdx, fmt.Errorf("CF /api HTTP %d (ray=%s)", status, ray)
 		}
 		if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/html") {
 			_ = resp.Body.Close()
@@ -751,7 +788,7 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 		_ = resp.Body.Close()
 		attemptCancel()
 		if err != nil {
-			canRetry := attempt == 0 && ctx.Err() == nil && reqCtx.Err() == nil &&
+			canRetry := attempt == 0 && !isUnenc && ctx.Err() == nil && reqCtx.Err() == nil &&
 				((slot != nil && (bodyStalled || reused)) || (slot == nil && reused))
 			if canRetry {
 				switchToBackupSlot(cl)

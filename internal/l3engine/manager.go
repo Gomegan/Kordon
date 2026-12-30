@@ -47,23 +47,37 @@ func (b *limitedTailBuffer) String() string {
 // Manager controls the lifecycle of the winws2.exe L3/L4 packet engine AND Kordon's
 // dedicated Handshake-Only Dynamic GameFilter (0 ms in-match overhead) cleanly in lockstep.
 type Manager struct {
-	EngineDir   string
-	ProfilePath string
+	EngineDir      string
+	ProfilePath    string
+	ActiveGameFunc func() string
+	OnFatalCrash   func(error)
 
-	mu           sync.Mutex
-	cmd          *exec.Cmd
-	cmdDone      chan struct{}
-	probeStop    func()
-	probeSeq     uint64
-	gameFilter   *gamefilter.Engine
-	activeGFOpts gamefilter.Options
-	coex         CoexistOptions
-	running      bool
-	profile    Profile
-	startedAt  time.Time
-	lastError  string
-	pausedAC   bool   // paused automatically by Anti-Cheat Guard
-	pausedBy   string // name of anti-cheat process that triggered pause
+	// profileMu serializes read-modify-write profile mutations (lock order: profileMu -> mu).
+	profileMu sync.Mutex
+	listsMu   sync.Mutex
+
+	mu                sync.Mutex
+	cmd               *exec.Cmd
+	cmdDone           chan struct{}
+	probeStop         func()
+	probeSeq          uint64
+	probeStarting     bool
+	probeStartCond    *sync.Cond
+	gameFilter        *gamefilter.Engine
+	activeGFOpts      gamefilter.Options
+	coex              CoexistOptions
+	running           bool
+	userStopped       bool
+	engineGen         uint64
+	crashCount        int
+	superviseCancel   context.CancelFunc
+	superviseBackoffs []time.Duration
+	superviseUptimeOK time.Duration
+	profile           Profile
+	startedAt         time.Time
+	lastError         string
+	pausedAC          bool   // paused automatically by Anti-Cheat Guard
+	pausedBy          string // name of anti-cheat process that triggered pause
 }
 
 // StatusSnapshot describes the live state of the L3 engine and dynamic GameFilter for Web UI / API.
@@ -85,12 +99,16 @@ func NewManager(engineDir, profilePath string) *Manager {
 		log.Printf("[l3engine] авто-миграция Discord: fake_badsum_disorder -> %s (из проверенного резерва, 0 сек простоя)", promotedTo)
 		_ = SaveProfile(profilePath, p)
 	}
-	return &Manager{
-		EngineDir:   engineDir,
-		ProfilePath: profilePath,
-		profile:     p,
-		gameFilter:  gamefilter.NewEngine(),
+	m := &Manager{
+		EngineDir:         engineDir,
+		ProfilePath:       profilePath,
+		profile:           p,
+		gameFilter:        gamefilter.NewEngine(),
+		superviseBackoffs: []time.Duration{1 * time.Second, 3 * time.Second, 8 * time.Second},
+		superviseUptimeOK: 2 * time.Minute,
 	}
+	m.probeStartCond = sync.NewCond(&m.mu)
+	return m
 }
 
 // Profile returns a deep copy of the active profile.
@@ -248,6 +266,12 @@ func (m *Manager) syncGameFilterLocked(p Profile, coex CoexistOptions) {
 	opts := gameFilterOptionsForProfileWithCoexist(p, coex)
 	if opts.IncludeGames || opts.IncludeDiscordVoice {
 		if gerr := m.gameFilter.StartWithOptions(m.EngineDir, opts); gerr != nil {
+			msg := fmt.Sprintf("gamefilter: %v", gerr)
+			if m.lastError == "" {
+				m.lastError = msg
+			} else if !strings.Contains(m.lastError, gerr.Error()) {
+				m.lastError = m.lastError + "; " + msg
+			}
 			log.Printf("[gamefilter] предупреждение при запуске Handshake-Only фильтра: %v", gerr)
 			return
 		}
@@ -258,13 +282,48 @@ func (m *Manager) syncGameFilterLocked(p Profile, coex CoexistOptions) {
 	m.activeGFOpts = gamefilter.Options{}
 }
 
+// MutateProfile performs a serialized, validated read-modify-write profile update.
+// Lock order is strictly profileMu -> mu. Returns the persisted profile clone.
+func (m *Manager) MutateProfile(fn func(*Profile) error) (Profile, error) {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+
+	m.mu.Lock()
+	next := m.profile.Clone()
+	m.mu.Unlock()
+
+	if err := fn(&next); err != nil {
+		return Profile{}, err
+	}
+	if err := next.ValidateAndNormalize(); err != nil {
+		return Profile{}, err
+	}
+	if err := SaveProfile(m.ProfilePath, next); err != nil {
+		return Profile{}, err
+	}
+	if err := m.applyUpdatedProfile(next); err != nil {
+		return next.Clone(), err
+	}
+	return next.Clone(), nil
+}
+
 // UpdateProfile persists a new profile and restarts only the subsystems whose settings changed
 // (so adding Telegram proxies/excluded domains or changing TCP strategies never drops Discord voice/games!).
 func (m *Manager) UpdateProfile(p Profile) error {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+
 	p = p.Clone()
+	if err := p.ValidateAndNormalize(); err != nil {
+		return err
+	}
 	if err := SaveProfile(m.ProfilePath, p); err != nil {
 		return err
 	}
+	return m.applyUpdatedProfile(p)
+}
+
+func (m *Manager) applyUpdatedProfile(p Profile) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -302,14 +361,25 @@ func (m *Manager) UpdateProfile(p Profile) error {
 
 // ApplyProfileAndEnsureRunning persists p, ensures winws2 is running with p, and only restarts
 // Kordon's dynamic GameFilter/ECMP engine when UDP/ECMP options changed or GameFilter is stopped.
+// Checks pausedAC under m.mu BEFORE persisting so paused anti-cheat sessions stay untouched.
 func (m *Manager) ApplyProfileAndEnsureRunning(p Profile) error {
+	m.profileMu.Lock()
+	defer m.profileMu.Unlock()
+
 	p = p.Clone()
+	if err := p.ValidateAndNormalize(); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pausedAC {
+		return fmt.Errorf("%w (%s)", ErrPausedAntiCheat, m.pausedBy)
+	}
 	if err := SaveProfile(m.ProfilePath, p); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	m.userStopped = false
 	m.profile = p.Clone()
 	gfRunning := m.gameFilter != nil && m.gameFilter.Stats().Running
 	needGF := gameFilterSyncNeededWithCoexist(m.activeGFOpts, gfRunning, p, m.coex)
@@ -331,6 +401,11 @@ var ErrPausedAntiCheat = errors.New("движок на паузе из-за ак
 func (m *Manager) Start() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.pausedAC {
+		return fmt.Errorf("%w (%s)", ErrPausedAntiCheat, m.pausedBy)
+	}
+	m.userStopped = false
+	m.crashCount = 0
 	return m.startLocked(m.profile, true)
 }
 
@@ -341,25 +416,58 @@ func (m *Manager) ForceStart() error {
 	defer m.mu.Unlock()
 	m.pausedAC = false
 	m.pausedBy = ""
+	m.userStopped = false
+	m.crashCount = 0
 	return m.startLocked(m.profile, true)
 }
 
 // StartProbeProcess launches an isolated ephemeral winws2.exe strictly covering ProbePortBase..ProbePortMax
 // WITHOUT stopping or touching the active winws2.exe or GameFilter/ECMP engine (0 ms user interruption!).
-// The returned stopFn cleanly kills and reaps only the probe process.
+// Serializes concurrent probe startups via probeStarting/probeStartCond and unloads WinDivert if
+// Anti-Cheat Guard pauses Kordon mid-launch.
 func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 	m.mu.Lock()
+	if m.probeStartCond == nil {
+		m.probeStartCond = sync.NewCond(&m.mu)
+	}
+	for m.probeStarting {
+		if m.pausedAC {
+			by := m.pausedBy
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w (%s)", ErrPausedAntiCheat, by)
+		}
+		m.probeStartCond.Wait()
+	}
 	if m.pausedAC {
 		by := m.pausedBy
 		m.mu.Unlock()
 		return nil, fmt.Errorf("%w (%s)", ErrPausedAntiCheat, by)
 	}
+	m.probeStarting = true
+	oldProbeKill := m.probeStop
+	m.probeStop = nil
 	engDir := m.EngineDir
 	prof := m.profile.Clone()
 	m.mu.Unlock()
 
-	if err := EnsureUserLists(engDir, prof); err != nil {
-		return nil, err
+	finishStarting := func() {
+		m.mu.Lock()
+		m.probeStarting = false
+		m.probeStartCond.Broadcast()
+		m.mu.Unlock()
+	}
+
+	// Terminate any prior lingering probe BEFORE starting a fresh probe process.
+	if oldProbeKill != nil {
+		oldProbeKill()
+	}
+
+	m.listsMu.Lock()
+	listErr := EnsureUserLists(engDir, prof)
+	m.listsMu.Unlock()
+	if listErr != nil {
+		finishStarting()
+		return nil, listErr
 	}
 	ensureTCPTimestamps()
 
@@ -374,6 +482,7 @@ func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 	cmd.Stdout = outBuf
 
 	if err := cmd.Start(); err != nil {
+		finishStarting()
 		return nil, fmt.Errorf("probe winws2 start failed: %w", err)
 	}
 
@@ -401,13 +510,18 @@ func (m *Manager) StartProbeProcess(args []string) (func(), error) {
 	m.mu.Lock()
 	if m.pausedAC {
 		by := m.pausedBy
+		m.probeStarting = false
+		m.probeStartCond.Broadcast()
 		m.mu.Unlock()
 		killOnly()
+		_ = UnloadWinDivertDriver()
 		return nil, fmt.Errorf("%w (%s)", ErrPausedAntiCheat, by)
 	}
 	m.probeSeq++
 	mySeq := m.probeSeq
 	m.probeStop = killOnly
+	m.probeStarting = false
+	m.probeStartCond.Broadcast()
 	m.mu.Unlock()
 
 	clearProbe := func() {
@@ -457,13 +571,17 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 	// Elevate Kordon's own scheduling priority so GameFilter & DoH DNS never get starved by games.
 	elevateCurrentProcess()
 
-	if err := EnsureUserLists(m.EngineDir, p); err != nil {
-		m.lastError = err.Error()
-		return err
+	m.listsMu.Lock()
+	listErr := EnsureUserLists(m.EngineDir, p)
+	coexErr := EnsureCoexistIPSet(m.EngineDir, m.coex.ExcludedServerIPs)
+	m.listsMu.Unlock()
+	if listErr != nil {
+		m.lastError = listErr.Error()
+		return listErr
 	}
-	if err := EnsureCoexistIPSet(m.EngineDir, m.coex.ExcludedServerIPs); err != nil {
-		m.lastError = err.Error()
-		return err
+	if coexErr != nil {
+		m.lastError = coexErr.Error()
+		return coexErr
 	}
 
 	// Ensure TCP timestamps are enabled on Windows so tcp_ts=-600000 / tcp_ts_up work reliably.
@@ -494,6 +612,8 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 
 		done := make(chan struct{})
 		var exitErr error
+		m.engineGen++
+		myGen := m.engineGen
 		m.cmd = cmd
 		m.cmdDone = done
 		m.running = true
@@ -501,23 +621,13 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 		m.lastError = ""
 
 		// Single owner of cmd.Wait(): closes done BEFORE acquiring m.mu so stopLocked never deadlocks
-		// and never races on Process.Wait().
-		go func(c *exec.Cmd, d chan struct{}) {
+		// and never races on Process.Wait(). Runs bounded auto-supervision on unexpected crashes.
+		go func(c *exec.Cmd, d chan struct{}, gen uint64) {
 			err := c.Wait()
 			exitErr = err
 			close(d)
-
-			m.mu.Lock()
-			if m.cmd == c {
-				m.running = false
-				m.cmd = nil
-				m.cmdDone = nil
-				if err != nil && !m.pausedAC {
-					m.lastError = fmt.Sprintf("winws2 завершился: %v", err)
-				}
-			}
-			m.mu.Unlock()
-		}(cmd, done)
+			m.handleUnexpectedExit(c, gen, err)
+		}(cmd, done, myGen)
 
 		// Wait 400ms to verify WinDivert handle initialization succeeded without a transient Cygwin exit
 		select {
@@ -573,8 +683,10 @@ func (m *Manager) startLocked(p Profile, syncGameFilter bool) error {
 func (m *Manager) Stop() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.userStopped = true
 	m.pausedAC = false
 	m.pausedBy = ""
+	m.crashCount = 0
 	m.stopLocked(true)
 }
 
@@ -589,11 +701,17 @@ func (m *Manager) StopWinwsOnly() {
 // PauseForAntiCheat stops winws2.exe + GameFilter and unloads WinDivert driver completely until resumed.
 func (m *Manager) PauseForAntiCheat(acName string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.pausedAC = true
 	m.pausedBy = acName
+	m.crashCount = 0
+	if m.probeStartCond != nil {
+		m.probeStartCond.Broadcast()
+	}
 	m.stopLocked(true)
-	UnloadWinDivertDriver()
+	m.mu.Unlock()
+	if err := UnloadWinDivertDriver(); err != nil {
+		log.Printf("[anticheat] предупреждение при выгрузке WinDivert: %v", err)
+	}
 	log.Printf("[anticheat] Kordon поставлен на паузу и драйвер WinDivert выгружен (обнаружен %s)", acName)
 }
 
@@ -601,16 +719,146 @@ func (m *Manager) PauseForAntiCheat(acName string) {
 func (m *Manager) ResumeFromAntiCheat() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.pausedAC {
+	if !m.pausedAC || m.userStopped {
 		return nil
 	}
 	m.pausedAC = false
 	m.pausedBy = ""
+	m.crashCount = 0
 	log.Printf("[anticheat] античит закрыт — возобновление Kordon L3/L4...")
 	return m.startLocked(m.profile, true)
 }
 
+func (m *Manager) handleUnexpectedExit(c *exec.Cmd, gen uint64, err error) {
+	m.mu.Lock()
+	if m.cmd != c || m.engineGen != gen {
+		m.mu.Unlock()
+		return
+	}
+	m.running = false
+	m.cmd = nil
+	m.cmdDone = nil
+	uptime := time.Since(m.startedAt)
+	if m.pausedAC || m.userStopped {
+		m.mu.Unlock()
+		return
+	}
+	if err != nil {
+		m.lastError = fmt.Sprintf("winws2 завершился: %v", err)
+	} else {
+		m.lastError = "winws2 завершился неожиданно"
+	}
+
+	uptimeOK := m.superviseUptimeOK
+	if uptimeOK <= 0 {
+		uptimeOK = 2 * time.Minute
+	}
+	if uptime >= uptimeOK {
+		m.crashCount = 0
+	}
+	backoffs := m.superviseBackoffs
+	if len(backoffs) == 0 {
+		backoffs = []time.Duration{1 * time.Second, 3 * time.Second, 8 * time.Second}
+	}
+	m.crashCount++
+	attempt := m.crashCount
+	if attempt > len(backoffs) {
+		fatalErr := fmt.Errorf("winws2 завершился %d раз подряд: %s", attempt, m.lastError)
+		m.lastError = fatalErr.Error()
+		m.stopLocked(true)
+		cb := m.OnFatalCrash
+		m.mu.Unlock()
+		_ = UnloadWinDivertDriver()
+		if cb != nil {
+			cb(fatalErr)
+		}
+		return
+	}
+
+	if m.superviseCancel != nil {
+		m.superviseCancel()
+	}
+	supCtx, cancel := context.WithCancel(context.Background())
+	m.superviseCancel = cancel
+	delay := backoffs[attempt-1]
+	activeGameFn := m.ActiveGameFunc
+	exitMsg := m.lastError
+	m.mu.Unlock()
+
+	log.Printf("[supervisor] аварийное завершение winws2 (%s) — автоперезапуск %d/%d через %v",
+		exitMsg, attempt, len(backoffs), delay)
+
+	go m.runSupervisedRestart(supCtx, gen, delay, attempt, len(backoffs), activeGameFn)
+}
+
+func (m *Manager) runSupervisedRestart(ctx context.Context, expectedGen uint64, delay time.Duration, attempt, maxAttempts int, activeGameFn func() string) {
+	t := time.NewTimer(delay)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-t.C:
+	}
+
+	// Never restart winws2 mid-match: wait quietly until active game exits or supervision is cancelled.
+	loggedGameSkip := false
+	for activeGameFn != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if g := activeGameFn(); g != "" {
+			if !loggedGameSkip {
+				loggedGameSkip = true
+				log.Printf("[supervisor] автоперезапуск %d/%d отложен на время игры (%s)", attempt, maxAttempts, g)
+			}
+			gt := time.NewTimer(5 * time.Second)
+			select {
+			case <-ctx.Done():
+				gt.Stop()
+				return
+			case <-gt.C:
+			}
+			continue
+		}
+		break
+	}
+
+	m.mu.Lock()
+	if ctx.Err() != nil || m.pausedAC || m.userStopped || m.running || m.engineGen != expectedGen {
+		m.mu.Unlock()
+		return
+	}
+	prof := m.profile.Clone()
+	err := m.startLocked(prof, true)
+	if err == nil || errors.Is(err, ErrPausedAntiCheat) {
+		m.mu.Unlock()
+		return
+	}
+	m.lastError = err.Error()
+	if attempt >= maxAttempts {
+		fatalErr := fmt.Errorf("не удалось перезапустить winws2 (%d/%d): %w", attempt, maxAttempts, err)
+		m.lastError = fatalErr.Error()
+		m.stopLocked(true)
+		cb := m.OnFatalCrash
+		m.mu.Unlock()
+		_ = UnloadWinDivertDriver()
+		if cb != nil {
+			cb(fatalErr)
+		}
+		return
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) stopLocked(stopGameFilter bool) {
+	m.engineGen++
+	if m.probeStartCond != nil {
+		m.probeStartCond.Broadcast()
+	}
+	if m.superviseCancel != nil {
+		m.superviseCancel()
+		m.superviseCancel = nil
+	}
 	if stopGameFilter && m.gameFilter != nil {
 		m.gameFilter.Stop()
 		m.activeGFOpts = gamefilter.Options{}

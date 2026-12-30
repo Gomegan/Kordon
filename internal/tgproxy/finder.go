@@ -53,6 +53,86 @@ var publicSources = []string{
 	"https://raw.githubusercontent.com/SoliSpirit/mtproto/master/all_proxies.txt",
 }
 
+func isValidSNIDomain(d string) bool {
+	d = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d), "."))
+	if len(d) < 4 || len(d) > 120 || net.ParseIP(d) != nil || d == "localhost" ||
+		strings.HasSuffix(d, ".local") || strings.HasSuffix(d, ".lan") || strings.HasSuffix(d, ".internal") {
+		return false
+	}
+	parts := strings.Split(d, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) == 0 || len(p) > 63 || p[0] == '-' || p[len(p)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return len(parts[len(parts)-1]) >= 2
+}
+
+func isPublicUnicastIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 ||
+			(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+			(v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
+			(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+			(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+			(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) ||
+			v4[0] >= 240 {
+			return false
+		}
+	}
+	return true
+}
+
+func resolvePublicProxyIP(ctx context.Context, host string) (string, error) {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".internal") {
+		return "", errors.New("blocked local proxy host")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if !isPublicUnicastIP(ip) {
+			return "", fmt.Errorf("blocked non-public proxy IP %s", ip)
+		}
+		return ip.String(), nil
+	}
+	if !isValidSNIDomain(h) {
+		return "", fmt.Errorf("invalid proxy host %q", host)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, h)
+	if err != nil || len(addrs) == 0 {
+		if err == nil {
+			err = errors.New("no proxy IP resolved")
+		}
+		return "", err
+	}
+	for _, a := range addrs {
+		if !isPublicUnicastIP(a.IP) {
+			return "", fmt.Errorf("blocked non-public resolved proxy IP %s", a.IP)
+		}
+	}
+	for _, a := range addrs {
+		if v4 := a.IP.To4(); v4 != nil {
+			return v4.String(), nil
+		}
+	}
+	return addrs[0].IP.String(), nil
+}
+
 // FindLiveProxies downloads public free MTProto proxies and performs a REAL end-to-end
 // MTProto Fake-TLS + Obfuscated2 (0xdddddddd) + req_pq_multi -> resPQ probe against
 // Telegram DC2 and DC4, so dead backends and slow/throttled front-end relays are filtered out.
@@ -80,8 +160,15 @@ func FindLiveProxies(ctx context.Context, maxResults int) ([]ProxyEntry, error) 
 		if err != nil || len(rawSec) < 18 {
 			return
 		}
-		dom := string(rawSec[17:])
-		if !strings.Contains(dom, ".") || len(dom) > 120 {
+		dom := strings.ToLower(strings.TrimSpace(string(rawSec[17:])))
+		if !isValidSNIDomain(dom) {
+			return
+		}
+		if ip := net.ParseIP(host); ip != nil && !isPublicUnicastIP(ip) {
+			return
+		}
+		lowHost := strings.ToLower(strings.TrimSuffix(host, "."))
+		if lowHost == "localhost" || strings.HasSuffix(lowHost, ".local") || strings.HasSuffix(lowHost, ".lan") || strings.HasSuffix(lowHost, ".internal") {
 			return
 		}
 		// Deduplicate by 16-byte secret key so multi-domain clones of the same owner
@@ -108,8 +195,16 @@ func FindLiveProxies(ctx context.Context, maxResults int) ([]ProxyEntry, error) 
 		})
 	}
 
-	// Fetch all public proxy lists concurrently with a 5s per-source timeout.
-	client := &http.Client{Timeout: 5 * time.Second}
+	// Fetch all public proxy lists concurrently with a 10s timeout and HTTPS-only bounded redirects.
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 || !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("blocked proxy list redirect")
+			}
+			return nil
+		},
+	}
 	var srcWG sync.WaitGroup
 	for _, src := range publicSources {
 		srcWG.Add(1)
@@ -521,7 +616,7 @@ func readAndVerifyResPQ(r io.Reader, expectedNonce []byte) error {
 		return errors.New("resPQ auth_key_id != 0")
 	}
 	msgLen := binary.LittleEndian.Uint32(frame[16:20])
-	if msgLen < 40 || uint32(20)+msgLen > frameLen {
+	if msgLen < 40 || uint64(20)+uint64(msgLen) > uint64(frameLen) {
 		return fmt.Errorf("invalid resPQ message_data_length %d (frame %d)", msgLen, frameLen)
 	}
 	if binary.LittleEndian.Uint32(frame[20:24]) != 0x05162463 {
@@ -537,18 +632,39 @@ func readAndVerifyResPQ(r io.Reader, expectedNonce []byte) error {
 // MTProto req_pq_multi -> resPQ round-trip all the way to the specified Telegram DC.
 // It runs a 2nd steady-state ping on the established tunnel to report true Telegram RTT.
 func probeMTProtoDC(ctx context.Context, host string, port int, hexSecret string, dcID int16) (int64, int64, string, error) {
+	return probeMTProtoDCWithOpts(ctx, host, port, hexSecret, dcID, false)
+}
+
+func probeMTProtoDCWithOpts(ctx context.Context, host string, port int, hexSecret string, dcID int16, allowLoopbackForTest bool) (int64, int64, string, error) {
 	secBytes, err := hex.DecodeString(hexSecret)
 	if err != nil || len(secBytes) < 18 || secBytes[0] != 0xee {
 		return 0, 0, "", errors.New("invalid ee secret")
 	}
 	key := secBytes[1:17]
-	sniDomain := string(secBytes[17:])
+	sniDomain := strings.ToLower(strings.TrimSpace(string(secBytes[17:])))
+	if !isValidSNIDomain(sniDomain) {
+		return 0, 0, "", errors.New("invalid fake-tls sni domain")
+	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
 	defer cancel()
 
+	var dialIP string
+	if allowLoopbackForTest {
+		ip := net.ParseIP(strings.TrimSpace(host))
+		if ip == nil || !ip.IsLoopback() {
+			return 0, 0, "", errors.New("test loopback mode only accepts loopback IP")
+		}
+		dialIP = ip.String()
+	} else {
+		var rerr error
+		dialIP, rerr = resolvePublicProxyIP(dialCtx, host)
+		if rerr != nil {
+			return 0, 0, "", rerr
+		}
+	}
 	conn, err := (&net.Dialer{Timeout: 1800 * time.Millisecond}).DialContext(
-		dialCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)),
+		dialCtx, "tcp", net.JoinHostPort(dialIP, strconv.Itoa(port)),
 	)
 	if err != nil {
 		return 0, 0, "", err

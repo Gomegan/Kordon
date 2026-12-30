@@ -7,6 +7,8 @@ import (
 	"strings"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -16,11 +18,13 @@ const (
 )
 
 var (
-	advapi32DLL           = syscall.NewLazyDLL("advapi32.dll")
-	procOpenSCManagerW    = advapi32DLL.NewProc("OpenSCManagerW")
-	procOpenServiceW      = advapi32DLL.NewProc("OpenServiceW")
-	procQueryServiceStat  = advapi32DLL.NewProc("QueryServiceStatus")
-	procCloseServiceHdl   = advapi32DLL.NewProc("CloseServiceHandle")
+	advapi32DLL          = windows.NewLazySystemDLL("advapi32.dll")
+	procOpenSCManagerW   = advapi32DLL.NewProc("OpenSCManagerW")
+	procOpenServiceW     = advapi32DLL.NewProc("OpenServiceW")
+	procQueryServiceStat = advapi32DLL.NewProc("QueryServiceStatus")
+	procCloseServiceHdl  = advapi32DLL.NewProc("CloseServiceHandle")
+
+	listProcessesFn = listProcessNamesLowerOS
 )
 
 type winServiceStatus struct {
@@ -66,21 +70,25 @@ func detectConflictingServicesPlatform(candidates []string) []string {
 	return found
 }
 
-// listProcessNamesLower returns a set of all currently running lowercase process exe names
-// using native Win32 CreateToolhelp32Snapshot — ZERO child process spawns (no tasklist.exe),
-// takes <0.3ms, and causes zero CPU/DPC micro-stutters during competitive gaming!
-func listProcessNamesLower() map[string]struct{} {
+func listProcessNamesLower() (map[string]struct{}, error) {
+	return listProcessesFn()
+}
+
+// listProcessNamesLowerOS returns a set of all currently running lowercase process exe names
+// using native Win32 CreateToolhelp32Snapshot — ZERO child process spawns (no tasklist.exe).
+// Returns an error on snapshot failure so Guard fails safe and NEVER resumes past an active anti-cheat.
+func listProcessNamesLowerOS() (map[string]struct{}, error) {
 	res := make(map[string]struct{}, 128)
 	snap, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return res
+		return nil, err
 	}
 	defer syscall.CloseHandle(snap)
 
 	var entry syscall.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	if err := syscall.Process32First(snap, &entry); err != nil {
-		return res
+		return nil, err
 	}
 	for {
 		name := strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:]))
@@ -91,5 +99,5 @@ func listProcessNamesLower() map[string]struct{} {
 			break
 		}
 	}
-	return res
+	return res, nil
 }

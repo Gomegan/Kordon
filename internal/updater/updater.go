@@ -3,8 +3,10 @@ package updater
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,21 +15,89 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"kordon/internal/winsys"
 )
 
 // CurrentVersion is the semantic version of this Kordon binary.
-const CurrentVersion = "1.5.2"
+const CurrentVersion = "1.5.3"
 
 // ReleaseRepo is the GitHub "owner/repo" slug queried for updates (override at build time with:
 // -ldflags "-X kordon/internal/updater.ReleaseRepo=owner/repo"). Empty disables network checks cleanly.
 var ReleaseRepo = "Gomegan/Kordon"
+
+// ReleaseSigningPubKeyHex optionally embeds a 32-byte Ed25519 public key (64 hex chars) via
+// -ldflags "-X kordon/internal/updater.ReleaseSigningPubKeyHex=<hex>".
+// When set, SHA256SUMS.txt MUST carry a valid SHA256SUMS.txt.sig detached Ed25519 signature.
+var ReleaseSigningPubKeyHex = ""
+
+// validateUpdateURLFn allows unit tests to permit httptest loopback servers without weakening production checks.
+var validateUpdateURLFn = validateUpdateURL
+
+func validateUpdateURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User != nil {
+		return fmt.Errorf("некорректный URL обновления: %q", raw)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("обновление разрешено только по HTTPS (получено %q)", u.Scheme)
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "api.github.com" || host == "github.com" ||
+		host == "objects.githubusercontent.com" ||
+		host == "release-assets.githubusercontent.com" ||
+		host == "github-releases.githubusercontent.com" ||
+		strings.HasSuffix(host, ".githubusercontent.com") {
+		return nil
+	}
+	return fmt.Errorf("недопустимый хост обновления %q", host)
+}
+
+func checkUpdateRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("слишком много перенаправлений при загрузке обновления")
+	}
+	return validateUpdateURLFn(req.URL.String())
+}
+
+// VerifySHA256SumsSignature verifies a raw 64-byte detached Ed25519 signature (or hex-encoded 128-char signature)
+// over SHA256SUMS.txt bytes using pubKeyHex (64 hex chars).
+func VerifySHA256SumsSignature(sumsBytes, sigBytes []byte, pubKeyHex string) error {
+	pubHex := strings.TrimSpace(pubKeyHex)
+	pub, err := hex.DecodeString(pubHex)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return errors.New("некорректный публичный ключ Ed25519")
+	}
+	// Check raw 64-byte binary signature BEFORE trimming whitespace (binary signatures may begin/end with 0x20/0x0a/etc.).
+	var sig []byte
+	if len(sigBytes) == ed25519.SignatureSize {
+		sig = sigBytes
+	} else {
+		trimmed := bytes.TrimSpace(sigBytes)
+		if len(trimmed) == ed25519.SignatureSize*2 {
+			decoded, derr := hex.DecodeString(string(trimmed))
+			if derr != nil || len(decoded) != ed25519.SignatureSize {
+				return errors.New("некорректная hex-подпись Ed25519")
+			}
+			sig = decoded
+		} else {
+			return errors.New("некорректный размер подписи Ed25519")
+		}
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pub), sumsBytes, sig) {
+		return errors.New("подпись Ed25519 файла SHA256SUMS.txt не прошла проверку")
+	}
+	return nil
+}
 
 // UpdateInfo describes the latest release check outcome.
 type UpdateInfo struct {
@@ -42,10 +112,12 @@ type UpdateInfo struct {
 }
 
 type githubRelease struct {
-	TagName string        `json:"tag_name"`
-	HTMLURL string        `json:"html_url"`
-	Body    string        `json:"body"`
-	Assets  []githubAsset `json:"assets"`
+	TagName    string        `json:"tag_name"`
+	HTMLURL    string        `json:"html_url"`
+	Body       string        `json:"body"`
+	Draft      bool          `json:"draft"`
+	Prerelease bool          `json:"prerelease"`
+	Assets     []githubAsset `json:"assets"`
 }
 
 type githubAsset struct {
@@ -58,7 +130,7 @@ func IsConfigured() bool {
 	return strings.TrimSpace(ReleaseRepo) != ""
 }
 
-// CheckLatest checks GitHub Releases for a newer Kordon.exe binary (plus optional SHA256SUMS.txt).
+// CheckLatest checks GitHub Releases for a newer Kordon.exe binary (plus SHA256SUMS.txt and optional Ed25519 sig).
 func CheckLatest(ctx context.Context) (*UpdateInfo, error) {
 	return checkLatestFromURL(ctx, "https://api.github.com/repos/"+strings.TrimSpace(ReleaseRepo)+"/releases/latest")
 }
@@ -69,6 +141,9 @@ func checkLatestFromURL(ctx context.Context, apiURL string) (*UpdateInfo, error)
 			CurrentVersion: CurrentVersion,
 			Configured:     false,
 		}, nil
+	}
+	if err := validateUpdateURLFn(apiURL); err != nil {
+		return nil, err
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -81,7 +156,7 @@ func checkLatestFromURL(ctx context.Context, apiURL string) (*UpdateInfo, error)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Kordon/"+CurrentVersion)
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: checkUpdateRedirect}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -95,6 +170,13 @@ func checkLatestFromURL(ctx context.Context, apiURL string) (*UpdateInfo, error)
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
 		return nil, err
 	}
+	if rel.Draft || rel.Prerelease {
+		return &UpdateInfo{
+			CurrentVersion:  CurrentVersion,
+			Configured:      true,
+			UpdateAvailable: false,
+		}, nil
+	}
 
 	info := &UpdateInfo{
 		CurrentVersion:  CurrentVersion,
@@ -105,49 +187,86 @@ func checkLatestFromURL(ctx context.Context, apiURL string) (*UpdateInfo, error)
 		UpdateAvailable: isNewerVersion(CurrentVersion, rel.TagName),
 	}
 
-	var exeName, sumsURL string
+	var exeName, sumsURL, sigURL string
 	for _, a := range rel.Assets {
-		lower := strings.ToLower(a.Name)
-		if strings.HasSuffix(lower, ".exe") && info.DownloadURL == "" {
+		lower := strings.ToLower(strings.TrimSpace(a.Name))
+		switch {
+		case lower == "kordon.exe":
 			info.DownloadURL = a.BrowserDownloadURL
 			exeName = a.Name
-		} else if lower == "sha256sums.txt" || strings.HasSuffix(lower, "sha256sums.txt") {
+		case lower == "sha256sums.txt":
 			sumsURL = a.BrowserDownloadURL
+		case lower == "sha256sums.txt.sig":
+			sigURL = a.BrowserDownloadURL
 		}
 	}
 
+	if info.DownloadURL != "" {
+		if err := validateUpdateURLFn(info.DownloadURL); err != nil {
+			return nil, err
+		}
+	}
 	if sumsURL != "" && exeName != "" {
-		sum, err := fetchExpectedSHA256(reqCtx, client, sumsURL, exeName)
+		sum, err := fetchExpectedSHA256(reqCtx, client, sumsURL, sigURL, exeName)
 		if err != nil {
 			return nil, fmt.Errorf("fetch SHA256SUMS.txt: %w", err)
 		}
 		info.SHA256 = sum
+	} else if strings.TrimSpace(ReleaseSigningPubKeyHex) != "" && info.DownloadURL != "" {
+		return nil, errors.New("в релизе отсутствует SHA256SUMS.txt для проверки подписи")
 	}
 	return info, nil
 }
 
-func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, targetName string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
+func fetchBytesBounded(ctx context.Context, client *http.Client, rawURL string, maxBytes int64) ([]byte, error) {
+	if err := validateUpdateURLFn(rawURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "Kordon/"+CurrentVersion)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("sha256sums status %d", resp.StatusCode)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("response exceeds %d bytes", maxBytes)
+	}
+	return body, nil
+}
+
+func fetchExpectedSHA256(ctx context.Context, client *http.Client, sumsURL, sigURL, targetName string) (string, error) {
+	body, err := fetchBytesBounded(ctx, client, sumsURL, 128<<10)
 	if err != nil {
 		return "", err
+	}
+	if pubHex := strings.TrimSpace(ReleaseSigningPubKeyHex); pubHex != "" {
+		if sigURL == "" {
+			return "", errors.New("отсутствует SHA256SUMS.txt.sig для проверки подписи Ed25519")
+		}
+		sigBytes, serr := fetchBytesBounded(ctx, client, sigURL, 4096)
+		if serr != nil {
+			return "", fmt.Errorf("fetch SHA256SUMS.txt.sig: %w", serr)
+		}
+		if verr := VerifySHA256SumsSignature(body, sigBytes, pubHex); verr != nil {
+			return "", verr
+		}
 	}
 	return parseSHA256Sums(string(body), targetName)
 }
 
 func parseSHA256Sums(content, targetName string) (string, error) {
+	found := ""
 	for _, line := range strings.Split(content, "\n") {
 		fields := strings.Fields(strings.TrimSpace(line))
 		if len(fields) < 2 {
@@ -156,15 +275,22 @@ func parseSHA256Sums(content, targetName string) (string, error) {
 		hash := strings.ToLower(fields[0])
 		name := strings.TrimPrefix(fields[1], "*")
 		if len(hash) == 64 && strings.EqualFold(name, targetName) {
-			if _, err := hex.DecodeString(hash); err == nil {
-				return hash, nil
+			if _, err := hex.DecodeString(hash); err != nil {
+				continue
 			}
+			if found != "" && found != hash {
+				return "", errors.New("conflicting duplicate checksums in SHA256SUMS.txt")
+			}
+			found = hash
 		}
 	}
-	return "", errors.New("matching checksum not found")
+	if found == "" {
+		return "", errors.New("matching checksum not found")
+	}
+	return found, nil
 }
 
-const maxUpdateBytes int64 = 100 << 20
+var maxUpdateBytes int64 = 100 << 20
 
 var (
 	errSHA256Mismatch = errors.New("SHA-256 mismatch")
@@ -189,13 +315,20 @@ var (
 	parallelFastThreshold  int64 = 350 * 1024 // 350 KB/s marks the ISP line as fast so slow ECMP branches abort early
 )
 
-// DownloadAndVerify downloads the update binary to destPath and verifies SHA-256 when provided.
-// For files >= 2 MiB on servers supporting HTTP Range (e.g. GitHub Releases / Fastly), it uses
-// 4 independent non-HTTP/2, non-keepalive TCP streams with adaptive slow-ECMP-branch retry so
-// throttled ISP transit branches (~50-200 KB/s) do not stall the update.
+// DownloadAndVerify downloads the update binary to destPath and verifies SHA-256 strictly.
+// Rejects non-HTTPS/non-GitHub URLs (including redirect hops), reparse destinations, and oversized payloads.
 func DownloadAndVerify(ctx context.Context, info *UpdateInfo, destPath string) error {
 	if info == nil || info.DownloadURL == "" {
 		return errors.New("download URL is empty")
+	}
+	if err := validateUpdateURLFn(info.DownloadURL); err != nil {
+		return err
+	}
+	if err := winsys.CheckNoReparseComponents(filepath.Dir(destPath)); err != nil {
+		return fmt.Errorf("unsafe update destination dir: %w", err)
+	}
+	if isRP, rerr := winsys.IsReparsePoint(destPath); rerr != nil || isRP {
+		return fmt.Errorf("unsafe update destination %s: %v", destPath, rerr)
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
@@ -204,11 +337,16 @@ func DownloadAndVerify(ctx context.Context, info *UpdateInfo, destPath string) e
 	if !isValidSHA256Hex(expectedSHA) {
 		return errSHA256Missing
 	}
-	tmp := destPath + ".part"
+	tmpF, err := os.CreateTemp(filepath.Dir(destPath), ".kordon-upd-*.part")
+	if err != nil {
+		return err
+	}
+	tmp := tmpF.Name()
+	_ = tmpF.Close()
+	defer func() { _ = os.Remove(tmp) }()
 	startTime := time.Now()
 
 	// Probe redirect target, Range support, and exact file size with a 1-byte Range request.
-	// Timeout: 0 so a full HTTP 200 non-Range stream body relies on ResponseHeaderTimeout (7s) and reqCtx (120s).
 	probeClient := newFreshHTTP11Client(0)
 	defer probeClient.CloseIdleConnections()
 	probeReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, info.DownloadURL, nil)
@@ -221,22 +359,27 @@ func DownloadAndVerify(ctx context.Context, info *UpdateInfo, destPath string) e
 	probeResp, err := probeClient.Do(probeReq)
 	if err == nil {
 		finalURL := probeResp.Request.URL.String()
+		if verr := validateUpdateURLFn(finalURL); verr != nil {
+			probeResp.Body.Close()
+			return verr
+		}
 		switch probeResp.StatusCode {
 		case http.StatusOK:
-			// Server does not support Range: stream this already-open response directly (zero wasted round-trip).
 			defer probeResp.Body.Close()
 			return streamResponseToVerifiedFile(probeResp.Body, expectedSHA, tmp, destPath, startTime)
 		case http.StatusPartialContent:
 			totalSize, ok := parseTotalSizeFromContentRange(probeResp.Header.Get("Content-Range"))
 			_, _ = io.Copy(io.Discard, io.LimitReader(probeResp.Body, 64))
 			probeResp.Body.Close()
+			if ok && totalSize > maxUpdateBytes {
+				return fmt.Errorf("файл обновления превышает максимальный размер (%d > %d байт)", totalSize, maxUpdateBytes)
+			}
 			if ok && totalSize >= parallelMinFileSize && totalSize <= maxUpdateBytes {
 				if perr := downloadParallelRange(reqCtx, finalURL, totalSize, expectedSHA, tmp, destPath, startTime); perr == nil {
 					return nil
 				} else if reqCtx.Err() != nil || errors.Is(perr, errSHA256Mismatch) {
 					return perr
 				}
-				// Graceful fallback to single-stream if parallel download encounters an unexpected server quirk.
 				_ = os.Remove(tmp)
 			}
 		default:
@@ -253,7 +396,8 @@ func newWorkerHTTP11Client(timeout time.Duration, keepAlive bool) *http.Client {
 		ka = 30 * time.Second
 	}
 	return &http.Client{
-		Timeout: timeout,
+		Timeout:       timeout,
+		CheckRedirect: checkUpdateRedirect,
 		Transport: &http.Transport{
 			DialContext: (&net.Dialer{
 				Timeout:   6 * time.Second,
@@ -294,13 +438,16 @@ func parseTotalSizeFromContentRange(hdr string) (int64, bool) {
 	return n, true
 }
 
-func downloadSingleStream(ctx context.Context, url, expectedSHA, tmp, destPath string, startTime time.Time) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func downloadSingleStream(ctx context.Context, rawURL, expectedSHA, tmp, destPath string, startTime time.Time) error {
+	if err := validateUpdateURLFn(rawURL); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", "Kordon/"+CurrentVersion)
-	resp, err := (&http.Client{Timeout: 90 * time.Second}).Do(req)
+	resp, err := (&http.Client{Timeout: 90 * time.Second, CheckRedirect: checkUpdateRedirect}).Do(req)
 	if err != nil {
 		return err
 	}
@@ -312,12 +459,12 @@ func downloadSingleStream(ctx context.Context, url, expectedSHA, tmp, destPath s
 }
 
 func streamResponseToVerifiedFile(r io.Reader, expectedSHA, tmp, destPath string, startTime time.Time) error {
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o700)
 	if err != nil {
 		return err
 	}
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxUpdateBytes))
+	written, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(r, maxUpdateBytes+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmp)
@@ -326,6 +473,10 @@ func streamResponseToVerifiedFile(r io.Reader, expectedSHA, tmp, destPath string
 	if closeErr != nil {
 		_ = os.Remove(tmp)
 		return closeErr
+	}
+	if written > maxUpdateBytes {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("файл обновления превышает максимальный размер (%d байт)", maxUpdateBytes)
 	}
 	if !isValidSHA256Hex(expectedSHA) {
 		_ = os.Remove(tmp)
@@ -684,6 +835,36 @@ func fetchSingleRangeChunk(parentCtx context.Context, client *http.Client, final
 	return buf.Bytes(), nil
 }
 
+// ValidateWindowsPE64 verifies that path is a regular non-reparse Windows PE32+ (AMD64) executable.
+func ValidateWindowsPE64(path string) error {
+	raw, err := winsys.ReadFileBoundedNoReparse(path, maxUpdateBytes)
+	if err != nil {
+		return err
+	}
+	if len(raw) < 256 {
+		return errors.New("файл обновления слишком мал для PE64")
+	}
+	if raw[0] != 'M' || raw[1] != 'Z' {
+		return errors.New("неверная сигнатура MZ")
+	}
+	peOff := int(binary.LittleEndian.Uint32(raw[0x3C:0x40]))
+	if peOff < 0x40 || peOff+26 > len(raw) {
+		return errors.New("некорректное смещение PE-заголовка")
+	}
+	if string(raw[peOff:peOff+4]) != "PE\x00\x00" {
+		return errors.New("неверная сигнатура PE")
+	}
+	machine := binary.LittleEndian.Uint16(raw[peOff+4 : peOff+6])
+	if machine != 0x8664 {
+		return fmt.Errorf("неподдерживаемая архитектура PE (0x%x, ожидается 0x8664 AMD64)", machine)
+	}
+	optMagic := binary.LittleEndian.Uint16(raw[peOff+24 : peOff+26])
+	if optMagic != 0x020B {
+		return fmt.Errorf("ожидается PE32+ (0x20b), получено 0x%x", optMagic)
+	}
+	return nil
+}
+
 // ApplyExeSwap replaces currentExe on Windows by renaming the running binary aside to ".old"
 // and moving newExe into place.
 func ApplyExeSwap(currentExe, newExe string) error {
@@ -696,6 +877,28 @@ func ApplyExeSwap(currentExe, newExe string) error {
 		_ = os.Rename(oldPath, currentExe)
 		return fmt.Errorf("place new binary: %w", err)
 	}
+	return nil
+}
+
+// RollbackExeSwap restores currentExe from currentExe+".old" if relaunching the swapped binary fails.
+func RollbackExeSwap(currentExe string) error {
+	if strings.TrimSpace(currentExe) == "" {
+		return errors.New("executable path is empty")
+	}
+	oldPath := currentExe + ".old"
+	if _, err := os.Stat(oldPath); err != nil {
+		return err
+	}
+	failedPath := currentExe + ".failed"
+	_ = os.Remove(failedPath)
+	if err := os.Rename(currentExe, failedPath); err != nil {
+		return fmt.Errorf("move failed binary aside: %w", err)
+	}
+	if err := os.Rename(oldPath, currentExe); err != nil {
+		_ = os.Rename(failedPath, currentExe)
+		return fmt.Errorf("restore previous binary: %w", err)
+	}
+	_ = os.Remove(failedPath)
 	return nil
 }
 
@@ -718,13 +921,50 @@ func CleanupOldBinary(currentExe string) {
 	}
 }
 
-// RelaunchSelf starts the newly swapped Kordon binary in detached mode with the -relaunch flag
+func buildRelaunchArgs(origArgs []string) []string {
+	out := make([]string, 0, len(origArgs)+1)
+	for i := 0; i < len(origArgs); i++ {
+		trimmed := strings.TrimSpace(origArgs[i])
+		if trimmed == "" || !strings.HasPrefix(trimmed, "-") || trimmed == "--" {
+			continue
+		}
+		name := strings.TrimLeft(trimmed, "-")
+		hasEq := false
+		if idx := strings.IndexByte(name, '='); idx >= 0 {
+			name = name[:idx]
+			hasEq = true
+		}
+		switch strings.ToLower(name) {
+		case "relaunch", "ui-window", "restore-dns", "diag-baseline", "synthesize-only":
+			continue
+		case "ui-url", "ui-data", "ui-title", "ui-parent-pid":
+			if !hasEq && i+1 < len(origArgs) {
+				i++
+			}
+			continue
+		case "console", "tray", "minimized", "open-ui", "dns", "synthesize":
+			out = append(out, trimmed)
+		case "ui", "engine", "profile", "dns-backup", "proxy-backup":
+			out = append(out, trimmed)
+			if !hasEq && i+1 < len(origArgs) {
+				i++
+				out = append(out, origArgs[i])
+			}
+		}
+	}
+	out = append(out, "-relaunch")
+	return out
+}
+
+// RelaunchSelf starts the newly swapped Kordon binary preserving safe user flags plus -relaunch
 // so it waits cleanly for the old process to release its single-instance mutex and inherits elevation.
-func RelaunchSelf(exePath string) error {
+func RelaunchSelf(exePath string, origArgs []string) error {
 	if strings.TrimSpace(exePath) == "" {
 		return errors.New("executable path is empty")
 	}
-	cmd := exec.Command(exePath, "-relaunch")
+	args := buildRelaunchArgs(origArgs)
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = filepath.Dir(exePath)
 	return cmd.Start()
 }
 

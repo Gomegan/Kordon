@@ -3,11 +3,15 @@
 package tray
 
 import (
+	"log"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -52,10 +56,10 @@ const (
 )
 
 var (
-	user32                   = syscall.NewLazyDLL("user32.dll")
-	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
-	shell32                  = syscall.NewLazyDLL("shell32.dll")
-	procGetModuleHandleW     = kernel32.NewProc("GetModuleHandleW")
+	user32                      = windows.NewLazySystemDLL("user32.dll")
+	kernel32                    = windows.NewLazySystemDLL("kernel32.dll")
+	shell32                     = windows.NewLazySystemDLL("shell32.dll")
+	procGetModuleHandleW        = kernel32.NewProc("GetModuleHandleW")
 	procSetConsoleCtrlHandle = kernel32.NewProc("SetConsoleCtrlHandler")
 	procRegisterClassExW     = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW      = user32.NewProc("CreateWindowExW")
@@ -121,22 +125,113 @@ type notifyIconDataW struct {
 
 // Callbacks wires tray menu actions and OS shutdown hooks into Kordon's core.
 type Callbacks struct {
-	OnOpenUI         func()
-	OnStart          func()
-	OnStop           func()
-	OnSynth          func()
-	OnAntiCheat      func()
-	OnExit           func()
-	OnSystemShutdown func()
-	OnSystemResume   func()
+	OnOpenUI          func()
+	OnStart           func()
+	OnStop            func()
+	OnSynth           func()
+	OnAntiCheat       func()
+	OnExit            func()
+	OnQueryEndSession func()
+	OnSystemShutdown  func()
+	OnSystemResume    func()
+}
+
+type trayDispatcher struct {
+	cb             Callbacks
+	cmdCh          chan func()
+	stopCh         chan struct{}
+	once           sync.Once
+	wg             sync.WaitGroup
+	lastOpenAt     atomic.Int64 // monotonic ns since monoStart
+	monoStart      time.Time
+	resumeInFlight atomic.Bool
+	lastResumeAt   atomic.Int64 // monotonic ns since monoStart
+}
+
+func newTrayDispatcher(cb Callbacks) *trayDispatcher {
+	d := &trayDispatcher{
+		cb:        cb,
+		cmdCh:     make(chan func(), 8),
+		stopCh:    make(chan struct{}),
+		monoStart: time.Now(),
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		for {
+			select {
+			case <-d.stopCh:
+				return
+			case fn := <-d.cmdCh:
+				if fn != nil {
+					fn()
+				}
+			}
+		}
+	}()
+	return d
+}
+
+func (d *trayDispatcher) close() {
+	if d == nil {
+		return
+	}
+	d.once.Do(func() { close(d.stopCh) })
+}
+
+func (d *trayDispatcher) enqueue(fn func()) {
+	if d == nil || fn == nil {
+		return
+	}
+	select {
+	case d.cmdCh <- fn:
+	default:
+		// Drop excess burst clicks rather than spawning unbounded goroutines.
+	}
+}
+
+func (d *trayDispatcher) enqueueOpenUI() {
+	if d == nil || d.cb.OnOpenUI == nil {
+		return
+	}
+	// +1 ensures 0 is strictly reserved as the "never triggered" sentinel even if time.Since rounds to 0.
+	now := int64(time.Since(d.monoStart)) + 1
+	prev := d.lastOpenAt.Load()
+	if prev != 0 && now-prev < int64(500*time.Millisecond) {
+		return
+	}
+	if !d.lastOpenAt.CompareAndSwap(prev, now) {
+		return
+	}
+	d.enqueue(d.cb.OnOpenUI)
+}
+
+func (d *trayDispatcher) triggerResume() {
+	if d == nil || d.cb.OnSystemResume == nil {
+		return
+	}
+	now := int64(time.Since(d.monoStart)) + 1
+	prev := d.lastResumeAt.Load()
+	if prev != 0 && now-prev < int64(10*time.Second) {
+		return
+	}
+	if !d.resumeInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	d.lastResumeAt.Store(now)
+	go func() {
+		defer d.resumeInFlight.Store(false)
+		d.cb.OnSystemResume()
+	}()
 }
 
 var (
 	activeCallbacks   Callbacks
+	activeDispatcher  atomic.Pointer[trayDispatcher]
 	activeHwnd        atomic.Uintptr
 	activeNID         notifyIconDataW
 	msgTaskbarCreated uint32
-	lastResumeNano    atomic.Int64
+	quitRequested     atomic.Bool
 )
 
 // RegisterConsoleCloseHandler ensures clean DNS restoration and WinDivert unloading
@@ -154,6 +249,7 @@ func RegisterConsoleCloseHandler(onClose func()) {
 
 // Quit stops the tray Win32 message loop cleanly from any goroutine via WM_CLOSE -> DestroyWindow.
 func Quit() {
+	quitRequested.Store(true)
 	if h := activeHwnd.Load(); h != 0 {
 		_, _, _ = procPostMessageW.Call(h, wmClose, 0, 0)
 	}
@@ -165,7 +261,14 @@ func Run(tooltip string, cb Callbacks) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	quitRequested.Store(false)
 	activeCallbacks = cb
+	disp := newTrayDispatcher(cb)
+	activeDispatcher.Store(disp)
+	defer func() {
+		disp.close()
+		activeDispatcher.Store(nil)
+	}()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := syscall.UTF16PtrFromString("KordonTrayWindowClass")
@@ -229,9 +332,13 @@ func Run(tooltip string, cb Callbacks) error {
 
 	var m msg
 	for {
-		r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		if int32(r) <= 0 {
+		r, _, gmErr := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
+		rc := int32(r)
+		if rc == 0 {
 			break
+		}
+		if rc < 0 {
+			return gmErr
 		}
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
@@ -248,12 +355,8 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 	switch message {
 	case wmPowerBroadcast:
 		if wParam == pbtAPMResumeAutomatic || wParam == pbtAPMResumeSuspend {
-			now := time.Now().UnixNano()
-			prev := lastResumeNano.Load()
-			if now-prev > int64(10*time.Second) && lastResumeNano.CompareAndSwap(prev, now) {
-				if activeCallbacks.OnSystemResume != nil {
-					go activeCallbacks.OnSystemResume()
-				}
+			if d := activeDispatcher.Load(); d != nil {
+				d.triggerResume()
 			}
 		}
 		return 1
@@ -261,8 +364,8 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 	case wmAppTray:
 		switch uint32(lParam) {
 		case wmLButtonUp, wmLButtonDblClk:
-			if activeCallbacks.OnOpenUI != nil {
-				go activeCallbacks.OnOpenUI()
+			if d := activeDispatcher.Load(); d != nil {
+				d.enqueueOpenUI()
 			}
 		case wmRButtonUp:
 			showContextMenu(hwnd)
@@ -270,36 +373,39 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 		return 0
 
 	case wmAppRaise:
-		if activeCallbacks.OnOpenUI != nil {
-			go activeCallbacks.OnOpenUI()
+		if d := activeDispatcher.Load(); d != nil {
+			d.enqueueOpenUI()
 		}
 		return 0
 
 	case wmCommand:
+		d := activeDispatcher.Load()
 		switch uint32(wParam & 0xFFFF) {
 		case cmdOpenUI:
-			if activeCallbacks.OnOpenUI != nil {
-				go activeCallbacks.OnOpenUI()
+			if d != nil {
+				d.enqueueOpenUI()
 			}
 		case cmdStart:
-			if activeCallbacks.OnStart != nil {
-				go activeCallbacks.OnStart()
+			if d != nil && activeCallbacks.OnStart != nil {
+				d.enqueue(activeCallbacks.OnStart)
 			}
 		case cmdStop:
-			if activeCallbacks.OnStop != nil {
-				go activeCallbacks.OnStop()
+			if d != nil && activeCallbacks.OnStop != nil {
+				d.enqueue(activeCallbacks.OnStop)
 			}
 		case cmdSynth:
-			if activeCallbacks.OnSynth != nil {
-				go activeCallbacks.OnSynth()
+			if d != nil && activeCallbacks.OnSynth != nil {
+				d.enqueue(activeCallbacks.OnSynth)
 			}
 		case cmdAntiCheat:
-			if activeCallbacks.OnAntiCheat != nil {
-				go activeCallbacks.OnAntiCheat()
+			if d != nil && activeCallbacks.OnAntiCheat != nil {
+				d.enqueue(activeCallbacks.OnAntiCheat)
 			}
 		case cmdExit:
-			if activeCallbacks.OnExit != nil {
-				go activeCallbacks.OnExit()
+			log.Printf("[tray] выход по меню трея")
+			quitRequested.Store(true)
+			if d != nil && activeCallbacks.OnExit != nil {
+				d.enqueue(activeCallbacks.OnExit)
 			}
 			_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		}
@@ -310,10 +416,19 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 			reason, _ := syscall.UTF16PtrFromString("Kordon восстанавливает системный DNS...")
 			_, _, _ = procShutdownBlockReasonNew.Call(uintptr(hwnd), uintptr(unsafe.Pointer(reason)))
 		}
+		if activeCallbacks.OnQueryEndSession != nil {
+			activeCallbacks.OnQueryEndSession()
+		}
 		return 1
 
 	case wmEndSession:
 		if wParam != 0 {
+			log.Printf("[tray] получено WM_ENDSESSION (wParam=%d)", wParam)
+			quitRequested.Store(true)
+			if procShutdownBlockReasonNew.Find() == nil {
+				reason, _ := syscall.UTF16PtrFromString("Kordon восстанавливает системный DNS...")
+				_, _, _ = procShutdownBlockReasonNew.Call(uintptr(hwnd), uintptr(unsafe.Pointer(reason)))
+			}
 			if activeCallbacks.OnSystemShutdown != nil {
 				activeCallbacks.OnSystemShutdown()
 			} else if activeCallbacks.OnExit != nil {
@@ -329,10 +444,12 @@ func wndProc(hwnd syscall.Handle, message uint32, wParam, lParam uintptr) uintpt
 		return 0
 
 	case wmClose:
+		log.Printf("[tray] получено WM_CLOSE (internal=%v)", quitRequested.Load())
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return 0
 
 	case wmDestroy:
+		log.Printf("[tray] получено WM_DESTROY (internal=%v)", quitRequested.Load())
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -378,4 +495,6 @@ func showContextMenu(hwnd syscall.Handle) {
 		uintptr(hwnd),
 		0,
 	)
+	// Per Microsoft KB Q135788, post WM_NULL so the tray menu dismisses cleanly on outside clicks.
+	_, _, _ = procPostMessageW.Call(uintptr(hwnd), 0, 0, 0)
 }

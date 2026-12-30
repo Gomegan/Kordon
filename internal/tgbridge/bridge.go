@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	DefaultHost = "127.0.0.1"
-	LANHost     = "0.0.0.0"
-	DefaultPort = 1443
+	DefaultHost       = "127.0.0.1"
+	LANHost           = "0.0.0.0"
+	DefaultPort       = 1443
+	maxBridgeConns    = 256
+	maxBridgePerIP    = 32
+	preAuthHSTimeout  = 5 * time.Second
 )
 
 // Config controls the local MTProto -> Cloudflare WebSocket Telegram bridge.
@@ -81,6 +84,10 @@ type Bridge struct {
 	totalConns  atomic.Uint64
 	bytesUp     atomic.Uint64
 	bytesDown   atomic.Uint64
+
+	connSem  chan struct{}
+	ipConnMu sync.Mutex
+	ipConns  map[string]int
 }
 
 // New creates an idle Telegram WebSocket + HTTP/2 media bridge.
@@ -90,6 +97,8 @@ func New(resolver *dns.Resolver) *Bridge {
 		pool:     newDomainPool(),
 		wsPool:   newWSPool(),
 		h2:       newH2MediaClient(resolver),
+		connSem:  make(chan struct{}, maxBridgeConns),
+		ipConns:  make(map[string]int),
 	}
 }
 
@@ -252,8 +261,15 @@ func (b *Bridge) SetConfig(cfg Config) {
 // Status returns a thread-safe snapshot of the bridge state and tg://proxy deep links.
 func (b *Bridge) Status() Status {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return b.statusLocked()
+	st := b.statusLocked()
+	b.mu.RUnlock()
+	if st.LANEnabled && st.LinkSecret != "" {
+		if ip := detectLANIPv4(); ip != "" {
+			st.LANIP = ip
+			st.LANTGLink = fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", ip, st.Port, st.LinkSecret)
+		}
+	}
+	return st
 }
 
 func (b *Bridge) statusLocked() Status {
@@ -270,17 +286,9 @@ func (b *Bridge) statusLocked() Status {
 	}
 	linkSecret := ""
 	tgLink := ""
-	lanIP := ""
-	lanLink := ""
 	if b.cfg.Secret != "" {
 		linkSecret = "dd" + b.cfg.Secret
 		tgLink = fmt.Sprintf("tg://proxy?server=127.0.0.1&port=%d&secret=%s", port, linkSecret)
-		if b.cfg.LANEnabled {
-			if ip := detectLANIPv4(); ip != "" {
-				lanIP = ip
-				lanLink = fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", ip, port, linkSecret)
-			}
-		}
 	}
 	var h2Req, h2Rep, h2Rot, h2Err uint64
 	if b.h2 != nil {
@@ -297,8 +305,6 @@ func (b *Bridge) statusLocked() Status {
 		LinkSecret:   linkSecret,
 		TGLink:       tgLink,
 		LANEnabled:   b.cfg.LANEnabled,
-		LANIP:        lanIP,
-		LANTGLink:    lanLink,
 		CustomWorker: b.cfg.CustomWorker,
 		ActiveRoute:  b.activeRoute,
 		ActiveConns:  b.activeConns.Load(),
@@ -349,16 +355,64 @@ func (b *Bridge) acceptLoop(ctx context.Context, ln net.Listener, secret []byte,
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
 			continue
 		}
+		clientIP := ""
+		if ra := conn.RemoteAddr(); ra != nil {
+			if h, _, serr := net.SplitHostPort(ra.String()); serr == nil {
+				clientIP = h
+			}
+		}
+		if b.connSem == nil {
+			b.connSem = make(chan struct{}, maxBridgeConns)
+		}
+		select {
+		case b.connSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
+		if clientIP != "" {
+			b.ipConnMu.Lock()
+			if b.ipConns == nil {
+				b.ipConns = make(map[string]int)
+			}
+			if b.ipConns[clientIP] >= maxBridgePerIP {
+				b.ipConnMu.Unlock()
+				<-b.connSem
+				_ = conn.Close()
+				continue
+			}
+			b.ipConns[clientIP]++
+			b.ipConnMu.Unlock()
+		}
 		b.wg.Add(1)
-		go func(c net.Conn) {
-			defer b.wg.Done()
+		go func(c net.Conn, ip string) {
+			defer func() {
+				if ip != "" {
+					b.ipConnMu.Lock()
+					if b.ipConns[ip] <= 1 {
+						delete(b.ipConns, ip)
+					} else {
+						b.ipConns[ip]--
+					}
+					b.ipConnMu.Unlock()
+				}
+				<-b.connSem
+				b.wg.Done()
+			}()
 			b.activeConns.Add(1)
 			b.totalConns.Add(1)
 			defer b.activeConns.Add(-1)
 			b.handleClient(ctx, c, secret, customWorker)
-		}(conn)
+		}(conn, clientIP)
 	}
 }
 
@@ -366,13 +420,12 @@ func (b *Bridge) handleClient(ctx context.Context, client net.Conn, secret []byt
 	defer client.Close()
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(1024 * 1024)
-		_ = tc.SetWriteBuffer(1024 * 1024)
 	}
 
+	// Short pre-auth deadline; allocate 1 MiB socket buffers ONLY after secret handshake succeeds.
 	var hs [handshakeLen]byte
 	stopHS := context.AfterFunc(ctx, func() { _ = client.Close() })
-	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = client.SetReadDeadline(time.Now().Add(preAuthHSTimeout))
 	_, hsErr := io.ReadFull(client, hs[:])
 	stopHS()
 	if hsErr != nil {
@@ -388,6 +441,13 @@ func (b *Bridge) handleClient(ctx context.Context, client net.Conn, secret []byt
 	dc := parsed.DC
 	if dc == 203 {
 		dc = 2
+	}
+	if dc < 1 || dc > 5 {
+		return
+	}
+	if tc, ok := client.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(1024 * 1024)
+		_ = tc.SetWriteBuffer(1024 * 1024)
 	}
 	dcIdx := int16(dc)
 	if parsed.IsMedia {
@@ -458,6 +518,10 @@ func (b *Bridge) handleClient(ctx context.Context, client net.Conn, secret []byt
 			return
 		}
 		defer ws.Close()
+		b.mu.Lock()
+		b.activeRoute = route
+		b.lastError = ""
+		b.mu.Unlock()
 		if err := ws.SendBinary(relayInit[:]); err != nil {
 			return
 		}
@@ -480,13 +544,11 @@ func (b *Bridge) dialUpstreamWS(ctx context.Context, dc int, isMedia, isTest boo
 			dstIP = dcDefaultIPs[2]
 		}
 		workerPath := fmt.Sprintf("/apiws?dst=%s&dc=%d", url.QueryEscape(dstIP), dc)
-		for _, secure := range []bool{true, false} {
-			if ctx.Err() != nil {
-				return nil, "", ctx.Err()
-			}
-			if ws, err := dialWebSocket(ctx, b.Resolver, customWorker, workerPath, secure, 6*time.Second); err == nil {
-				return ws, "CF Worker: " + customWorker, nil
-			}
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if ws, err := dialWebSocket(ctx, b.Resolver, customWorker, workerPath, true, 6*time.Second); err == nil {
+			return ws, "CF Worker: " + customWorker, nil
 		}
 	}
 
@@ -511,11 +573,6 @@ func (b *Bridge) dialUpstreamWS(ctx context.Context, dc int, isMedia, isTest boo
 			if err == nil {
 				b.pool.MarkGood(dc, base)
 				return ws, "Cloudflare WS (" + base + ")", nil
-			}
-			// Try plain HTTP port 80 WS fallback once if TLS timed out
-			if ws2, err2 := dialWebSocket(ctx, b.Resolver, host, wsPath, false, 3500*time.Millisecond); err2 == nil {
-				b.pool.MarkGood(dc, base)
-				return ws2, "Cloudflare WS HTTP (" + base + ")", nil
 			}
 			b.pool.MarkBad(base, 30*time.Second)
 		}
@@ -558,10 +615,12 @@ func (b *Bridge) dialUpstreamWS(ctx context.Context, dc int, isMedia, isTest boo
 func (b *Bridge) relayLoop(ctx context.Context, client net.Conn, ws *wsConn, cctx *cryptoCtx, splitter *msgSplitter) {
 	done := make(chan struct{}, 2)
 	stopPing := make(chan struct{})
+	pingDone := make(chan struct{})
 
-	// Periodic WebSocket Ping keepalive (45s) prevents Cloudflare from dropping idle chat sockets at ~100s.
+	// Periodic WebSocket Ping keepalive (30s) prevents Cloudflare from dropping idle chat sockets at ~100s.
 	go func() {
-		ticker := time.NewTicker(45 * time.Second)
+		defer close(pingDone)
+		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -644,6 +703,7 @@ func (b *Bridge) relayLoop(ctx context.Context, client net.Conn, ws *wsConn, cct
 	close(stopPing)
 	_ = ws.Close()
 	_ = client.Close()
+	<-pingDone
 	<-done
 	if !alreadyDone {
 		<-done

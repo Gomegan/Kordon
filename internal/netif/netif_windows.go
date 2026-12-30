@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -24,10 +26,10 @@ const (
 )
 
 var (
-	modIphlpapi             = syscall.NewLazyDLL("iphlpapi.dll")
-	procGetIpForwardTable   = modIphlpapi.NewProc("GetIpForwardTable")
-	modWs2_32               = syscall.NewLazyDLL("ws2_32.dll")
-	procSetsockopt          = modWs2_32.NewProc("setsockopt")
+	modIphlpapi           = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetIpForwardTable = modIphlpapi.NewProc("GetIpForwardTable")
+	modWs2_32             = windows.NewLazySystemDLL("ws2_32.dll")
+	procSetsockopt        = modWs2_32.NewProc("setsockopt")
 )
 
 var virtualIfaceKeywords = []string{
@@ -37,12 +39,17 @@ var virtualIfaceKeywords = []string{
 	"warp",
 	"vpn",
 	"rfvpn",
-	"sing",
+	"sing-box",
+	"singbox",
+	"clash",
+	"mihomo",
+	"mullvad",
+	"proton",
+	"outline",
 	"tailscale",
 	"zerotier",
 	"radmin",
 	"tap",
-	"vethernet",
 	"wsl",
 	"hyper-v",
 	"docker",
@@ -53,13 +60,28 @@ var virtualIfaceKeywords = []string{
 	"vbox",
 	"bluetooth",
 	"npcap",
+	"teredo",
+	"6to4",
+	"isatap",
+	"ndiswan",
 }
 
 // IsVirtualOrVPNInterface reports whether an adapter name matches common virtual, VPN, TUN/TAP, or container interfaces.
+// Preserves Hyper-V External Virtual Switches (physical host uplinks) while excluding internal/default switches.
 func IsVirtualOrVPNInterface(name string) bool {
 	low := strings.ToLower(strings.TrimSpace(name))
 	if low == "" {
 		return false
+	}
+	if low == "meta" {
+		return true
+	}
+	if strings.Contains(low, "vethernet") {
+		// Hyper-V External Switch carries the host's physical uplink; keep it eligible.
+		if strings.Contains(low, "external") {
+			return false
+		}
+		return true
 	}
 	for _, kw := range virtualIfaceKeywords {
 		if strings.Contains(low, kw) {
@@ -207,12 +229,13 @@ func SetIPv4UnicastIf(fd uintptr, ifIdx uint32) error {
 }
 
 // ControlBindOutboundUDP returns a net.ListenConfig Control hook pinning udp4 sockets to ifIdx.
+// Dual-stack "udp" and "udp6" sockets are skipped so IP_UNICAST_IF never triggers WSAEINVAL.
 func ControlBindOutboundUDP(ifIdx uint32) func(network, address string, c syscall.RawConn) error {
 	if ifIdx == 0 {
 		return nil
 	}
 	return func(network, address string, c syscall.RawConn) error {
-		if !strings.HasPrefix(network, "udp4") && network != "udp" {
+		if network != "udp4" {
 			return nil
 		}
 		var sockErr error

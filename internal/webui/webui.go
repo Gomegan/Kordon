@@ -2,7 +2,10 @@ package webui
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -11,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -26,6 +30,7 @@ import (
 	"kordon/internal/tgbridge"
 	"kordon/internal/tgproxy"
 	"kordon/internal/updater"
+	"kordon/internal/winsys"
 )
 
 //go:embed ui/*
@@ -44,9 +49,38 @@ type CoexistStatus struct {
 	DNSPaused     bool   `json:"dns_paused,omitempty"`
 }
 
+const (
+	sessionCookieName = "kordon_ui_session"
+	tokenQueryParam   = "kordon_token"
+	tokenHeaderName   = "X-Kordon-Token"
+	maxJSONBodyBytes  = 64 << 10
+)
+
+// GenerateSessionToken returns a cryptographically random 256-bit hex token for Web UI session auth.
+func GenerateSessionToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// AuthBootstrapURL constructs the one-time loopback bootstrap URL that exchanges the token for
+// an HttpOnly SameSite=Strict cookie and redirects cleanly to "/".
+func AuthBootstrapURL(listenAddr, token string) string {
+	base := "http://" + strings.TrimSpace(listenAddr) + "/"
+	if strings.TrimSpace(token) == "" {
+		return base
+	}
+	q := url.Values{}
+	q.Set(tokenQueryParam, token)
+	return base + "?" + q.Encode()
+}
+
 // Server exposes Kordon's embedded Web UI and REST control API for the L3/L4 engine.
 type Server struct {
 	ListenAddr       string
+	AuthToken        string
 	DataDir          string
 	LocalDNSOn       bool
 	LocalDNSFunc     func() bool
@@ -82,18 +116,28 @@ type Server struct {
 	OnSetNetThrottle      func(enabled bool) (l3engine.NetThrottleStatus, error)
 
 	updateApplying atomic.Bool
+	uninstalling   atomic.Bool
+	healthBusy     atomic.Bool
+	ytProbeBusy    atomic.Bool
+	siteProbeBusy  atomic.Bool
+	tgProbeBusy    atomic.Bool
+	aiProbeBusy    atomic.Bool
 	baseCtx        context.Context
 }
 
-// ListenWithFallback binds preferredAddr (e.g. 127.0.0.1:10809), and if that port is already
-// occupied by another local program (most commonly v2rayN's default HTTP proxy on :10809),
-// automatically falls back to clean alternative loopback ports and finally an OS-assigned port.
+// ListenWithFallback binds preferredAddr (strictly loopback, e.g. 127.0.0.1:10809), and if that
+// port is already occupied by another local program (such as v2rayN on :10809), falls back to clean
+// alternative loopback ports and finally an OS-assigned loopback port.
 func ListenWithFallback(preferredAddr string) (net.Listener, string, error) {
 	host := "127.0.0.1"
-	if h, _, err := net.SplitHostPort(strings.TrimSpace(preferredAddr)); err == nil && h != "" {
+	trimmed := strings.TrimSpace(preferredAddr)
+	if h, _, err := net.SplitHostPort(trimmed); err == nil && h != "" {
 		host = h
 	}
-	candidates := []string{strings.TrimSpace(preferredAddr)}
+	if !isLoopbackHost(host) {
+		return nil, "", fmt.Errorf("refusing to bind Web UI to non-loopback host %q", host)
+	}
+	candidates := []string{trimmed}
 	for _, port := range []string{"10819", "10829", "10839", "18089", "0"} {
 		cand := net.JoinHostPort(host, port)
 		if cand != candidates[0] {
@@ -116,6 +160,9 @@ func ListenWithFallback(preferredAddr string) (net.Listener, string, error) {
 
 // ListenAndServe runs the HTTP API and embedded UI until ctx is cancelled.
 func (s *Server) ListenAndServe(ctx context.Context) error {
+	if !isLoopbackHost(s.ListenAddr) {
+		return fmt.Errorf("refusing to bind Web UI to non-loopback address %q", s.ListenAddr)
+	}
 	ln, err := net.Listen("tcp", s.ListenAddr)
 	if err != nil {
 		return err
@@ -166,8 +213,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 	s.baseCtx = ctx
 	srv := &http.Server{
-		Addr:    ln.Addr().String(),
-		Handler: securityMiddleware(mux),
+		Addr:              ln.Addr().String(),
+		Handler:           securityMiddlewareWithToken(mux, s.AuthToken),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
 	}
 	go func() {
 		<-ctx.Done()
@@ -179,7 +231,22 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	return nil
 }
 
+func extendWriteDeadline(w http.ResponseWriter, d time.Duration) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(d))
+}
+
+func decodeJSONLimited(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	return dec.Decode(dst)
+}
+
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	health, healthAt := s.Synthesizer.LastHealth()
 	var logLines []string
 	if s.Logs != nil {
@@ -326,18 +393,35 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	var p l3engine.Profile
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+	var incoming l3engine.Profile
+	if err := decodeJSONLimited(w, r, &incoming); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	if err := s.Manager.UpdateProfile(p); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+	updated, err := s.Manager.MutateProfile(func(cur *l3engine.Profile) error {
+		// Preserve server-managed Telegram Bridge credentials and migration/synthesis metadata.
+		incoming.TGBridgeDisabled = cur.TGBridgeDisabled
+		incoming.TGBridgePort = cur.TGBridgePort
+		incoming.TGBridgeSecret = cur.TGBridgeSecret
+		incoming.TGBridgeWorker = cur.TGBridgeWorker
+		incoming.TGBridgeLAN = cur.TGBridgeLAN
+		incoming.DiscordBadsumMigrated = cur.DiscordBadsumMigrated
+		incoming.SynthVersion = cur.SynthVersion
+		incoming.LastSynthesized = cur.LastSynthesized
+		*cur = incoming
+		return nil
+	})
+	if err != nil {
+		code := http.StatusBadRequest
+		if strings.Contains(err.Error(), "winws2") || strings.Contains(err.Error(), "Access") || strings.Contains(err.Error(), "MoveFile") {
+			code = http.StatusInternalServerError
+		}
+		w.WriteHeader(code)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
 	if s.OnProfileSaved != nil {
-		s.OnProfileSaved(p)
+		s.OnProfileSaved(updated)
 	}
 	writeJSON(w, map[string]string{"status": "updated"})
 }
@@ -347,6 +431,13 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.healthBusy.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "проверка уже выполняется"})
+		return
+	}
+	defer s.healthBusy.Store(false)
+	extendWriteDeadline(w, 2*time.Minute)
 	res := s.Synthesizer.CheckHealth(r.Context())
 	writeJSON(w, res)
 }
@@ -381,6 +472,13 @@ func (s *Server) handleTelegramProxies(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.tgProbeBusy.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "поиск прокси уже выполняется"})
+		return
+	}
+	defer s.tgProbeBusy.Store(false)
+	extendWriteDeadline(w, 90*time.Second)
 	proxies, err := tgproxy.FindLiveProxies(r.Context(), 10)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -398,7 +496,7 @@ func (s *Server) handleTelegramExclude(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Host string `json:"host"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid host", http.StatusBadRequest)
 		return
 	}
@@ -407,24 +505,24 @@ func (s *Server) handleTelegramExclude(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid host", http.StatusBadRequest)
 		return
 	}
-	p := s.Manager.Profile()
-	exists := false
-	for _, ex := range p.ExcludeDomains {
-		if strings.EqualFold(strings.TrimSpace(ex), host) {
-			exists = true
-			break
+	changed := false
+	updated, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+		for _, ex := range p.ExcludeDomains {
+			if strings.EqualFold(strings.TrimSpace(ex), host) {
+				return nil
+			}
 		}
-	}
-	if !exists {
 		p.ExcludeDomains = append(p.ExcludeDomains, host)
-		if err := s.Manager.UpdateProfile(p); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			writeJSON(w, map[string]string{"error": err.Error()})
-			return
-		}
-		if s.OnProfileSaved != nil {
-			s.OnProfileSaved(p)
-		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	if changed && s.OnProfileSaved != nil {
+		s.OnProfileSaved(updated)
 	}
 	writeJSON(w, map[string]string{"status": "excluded", "host": host})
 }
@@ -445,66 +543,93 @@ func (s *Server) handleTGBridgeConfig(w http.ResponseWriter, r *http.Request) {
 		CustomWorker     *string `json:"custom_worker,omitempty"`
 		RegenerateSecret bool    `json:"regenerate_secret,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	p := s.Manager.Profile()
-	if req.Enabled != nil {
-		p.TGBridgeDisabled = !*req.Enabled
-	}
-	if req.LANEnabled != nil {
-		p.TGBridgeLAN = *req.LANEnabled
-	}
 	if req.CustomWorker != nil {
 		raw := strings.TrimSpace(*req.CustomWorker)
-		if raw == "" {
-			p.TGBridgeWorker = ""
-		} else {
+		if raw != "" {
 			norm := tgbridge.NormalizeWorkerHost(raw)
-			if norm == "" {
+			if norm == "" || !l3engine.IsValidDomain(norm) {
 				w.WriteHeader(http.StatusBadRequest)
 				writeJSON(w, map[string]string{"error": "некорректный адрес Cloudflare Worker"})
 				return
 			}
-			p.TGBridgeWorker = norm
 		}
 	}
-	if req.RegenerateSecret || strings.TrimSpace(p.TGBridgeSecret) == "" {
-		p.TGBridgeSecret = tgbridge.GenerateSecret()
+
+	prevProf := s.Manager.Profile()
+	prevRunning := s.TGBridge.Status().Running
+	prevCfg := tgbridge.Config{
+		Enabled:      !prevProf.TGBridgeDisabled,
+		Port:         prevProf.TGBridgePort,
+		Secret:       prevProf.TGBridgeSecret,
+		CustomWorker: prevProf.TGBridgeWorker,
+		LANEnabled:   prevProf.TGBridgeLAN,
 	}
-	if p.TGBridgePort <= 0 {
-		p.TGBridgePort = tgbridge.DefaultPort
+	if prevCfg.Port <= 0 {
+		prevCfg.Port = tgbridge.DefaultPort
 	}
 
 	var st tgbridge.Status
-	if p.TGBridgeDisabled {
-		s.TGBridge.SetConfig(tgbridge.Config{
-			Enabled:      false,
-			Port:         p.TGBridgePort,
-			Secret:       p.TGBridgeSecret,
-			CustomWorker: p.TGBridgeWorker,
-			LANEnabled:   p.TGBridgeLAN,
-		})
-		s.TGBridge.Stop()
-		st = s.TGBridge.Status()
-	} else {
-		var err error
-		st, err = s.TGBridge.Start(tgbridge.Config{
-			Enabled:      true,
-			Port:         p.TGBridgePort,
-			Secret:       p.TGBridgeSecret,
-			CustomWorker: p.TGBridgeWorker,
-			LANEnabled:   p.TGBridgeLAN,
-		})
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			writeJSON(w, map[string]string{"error": err.Error()})
-			return
+	var bridgeChanged bool
+	_, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+		if req.Enabled != nil {
+			p.TGBridgeDisabled = !*req.Enabled
 		}
-	}
-
-	if err := s.Manager.UpdateProfile(p); err != nil {
+		if req.LANEnabled != nil {
+			p.TGBridgeLAN = *req.LANEnabled
+		}
+		if req.CustomWorker != nil {
+			raw := strings.TrimSpace(*req.CustomWorker)
+			if raw == "" {
+				p.TGBridgeWorker = ""
+			} else {
+				p.TGBridgeWorker = tgbridge.NormalizeWorkerHost(raw)
+			}
+		}
+		if req.RegenerateSecret || strings.TrimSpace(p.TGBridgeSecret) == "" {
+			p.TGBridgeSecret = tgbridge.GenerateSecret()
+		}
+		if p.TGBridgePort <= 0 {
+			p.TGBridgePort = tgbridge.DefaultPort
+		}
+		if err := p.ValidateAndNormalize(); err != nil {
+			return err
+		}
+		nextCfg := tgbridge.Config{
+			Enabled:      !p.TGBridgeDisabled,
+			Port:         p.TGBridgePort,
+			Secret:       p.TGBridgeSecret,
+			CustomWorker: p.TGBridgeWorker,
+			LANEnabled:   p.TGBridgeLAN,
+		}
+		if p.TGBridgeDisabled {
+			s.TGBridge.SetConfig(nextCfg)
+			s.TGBridge.Stop()
+			st = s.TGBridge.Status()
+			bridgeChanged = true
+		} else {
+			var serr error
+			st, serr = s.TGBridge.Start(nextCfg)
+			if serr != nil {
+				return serr
+			}
+			bridgeChanged = true
+		}
+		return nil
+	})
+	if err != nil {
+		// Roll back live bridge state if persisting the profile failed after modifying the bridge.
+		if bridgeChanged {
+			if prevRunning && prevCfg.Enabled {
+				_, _ = s.TGBridge.Start(prevCfg)
+			} else {
+				s.TGBridge.SetConfig(prevCfg)
+				s.TGBridge.Stop()
+			}
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
@@ -517,10 +642,17 @@ func (s *Server) handleYTProbe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.ytProbeBusy.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "проверка YouTube уже выполняется"})
+		return
+	}
+	defer s.ytProbeBusy.Store(false)
+	extendWriteDeadline(w, 2*time.Minute)
 	var req struct {
 		VideoURL string `json:"video_url,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeJSONLimited(w, r, &req)
 	res := s.Resolver
 	if res == nil {
 		res = dns.NewResolver()
@@ -537,7 +669,7 @@ func (s *Server) handleYTClusters(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Clusters []string `json:"clusters"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -549,15 +681,17 @@ func (s *Server) handleYTClusters(w http.ResponseWriter, r *http.Request) {
 			clean = append(clean, cid)
 		}
 	}
-	p := s.Manager.Profile()
-	p.BlockedYTClusters = clean
-	if err := s.Manager.UpdateProfile(p); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+	updated, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+		p.BlockedYTClusters = clean
+		return nil
+	})
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
 	if s.OnProfileSaved != nil {
-		s.OnProfileSaved(p)
+		s.OnProfileSaved(updated)
 	}
 	l3engine.FlushWindowsDNS()
 	writeJSON(w, map[string]any{"status": "applied", "blocked_yt_clusters": clean})
@@ -568,10 +702,11 @@ func (s *Server) handleSiteDiagnose(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	extendWriteDeadline(w, 60*time.Second)
 	var req struct {
 		Host string `json:"host"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -588,10 +723,17 @@ func (s *Server) handleSiteProbe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.siteProbeBusy.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "подбор стратегии для сайта уже выполняется"})
+		return
+	}
+	defer s.siteProbeBusy.Store(false)
+	extendWriteDeadline(w, 3*time.Minute)
 	var req struct {
 		Host string `json:"host"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -636,11 +778,10 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		Class      string `json:"class,omitempty"`
 		StrategyID string `json:"strategy_id,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
-	p := s.Manager.Profile()
 	if req.Action == "apply_strategy" {
 		sid := strings.TrimSpace(req.StrategyID)
 		cls := l3engine.ServiceClass(strings.ToLower(strings.TrimSpace(req.Class)))
@@ -648,25 +789,28 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid strategy", http.StatusBadRequest)
 			return
 		}
-		switch cls {
-		case l3engine.ClassYouTube:
-			p.YouTubeStrategy = sid
-		case l3engine.ClassDiscord:
-			p.DiscordStrategy = sid
-		case l3engine.ClassCloudflare:
-			p.CloudflareStrategy = sid
-		case l3engine.ClassGames:
-			p.GamesStrategy = sid
-		default:
-			p.GeneralStrategy = sid
-		}
-		if err := s.Manager.UpdateProfile(p); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+		updated, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+			switch cls {
+			case l3engine.ClassYouTube:
+				p.YouTubeStrategy = sid
+			case l3engine.ClassDiscord:
+				p.DiscordStrategy = sid
+			case l3engine.ClassCloudflare:
+				p.CloudflareStrategy = sid
+			case l3engine.ClassGames:
+				p.GamesStrategy = sid
+			default:
+				p.GeneralStrategy = sid
+			}
+			return nil
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
 			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
 		if s.OnProfileSaved != nil {
-			s.OnProfileSaved(p)
+			s.OnProfileSaved(updated)
 		}
 		writeJSON(w, map[string]string{"status": "applied", "action": req.Action, "strategy_id": sid})
 		return
@@ -678,23 +822,26 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		targetApp := apps[0]
-		filtered := make([]string, 0, len(p.ExcludeApps))
-		for _, a := range l3engine.NormalizeExcludeApps(p.ExcludeApps) {
-			if a != targetApp {
-				filtered = append(filtered, a)
+		updated, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+			filtered := make([]string, 0, len(p.ExcludeApps))
+			for _, a := range l3engine.NormalizeExcludeApps(p.ExcludeApps) {
+				if a != targetApp {
+					filtered = append(filtered, a)
+				}
 			}
-		}
-		if req.Action == "add_exclude_app" {
-			filtered = append(filtered, targetApp)
-		}
-		p.ExcludeApps = filtered
-		if err := s.Manager.UpdateProfile(p); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			if req.Action == "add_exclude_app" {
+				filtered = append(filtered, targetApp)
+			}
+			p.ExcludeApps = filtered
+			return nil
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
 			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
 		if s.OnProfileSaved != nil {
-			s.OnProfileSaved(p)
+			s.OnProfileSaved(updated)
 		}
 		writeJSON(w, map[string]string{"status": "applied", "app": targetApp, "action": req.Action})
 		return
@@ -711,32 +858,34 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Action == "pin_strategy" || req.Action == "unpin_strategy" {
-		nextPins := make(map[string]string, len(p.PinnedStrategies)+1)
-		for k, v := range p.PinnedStrategies {
-			nextPins[k] = v
+		if req.Action == "pin_strategy" && strings.TrimSpace(req.StrategyID) == "" {
+			http.Error(w, "invalid strategy", http.StatusBadRequest)
+			return
 		}
-		if req.Action == "unpin_strategy" {
-			delete(nextPins, host)
-		} else {
-			sid := strings.TrimSpace(req.StrategyID)
-			if sid == "" {
-				http.Error(w, "invalid strategy", http.StatusBadRequest)
-				return
+		updated, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+			nextPins := make(map[string]string, len(p.PinnedStrategies)+1)
+			for k, v := range p.PinnedStrategies {
+				nextPins[k] = v
 			}
-			nextPins[host] = sid
-		}
-		if len(nextPins) == 0 {
-			p.PinnedStrategies = nil
-		} else {
-			p.PinnedStrategies = nextPins
-		}
-		if err := s.Manager.UpdateProfile(p); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			if req.Action == "unpin_strategy" {
+				delete(nextPins, host)
+			} else {
+				nextPins[host] = strings.TrimSpace(req.StrategyID)
+			}
+			if len(nextPins) == 0 {
+				p.PinnedStrategies = nil
+			} else {
+				p.PinnedStrategies = nextPins
+			}
+			return nil
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
 			writeJSON(w, map[string]string{"error": err.Error()})
 			return
 		}
 		if s.OnProfileSaved != nil {
-			s.OnProfileSaved(p)
+			s.OnProfileSaved(updated)
 		}
 		writeJSON(w, map[string]string{"status": "applied", "host": host, "action": req.Action, "strategy_id": req.StrategyID})
 		return
@@ -752,33 +901,34 @@ func (s *Server) handleSiteAction(w http.ResponseWriter, r *http.Request) {
 		return out
 	}
 
-	switch req.Action {
-	case "add_custom":
-		p.ExcludeDomains = filterOut(p.ExcludeDomains, host)
-		p.CustomDomains = append(filterOut(p.CustomDomains, host), host)
-	case "remove_custom":
-		p.CustomDomains = filterOut(p.CustomDomains, host)
-	case "add_exclude":
-		p.CustomDomains = filterOut(p.CustomDomains, host)
-		p.ExcludeDomains = append(filterOut(p.ExcludeDomains, host), host)
-	case "remove_exclude":
-		p.ExcludeDomains = filterOut(p.ExcludeDomains, host)
-	case "add_quic_drop":
-		p.QUICDropDomains = append(filterOut(p.QUICDropDomains, host), host)
-	case "remove_quic_drop":
-		p.QUICDropDomains = filterOut(p.QUICDropDomains, host)
-	default:
-		http.Error(w, "unknown action", http.StatusBadRequest)
-		return
-	}
-
-	if err := s.Manager.UpdateProfile(p); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		writeJSON(w, map[string]string{"error": err.Error()})
+	updated, err := s.Manager.MutateProfile(func(p *l3engine.Profile) error {
+		switch req.Action {
+		case "add_custom":
+			p.ExcludeDomains = filterOut(p.ExcludeDomains, host)
+			p.CustomDomains = append(filterOut(p.CustomDomains, host), host)
+		case "remove_custom":
+			p.CustomDomains = filterOut(p.CustomDomains, host)
+		case "add_exclude":
+			p.CustomDomains = filterOut(p.CustomDomains, host)
+			p.ExcludeDomains = append(filterOut(p.ExcludeDomains, host), host)
+		case "remove_exclude":
+			p.ExcludeDomains = filterOut(p.ExcludeDomains, host)
+		case "add_quic_drop":
+			p.QUICDropDomains = append(filterOut(p.QUICDropDomains, host), host)
+		case "remove_quic_drop":
+			p.QUICDropDomains = filterOut(p.QUICDropDomains, host)
+		default:
+			return fmt.Errorf("unknown action")
+		}
+		return nil
+	})
+	if err != nil {
+		code := http.StatusBadRequest
+		writeJSONCode(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 	if s.OnProfileSaved != nil {
-		s.OnProfileSaved(p)
+		s.OnProfileSaved(updated)
 	}
 	writeJSON(w, map[string]string{"status": "applied", "host": host, "action": req.Action})
 }
@@ -788,6 +938,13 @@ func (s *Server) handleAICheck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.aiProbeBusy.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "проверка ИИ уже выполняется"})
+		return
+	}
+	defer s.aiProbeBusy.Store(false)
+	extendWriteDeadline(w, 90*time.Second)
 	var checks []dns.AIServiceCheck
 	if s.CheckAIFunc != nil {
 		checks = s.CheckAIFunc(r.Context())
@@ -804,6 +961,13 @@ func (s *Server) handleAIRefresh(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.aiProbeBusy.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "обновление ИИ уже выполняется"})
+		return
+	}
+	defer s.aiProbeBusy.Store(false)
+	extendWriteDeadline(w, 90*time.Second)
 	if s.RefreshAIFunc != nil {
 		s.RefreshAIFunc(r.Context())
 	}
@@ -826,7 +990,7 @@ func (s *Server) handleAutostart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -849,6 +1013,31 @@ func (s *Server) handleAutostart(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"enabled": autostart.IsEnabled()})
 }
 
+func isSafeOpenURL(raw string) bool {
+	if len(raw) == 0 || len(raw) > 2048 {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f || raw[i] == ' ' {
+			return false
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "tg":
+		return strings.EqualFold(u.Host, "proxy")
+	case "https":
+		return u.Hostname() != ""
+	case "http":
+		return isLoopbackHost(u.Host)
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -857,19 +1046,12 @@ func (s *Server) handleOpenURL(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URL string `json:"url"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
 	raw := strings.TrimSpace(req.URL)
-	u, err := url.Parse(raw)
-	if err != nil || raw == "" || strings.ContainsAny(raw, "\r\n") {
-		http.Error(w, "invalid url", http.StatusBadRequest)
-		return
-	}
-	scheme := strings.ToLower(u.Scheme)
-	allowed := scheme == "tg" || scheme == "https" || (scheme == "http" && isLoopbackHost(u.Host))
-	if !allowed {
+	if raw == "" || !isSafeOpenURL(raw) {
 		http.Error(w, "scheme not allowed", http.StatusForbidden)
 		return
 	}
@@ -951,7 +1133,7 @@ func (s *Server) handleNetThrottle(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONLimited(w, r, &req); err != nil {
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
@@ -969,6 +1151,11 @@ func (s *Server) handleFullUninstall(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.uninstalling.CompareAndSwap(false, true) {
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]string{"error": "удаление уже выполняется"})
+		return
+	}
 	writeJSON(w, map[string]string{"status": "uninstalling"})
 	if s.OnFullUninstall != nil {
 		go func() {
@@ -978,16 +1165,34 @@ func (s *Server) handleFullUninstall(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+var (
+	tokenQueryRedactRe = regexp.MustCompile(`(?i)kordon_token=[0-9a-f]+`)
+	tgSecretRedactRe   = regexp.MustCompile(`(?i)(secret=)[0-9a-f]{16,}`)
+)
+
+func replaceCaseInsensitive(src, old, repl string) string {
+	if old == "" {
+		return src
+	}
+	re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(old))
+	if err != nil {
+		return strings.ReplaceAll(src, old, repl)
+	}
+	return re.ReplaceAllLiteralString(src, repl)
+}
+
 func sanitizeReportText(text string) string {
 	out := text
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		out = strings.ReplaceAll(out, home, "%USERPROFILE%")
-		out = strings.ReplaceAll(out, strings.ReplaceAll(home, `\`, `/`), "%USERPROFILE%")
+		out = replaceCaseInsensitive(out, home, "%USERPROFILE%")
+		out = replaceCaseInsensitive(out, strings.ReplaceAll(home, `\`, `/`), "%USERPROFILE%")
 	}
 	if user := os.Getenv("USERNAME"); user != "" && len(user) >= 3 {
-		out = strings.ReplaceAll(out, `\`+user+`\`, `\%USERNAME%\`)
-		out = strings.ReplaceAll(out, `/`+user+`/`, `/%USERNAME%/`)
+		out = replaceCaseInsensitive(out, `\`+user+`\`, `\%USERNAME%\`)
+		out = replaceCaseInsensitive(out, `/`+user+`/`, `/%USERNAME%/`)
 	}
+	out = tokenQueryRedactRe.ReplaceAllString(out, "kordon_token=%REDACTED%")
+	out = tgSecretRedactRe.ReplaceAllString(out, "${1}%REDACTED%")
 	return out
 }
 
@@ -997,7 +1202,10 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	st := s.Manager.Status()
-	ac := s.Guard.Status()
+	var ac anticheat.Status
+	if s.Guard != nil {
+		ac = s.Guard.Status()
+	}
 	var coexSt CoexistStatus
 	if s.CoexistStatusFunc != nil {
 		coexSt = s.CoexistStatusFunc()
@@ -1164,14 +1372,27 @@ func (s *Server) handleDiagnosticsReport(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	if s.DataDir != "" {
+		for _, name := range []string{"kordon-crash.log", "kordon-ui-crash.log"} {
+			if raw, err := winsys.ReadFileBoundedNoReparse(filepath.Join(s.DataDir, name), 4<<20); err == nil && len(raw) > 0 {
+				const maxTail = 8192
+				if len(raw) > maxTail {
+					raw = raw[len(raw)-maxTail:]
+				}
+				fmt.Fprintf(&b, "\n--- Crash Log (%s) ---\n%s\n", name, strings.TrimSpace(string(raw)))
+			}
+		}
+	}
+
 	writeJSON(w, map[string]string{"report": sanitizeReportText(b.String())})
 }
 
 func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	extendWriteDeadline(w, 45*time.Second)
 	var (
 		info *updater.UpdateInfo
 		err  error
@@ -1204,9 +1425,20 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": "обновление уже выполняется"})
 		return
 	}
-	defer s.updateApplying.Store(false)
+	committed := false
+	defer func() {
+		// Keep updateApplying locked once the binary swap commits so no second update can race restart.
+		if !committed {
+			s.updateApplying.Store(false)
+		}
+	}()
 
-	dlCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	extendWriteDeadline(w, 4*time.Minute)
+	baseCtx := s.baseCtx
+	if baseCtx == nil {
+		baseCtx = r.Context()
+	}
+	dlCtx, cancel := context.WithTimeout(baseCtx, 3*time.Minute)
 	defer cancel()
 
 	var (
@@ -1233,18 +1465,35 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
-	tmpNew := filepath.Join(filepath.Dir(exe), "Kordon-update.exe")
+	tmpF, err := os.CreateTemp(filepath.Dir(exe), "Kordon-update-*.exe")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeJSON(w, map[string]string{"error": err.Error()})
+		return
+	}
+	tmpNew := tmpF.Name()
+	_ = tmpF.Close()
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpNew)
+		}
+	}()
 	if err := updater.DownloadAndVerify(dlCtx, info, tmpNew); err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := updater.ValidateWindowsPE64(tmpNew); err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		writeJSON(w, map[string]string{"error": "проверка бинарного файла обновления не пройдена: " + err.Error()})
+		return
+	}
 	if err := updater.ApplyExeSwap(exe, tmpNew); err != nil {
-		_ = os.Remove(tmpNew)
 		w.WriteHeader(http.StatusInternalServerError)
 		writeJSON(w, map[string]string{"error": err.Error()})
 		return
 	}
+	committed = true
 	relaunching := s.OnUpdateRestart != nil
 	writeJSON(w, map[string]any{
 		"status":      "updated",
@@ -1280,25 +1529,102 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// securityMiddleware blocks DNS rebinding (non-loopback Host headers) and Cross-Site Request Forgery
-// (any browser page trying to POST to 127.0.0.1:10809 without the custom X-Kordon-UI header or local Origin).
+func writeJSONCode(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
 func securityMiddleware(next http.Handler) http.Handler {
+	return securityMiddlewareWithToken(next, "")
+}
+
+func setSecurityHeaders(w http.ResponseWriter, isAPI bool) {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	if isAPI {
+		h.Set("Cache-Control", "no-store")
+	}
+}
+
+func tokenMatches(got, want string) bool {
+	if want == "" || len(got) != len(want) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func hasValidSessionAuth(r *http.Request, expectedToken string) bool {
+	if tokenMatches(strings.TrimSpace(r.Header.Get(tokenHeaderName)), expectedToken) {
+		return true
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && tokenMatches(c.Value, expectedToken) {
+		return true
+	}
+	return false
+}
+
+// securityMiddlewareWithToken blocks DNS rebinding (non-loopback Host headers), cross-port
+// loopback CSRF (exact Origin host+port match + Sec-Fetch-Site check + X-Kordon-UI header),
+// and unauthorized local process access via per-session cryptographic token auth.
+func securityMiddlewareWithToken(next http.Handler, expectedToken string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+		setSecurityHeaders(w, isAPI || r.URL.Path == "/")
+
 		if !isLoopbackHost(r.Host) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+			http.Error(w, "forbidden fetch site", http.StatusForbidden)
+			return
+		}
+		if orig := r.Header.Get("Origin"); orig != "" {
+			u, err := url.Parse(orig)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackHost(u.Host) || !strings.EqualFold(u.Host, r.Host) {
+				http.Error(w, "forbidden origin", http.StatusForbidden)
+				return
+			}
+		}
+
+		if expectedToken != "" {
+			if isAPI {
+				if !hasValidSessionAuth(r, expectedToken) {
+					writeJSONCode(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+					return
+				}
+			} else {
+				if r.Method == http.MethodGet && r.URL.Query().Has(tokenQueryParam) {
+					qTok := r.URL.Query().Get(tokenQueryParam)
+					if tokenMatches(qTok, expectedToken) {
+						http.SetCookie(w, &http.Cookie{
+							Name:     sessionCookieName,
+							Value:    expectedToken,
+							Path:     "/",
+							HttpOnly: true,
+							SameSite: http.SameSiteStrictMode,
+						})
+						http.Redirect(w, r, "/", http.StatusFound)
+						return
+					}
+				}
+				if (r.URL.Path == "/" || r.URL.Path == "/index.html") && !hasValidSessionAuth(r, expectedToken) {
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Kordon — доступ ограничен</title><style>body{background:#171719;color:#e5e5e7;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}main{max-width:420px;padding:28px;border:1px solid #323237;border-radius:10px;background:#1e1e21}h1{font-size:18px;margin:0 0 10px}p{font-size:14px;line-height:1.5;color:#b4b4bb;margin:0}</style></head><body><main><h1>Сессия панели Kordon не авторизована</h1><p>Откройте Kordon через иконку в системном трее Windows (или перезапустите приложение), чтобы получить защищённый ключ сессии.</p></main></body></html>`))
+					return
+				}
+			}
+		}
+
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			if r.Header.Get("X-Kordon-UI") != "1" {
 				http.Error(w, "missing CSRF header", http.StatusForbidden)
 				return
-			}
-			if orig := r.Header.Get("Origin"); orig != "" {
-				u, err := url.Parse(orig)
-				if err != nil || !isLoopbackHost(u.Host) {
-					http.Error(w, "forbidden origin", http.StatusForbidden)
-					return
-				}
 			}
 		}
 		next.ServeHTTP(w, r)

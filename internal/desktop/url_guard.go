@@ -27,3 +27,20 @@ func IsAllowedLoopbackUIURL(raw string) bool {
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
+
+// IsSameLoopbackOrigin reports whether rawURL stays strictly on the same http loopback
+// host+port origin as allowedBaseURL (used by WebView2 NavigationStarting guard).
+func IsSameLoopbackOrigin(rawURL, allowedBaseURL string) bool {
+	if !IsAllowedLoopbackUIURL(rawURL) || !IsAllowedLoopbackUIURL(allowedBaseURL) {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	base, err := url.Parse(strings.TrimSpace(allowedBaseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, base.Scheme) && strings.EqualFold(u.Host, base.Host)
+}

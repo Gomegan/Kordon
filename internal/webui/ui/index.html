@@ -287,6 +287,18 @@
     padding: 16px 22px 16px;
   }
 
+  .offline-bar {
+    max-width: 720px;
+    margin-bottom: 10px;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--warn-border);
+    background: var(--warn-bg);
+    color: var(--warn-text);
+    font-size: 12.5px;
+    line-height: 1.4;
+  }
+
   .page {
     display: flex;
     flex-direction: column;
@@ -1511,6 +1523,7 @@
 
   <!-- Right Main Content Area -->
   <main class="main" id="mainScroll">
+    <div class="offline-bar" id="offlineBar" role="status" hidden>Потеряна связь со службой Kordon — переподключение…</div>
     <!-- TAB 1: Overview -->
     <section class="page" id="tab-overview">
       <div class="page-head">
@@ -1547,7 +1560,7 @@
         <label class="list-row" for="swGames">
           <span class="lr-copy">
             <span class="lr-title">Игры и Discord без лишнего пинга</span>
-            <span class="lr-desc" id="descGames">Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP</span>
+            <span class="lr-desc" id="descGames">Обход при входе в матч и звонок, далее 0 мс · подбор чистого маршрута</span>
           </span>
           <input class="w-switch" type="checkbox" role="switch" id="swGames" checked>
         </label>
@@ -1956,7 +1969,7 @@
 
       <div class="sec-head">
         <span class="sec-label">Система</span>
-        <span class="page-sub" id="appVersion">v1.5.2</span>
+        <span class="page-sub" id="appVersion">v1.5.3</span>
       </div>
 
       <div class="card">
@@ -2132,6 +2145,11 @@ let profileSynced = false;
 let advDirty = false;
 let busyPower = false;
 let quitArmedUntil = 0;
+let quitResetTimer = null;
+let pollInFlight = false;
+let pollSeq = 0;
+let pollFailCount = 0;
+let lastLogSig = '';
 let toastTimer = null;
 let currentTab = 'overview';
 let tgLoadedOnce = false;
@@ -2157,12 +2175,30 @@ function showToast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
-async function postJSON(url, body) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Kordon-UI': '1' },
-    body: body !== undefined ? JSON.stringify(body) : '{}'
-  });
+function createTimeoutSignal(ms) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  const ctrl = new AbortController();
+  setTimeout(() => ctrl.abort(), ms);
+  return ctrl.signal;
+}
+
+async function postJSON(url, body, timeoutMs = 30000) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Kordon-UI': '1' },
+      body: body !== undefined ? JSON.stringify(body) : '{}',
+      signal: createTimeoutSignal(timeoutMs)
+    });
+  } catch (err) {
+    if (err && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      throw new Error('превышено время ожидания ответа', { cause: err });
+    }
+    throw err;
+  }
   let data = null;
   let rawText = '';
   try {
@@ -2183,8 +2219,14 @@ function escapeHTML(s) {
 }
 
 function setSvcVal(el, state, text) {
+  if (el.dataset.state === state && el.dataset.label === text) return;
   el.dataset.state = state;
-  el.innerHTML = '<span class="svc-dot"></span><span>' + escapeHTML(text) + '</span>';
+  el.dataset.label = text;
+  const dot = document.createElement('span');
+  dot.className = 'svc-dot';
+  const lbl = document.createElement('span');
+  lbl.textContent = text;
+  el.replaceChildren(dot, lbl);
 }
 
 function switchTab(tab) {
@@ -2197,7 +2239,11 @@ function switchTab(tab) {
   }
   if (tab === 'logs' && latestStatus && Array.isArray(latestStatus.logs)) {
     const box = $('logBox');
-    box.textContent = latestStatus.logs.length ? latestStatus.logs.join('\n') : 'Журнал пока пуст';
+    const nextLog = latestStatus.logs.length ? latestStatus.logs.join('\n') : 'Журнал пока пуст';
+    if (nextLog !== lastLogSig) {
+      box.textContent = nextLog;
+      lastLogSig = nextLog;
+    }
     box.scrollTop = box.scrollHeight;
   }
   $('mainScroll').scrollTop = 0;
@@ -2267,14 +2313,14 @@ function renderDomainChips(listId, countId, domains, removeAction) {
   const sig = JSON.stringify(items);
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
-  box.innerHTML = '';
   if (!items.length) {
     const empty = document.createElement('span');
     empty.className = 'chip-empty';
     empty.textContent = 'Список пуст';
-    box.appendChild(empty);
+    box.replaceChildren(empty);
     return;
   }
+  const nodes = [];
   for (const dom of items) {
     const chip = document.createElement('span');
     chip.className = 'chip';
@@ -2292,13 +2338,15 @@ function renderDomainChips(listId, countId, domains, removeAction) {
         showToast('Удалено: ' + dom);
         await pollStatus();
       } catch (e) {
+        del.disabled = false;
         showToast('Ошибка: ' + e.message);
       }
     });
     chip.appendChild(lbl);
     chip.appendChild(del);
-    box.appendChild(chip);
+    nodes.push(chip);
   }
+  box.replaceChildren(...nodes);
 }
 
 function syncProfileControls(p) {
@@ -2319,31 +2367,37 @@ function syncProfileControls(p) {
   $('pinnedGroup').hidden = pinKeys.length === 0;
   $('cntPinned').textContent = pinKeys.length ? String(pinKeys.length) : '';
   const pinBox = $('listPinned');
-  pinBox.innerHTML = '';
-  for (const host of pinKeys) {
-    const sid = pins[host];
-    const chip = document.createElement('span');
-    chip.className = 'chip';
-    const lbl = document.createElement('span');
-    lbl.textContent = host + ' → ' + sid;
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'chip-del';
-    del.textContent = '×';
-    del.title = 'Открепить ' + host;
-    del.addEventListener('click', async () => {
-      del.disabled = true;
-      try {
-        await postJSON('/api/site/action', { host, action: 'unpin_strategy' });
-        showToast('Откреплено: ' + host);
-        await pollStatus();
-      } catch (e) {
-        showToast('Ошибка: ' + e.message);
-      }
-    });
-    chip.appendChild(lbl);
-    chip.appendChild(del);
-    pinBox.appendChild(chip);
+  const pinSig = JSON.stringify(pinKeys.map((h) => [h, pins[h]]));
+  if (pinBox.dataset.sig !== pinSig) {
+    pinBox.dataset.sig = pinSig;
+    const pinNodes = [];
+    for (const host of pinKeys) {
+      const sid = pins[host];
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      const lbl = document.createElement('span');
+      lbl.textContent = host + ' → ' + sid;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'chip-del';
+      del.textContent = '×';
+      del.title = 'Открепить ' + host;
+      del.addEventListener('click', async () => {
+        del.disabled = true;
+        try {
+          await postJSON('/api/site/action', { host, action: 'unpin_strategy' });
+          showToast('Откреплено: ' + host);
+          await pollStatus();
+        } catch (e) {
+          del.disabled = false;
+          showToast('Ошибка: ' + e.message);
+        }
+      });
+      chip.appendChild(lbl);
+      chip.appendChild(del);
+      pinNodes.push(chip);
+    }
+    pinBox.replaceChildren(...pinNodes);
   }
 
   // Render active blocked YouTube GGC clusters bar in Site Doctor
@@ -2638,7 +2692,9 @@ function renderStatus(st) {
   }
   syncProfileControls(prof);
   renderTGBridge(st.tg_bridge || {});
-  $('swAutostart').checked = !!st.autostart_on;
+  if (!inFlightToggles.has('swAutostart')) {
+    $('swAutostart').checked = !!st.autostart_on;
+  }
 
   const dot = $('stDot');
   const title = $('stTitle');
@@ -2650,7 +2706,7 @@ function renderStatus(st) {
   const netLabel = net.interface_name ? ('Сеть: ' + net.interface_name) : 'Локальный профиль';
   const ovSub = $('ovProfileSub');
   ovSub.textContent = coex.active
-    ? (netLabel + ' · ' + (coex.mode === 'tun' ? 'Ambi TUN' : 'Ambi прокси'))
+    ? (netLabel + ' · ' + (coex.mode === 'tun' ? 'Ambi (туннель)' : 'Ambi (прокси)'))
     : netLabel;
   ovSub.title = (coex.active && coex.mode === 'tun')
     ? ('Совместный режим с ' + (coex.app || 'VPN') + ' (TUN): Kordon изолирован на ' + (coex.bound_nic || 'физической сети') + ', системный DNS передан VPN, исключено ' + (coex.excluded_ips || 0) + ' IP серверов.')
@@ -2689,10 +2745,10 @@ function renderStatus(st) {
     const parts = [];
     if (ac.active_game) parts.push('Игра: ' + ac.active_game + ' (0 мс)');
     else if (gfFailed) parts.push('Фильтр игр/Discord не запущен (перезапустите защиту)');
-    else if (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0) parts.push('ECMP Smart-Port: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь');
+    else if (gf.ecmp_mapped_flows > 0 && gf.ecmp_best_rtt_ms > 0) parts.push('Голос Discord: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь');
     else if (gf.running) parts.push('Игры и Discord: 0 мс');
-    else parts.push('L3/L4 обход активен');
-    parts.push(st.local_dns_on ? (st.ipv6_guard_active ? 'DoH · IPv6-Guard' : 'DoH защищён') : (coex.active && coex.dns_paused ? ('DNS у ' + (coex.app || 'VPN')) : 'DNS обычный'));
+    else parts.push('Сетевой обход активен');
+    parts.push(st.local_dns_on ? (st.ipv6_guard_active ? 'Защищённый DNS · IPv4' : 'Защищённый DNS') : (coex.active && coex.dns_paused ? ('DNS у ' + (coex.app || 'VPN')) : 'DNS обычный'));
     if (!prof.disable_anti_drop_ech && prof.fallback_strategies && Object.keys(prof.fallback_strategies).length > 0) {
       parts.push('Самолечение');
     }
@@ -2724,13 +2780,13 @@ function renderStatus(st) {
   if (eng.running && !gf.running && gf.last_error) {
     $('descGames').textContent = 'Ошибка фильтра игр/Discord (' + gf.last_error + ') — нажмите «Приостановить» и «Включить защиту»';
   } else if (gameEcmpActive && dcEcmpActive) {
-    $('descGames').textContent = 'Игры ECMP: ' + gf.game_ecmp_best_rtt_ms + ' мс · Discord: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
+    $('descGames').textContent = 'Игры: ' + gf.game_ecmp_best_rtt_ms + ' мс · Discord: ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
   } else if (gameEcmpActive) {
-    $('descGames').textContent = 'Игры: чистый маршрут ECMP · ' + gf.game_ecmp_best_rtt_ms + ' мс · 0% потерь';
+    $('descGames').textContent = 'Игры: чистый маршрут · ' + gf.game_ecmp_best_rtt_ms + ' мс · 0% потерь';
   } else if (dcEcmpActive) {
-    $('descGames').textContent = 'Голос Discord: чистый маршрут ECMP · ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
+    $('descGames').textContent = 'Голос Discord: чистый маршрут · ' + gf.ecmp_best_rtt_ms + ' мс · 0% потерь';
   } else {
-    $('descGames').textContent = 'Обход при входе в матч и звонок, далее 0 мс · чистый маршрут ECMP';
+    $('descGames').textContent = 'Обход при входе в матч и звонок, далее 0 мс · подбор чистого маршрута';
   }
 
   const dscpDescEl = $('pDscpQosDesc');
@@ -2783,8 +2839,10 @@ function renderStatus(st) {
 
   // Left rail footer metadata
   const iface = net.interface_name || 'Сеть';
-  const dnsLine = st.local_dns_on ? '127.0.0.1:53 (DoH)' : 'Системный DNS';
-  $('navMeta').innerHTML = escapeHTML(iface) + '<br>' + escapeHTML(dnsLine);
+  const dnsLine = st.local_dns_on ? 'Защищённый DNS' : 'Системный DNS';
+  const navMeta = $('navMeta');
+  navMeta.title = st.local_dns_on ? 'Локальный DoH DNS: 127.0.0.1:53' : 'Используется системный DNS адаптера';
+  navMeta.replaceChildren(document.createTextNode(iface), document.createElement('br'), document.createTextNode(dnsLine));
 
   renderBanner(st);
   renderUpdateState(st);
@@ -2792,18 +2850,54 @@ function renderStatus(st) {
 
   if (currentTab === 'logs' && Array.isArray(st.logs)) {
     const box = $('logBox');
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-    box.textContent = st.logs.length ? st.logs.join('\n') : 'Журнал пока пуст';
-    if (atBottom) box.scrollTop = box.scrollHeight;
+    const nextLog = st.logs.length ? st.logs.join('\n') : 'Журнал пока пуст';
+    const sel = window.getSelection();
+    const selectingLog = !!(sel && !sel.isCollapsed && box.contains(sel.anchorNode));
+    if (nextLog !== lastLogSig && !selectingLog) {
+      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.textContent = nextLog;
+      lastLogSig = nextLog;
+      if (atBottom) box.scrollTop = box.scrollHeight;
+    }
   }
 }
 
 async function pollStatus() {
+  if (pollInFlight) return;
+  pollInFlight = true;
+  const seq = ++pollSeq;
+  const bar = $('offlineBar');
   try {
-    const res = await fetch('/api/status');
-    if (!res.ok) return;
-    renderStatus(await res.json());
-  } catch (_) {}
+    const res = await fetch('/api/status', { signal: createTimeoutSignal(6000), cache: 'no-store' });
+    if (res.status === 401) {
+      if (bar) {
+        bar.textContent = 'Сессия панели устарела — откройте Kordon из системного трея';
+        bar.hidden = false;
+      }
+      return;
+    }
+    if (!res.ok) {
+      pollFailCount++;
+      if (bar && pollFailCount >= 2) {
+        bar.textContent = 'Потеряна связь со службой Kordon — переподключение…';
+        bar.hidden = false;
+      }
+      return;
+    }
+    const data = await res.json();
+    if (seq !== pollSeq) return;
+    pollFailCount = 0;
+    if (bar) bar.hidden = true;
+    renderStatus(data);
+  } catch (_) {
+    pollFailCount++;
+    if (bar && pollFailCount >= 2) {
+      bar.textContent = 'Потеряна связь со службой Kordon — переподключение…';
+      bar.hidden = false;
+    }
+  } finally {
+    pollInFlight = false;
+  }
 }
 
 async function togglePower(forceStart) {
@@ -2890,6 +2984,7 @@ $('swSpotify').addEventListener('change', (e) => {
 
 $('swAutostart').addEventListener('change', async (e) => {
   const want = e.target.checked;
+  inFlightToggles.add('swAutostart');
   e.target.disabled = true;
   try {
     await postJSON('/api/autostart', { enabled: want });
@@ -2898,6 +2993,7 @@ $('swAutostart').addEventListener('change', async (e) => {
     e.target.checked = !want;
     showToast('Не удалось изменить автозапуск');
   } finally {
+    inFlightToggles.delete('swAutostart');
     e.target.disabled = false;
     await pollStatus();
   }
@@ -2928,7 +3024,7 @@ $('btnCheckAll').addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = 'Проверка…';
   try {
-    await postJSON('/api/l3/health');
+    await postJSON('/api/l3/health', undefined, 60000);
     await pollStatus();
     showToast('Проверка сервисов завершена');
   } catch (e) {
@@ -2986,7 +3082,7 @@ async function runAICheck(refresh) {
   wrap.hidden = false;
   box.innerHTML = '<div class="ai-row"><span>' + (refresh ? 'Ищем новый ИИ-прокси…' : 'Проверяем Gemini, Claude, ChatGPT…') + '</span></div>';
   try {
-    const res = await postJSON(refresh ? '/api/ai/refresh' : '/api/ai/check');
+    const res = await postJSON(refresh ? '/api/ai/refresh' : '/api/ai/check', undefined, 60000);
     const svcs = (res && res.services) || [];
     if (!svcs.length) {
       box.innerHTML = '<div class="ai-row"><span>Нет данных</span></div>';
@@ -3151,7 +3247,7 @@ $('btnYTProbe').addEventListener('click', async () => {
   box.removeAttribute('data-tone');
   box.textContent = 'Проверяем реальную скорость видео-кластеров YouTube (rrN---sn-*.googlevideo.com, ~5–10 сек)…';
   try {
-    const rep = await postJSON('/api/yt/probe', {});
+    const rep = await postJSON('/api/yt/probe', {}, 90000);
     box.innerHTML = '';
     box.dataset.tone = rep.verdict === 'fast' ? 'ok' : (rep.verdict === 'mixed' ? 'warn' : (rep.verdict === 'all_slow' ? 'err' : ''));
     const t = document.createElement('strong');
@@ -3268,7 +3364,7 @@ async function loadTelegramProxies() {
   list.innerHTML = '<div class="proxy-empty">Идёт сквозная проверка серверов до Telegram (обычно 4–8 секунд)…</div>';
 
   try {
-    const proxies = await postJSON('/api/telegram/proxies');
+    const proxies = await postJSON('/api/telegram/proxies', undefined, 90000);
     if (!Array.isArray(proxies) || !proxies.length) {
       st.textContent = 'Живые прокси сейчас не найдены. Попробуйте обновить чуть позже.';
       list.innerHTML = '<div class="proxy-empty">Серверы не ответили на проверку.</div>';
@@ -3367,7 +3463,7 @@ $('docForm').addEventListener('submit', async (e) => {
   out.textContent = 'Проверяем DNS, TCP и TLS для ' + host + '…';
 
   try {
-    const d = await postJSON('/api/site/diagnose', { host });
+    const d = await postJSON('/api/site/diagnose', { host }, 60000);
     const tone = d.verdict === 'OK' ? 'ok' : (d.verdict === 'IP_BLACKHOLE' || d.verdict === 'DNS_FAIL' || d.verdict === 'DNS_NRPT_CONFLICT' || d.verdict === 'GEO_BLOCK') ? 'err' : 'warn';
     out.className = 'diag-box';
     out.dataset.tone = tone;
@@ -3397,12 +3493,29 @@ $('docForm').addEventListener('submit', async (e) => {
 
     const acts = document.createElement('div');
     acts.className = 'diag-acts';
-    const addActBtn = (label, onClick) => {
+    const addActBtn = (label, onClick, selfManaged = false) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'btn btn-sm';
       b.textContent = label;
-      b.addEventListener('click', onClick);
+      b.addEventListener('click', async (ev) => {
+        if (selfManaged) {
+          try {
+            await onClick(ev);
+          } catch (actErr) {
+            showToast('Ошибка: ' + (actErr && actErr.message ? actErr.message : String(actErr)));
+          }
+          return;
+        }
+        b.disabled = true;
+        try {
+          await onClick(ev);
+        } catch (actErr) {
+          showToast('Ошибка: ' + (actErr && actErr.message ? actErr.message : String(actErr)));
+        } finally {
+          if (b.isConnected) b.disabled = false;
+        }
+      });
       acts.appendChild(b);
     };
 
@@ -3445,7 +3558,7 @@ $('docForm').addEventListener('submit', async (e) => {
         probeBox.hidden = false;
         probeBox.innerHTML = '<div class="ai-row"><span>Параллельный тест ' + escapeHTML(d.host) + ' (3–5 сек, без обрыва сети)…</span></div>';
         try {
-          const rep = await postJSON('/api/site/probe', { host: d.host });
+          const rep = await postJSON('/api/site/probe', { host: d.host }, 90000);
           probeBox.innerHTML = '';
           const sumEl = document.createElement('div');
           sumEl.className = 'diag-meta';
@@ -3514,9 +3627,15 @@ $('docForm').addEventListener('submit', async (e) => {
               applyBtn.className = 'btn btn-accent btn-sm';
               applyBtn.textContent = 'Добавить в исключения';
               applyBtn.addEventListener('click', async () => {
-                await postJSON('/api/site/action', { host: rep.host, action: 'add_exclude' });
-                showToast(rep.host + ' добавлен в исключения');
-                await pollStatus();
+                applyBtn.disabled = true;
+                try {
+                  await postJSON('/api/site/action', { host: rep.host, action: 'add_exclude' });
+                  showToast(rep.host + ' добавлен в исключения');
+                  await pollStatus();
+                } catch (ae) {
+                  showToast('Ошибка: ' + ae.message);
+                  applyBtn.disabled = false;
+                }
               });
             } else {
               applyBtn.textContent = 'Применить ко всему классу';
@@ -3541,7 +3660,7 @@ $('docForm').addEventListener('submit', async (e) => {
           pb.disabled = false;
           pb.textContent = 'Проверить все 15 стратегий';
         }
-      });
+      }, true);
       if (acts.children.length > 0) {
         out.appendChild(acts);
       }
@@ -3563,7 +3682,7 @@ $('docForm').addEventListener('submit', async (e) => {
 function openUpdateDialog(info) {
   if (!info || !info.update_available) return;
   const dlg = $('updateDialog');
-  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.5.2';
+  const curV = info.current_version || (latestStatus && latestStatus.version) || '1.5.3';
   const nextV = info.latest_version || '';
   $('updDlgTitle').textContent = 'Доступно обновление Kordon';
   $('updDlgVer').textContent = 'v' + curV + ' → v' + nextV;
@@ -3608,7 +3727,7 @@ function renderUpdateState(st) {
 
   const rowDesc = $('updateRowDesc');
   const checkBtn = $('btnCheckUpdate');
-  const curV = upd.current_version || st.version || '1.5.2';
+  const curV = upd.current_version || st.version || '1.5.3';
 
   if (!upd.configured) {
     rowDesc.textContent = 'Версия v' + curV + ' · Репозиторий обновлений не задан';
@@ -3689,7 +3808,7 @@ async function applyUpdateFlow() {
   stEl.textContent = 'Скачиваем Kordon v' + info.latest_version + ' и проверяем SHA-256…';
 
   try {
-    const res = await postJSON('/api/update/apply');
+    const res = await postJSON('/api/update/apply', undefined, 240000);
     if (res && res.relaunching) {
       stEl.textContent = 'Обновление v' + info.latest_version + ' установлено — перезапускаем Kordon…';
       applyBtn.textContent = 'Перезапуск…';
@@ -3753,14 +3872,10 @@ $('btnCheckUpdate').addEventListener('click', async () => {
   btn.textContent = 'Проверка…';
   rowDesc.textContent = 'Проверяем наличие новой версии…';
   try {
-    const res = await fetch('/api/update/check');
-    const info = await res.json();
-    if (!res.ok) {
-      throw new Error((info && info.error) || ('HTTP ' + res.status));
-    }
+    const info = await postJSON('/api/update/check');
     latestUpdate = info;
     if (!info.configured) {
-      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.5.2') + ' · Репозиторий обновлений не задан';
+      rowDesc.textContent = 'Текущая версия v' + (info.current_version || '1.5.3') + ' · Репозиторий обновлений не задан';
       showToast('Автообновление не настроено в этой сборке');
     } else if (info.update_available) {
       openUpdateDialog(info);
@@ -3898,7 +4013,9 @@ $('btnQuit').addEventListener('click', async () => {
     quitArmedUntil = now + 4000;
     btn.dataset.armed = '1';
     lbl.textContent = 'Точно выйти?';
-    setTimeout(() => {
+    clearTimeout(quitResetTimer);
+    quitResetTimer = setTimeout(() => {
+      quitResetTimer = null;
       if (Date.now() >= quitArmedUntil) {
         delete btn.dataset.armed;
         lbl.textContent = 'Выйти';
@@ -3906,9 +4023,19 @@ $('btnQuit').addEventListener('click', async () => {
     }, 4100);
     return;
   }
+  clearTimeout(quitResetTimer);
+  quitResetTimer = null;
+  quitArmedUntil = 0;
+  delete btn.dataset.armed;
   btn.disabled = true;
   lbl.textContent = 'Выход…';
-  try { await postJSON('/api/shutdown'); } catch (_) {}
+  try {
+    await postJSON('/api/shutdown');
+  } catch (e) {
+    btn.disabled = false;
+    lbl.textContent = 'Выйти';
+    showToast('Не удалось завершить работу: ' + (e && e.message ? e.message : String(e)));
+  }
 });
 
 pollStatus();

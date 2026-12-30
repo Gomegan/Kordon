@@ -9,6 +9,30 @@ local kordon_circ_count = 0
 local KORDON_CIRC_MAX_HOSTS = 2048
 local KORDON_CIRC_EVICT_AGE = 1800
 
+local function is_raw_ip(h)
+	if type(h) ~= "string" or h == "" then
+		return true
+	end
+	if h:match("^%d+%.%d+%.%d+%.%d+$") then
+		return true
+	end
+	if h:find(":", 1, true) then
+		return true
+	end
+	return false
+end
+
+local function host_matches_suffix(h, dom)
+	if type(h) ~= "string" or type(dom) ~= "string" or dom == "" then
+		return false
+	end
+	if h == dom then
+		return true
+	end
+	local suf = "." .. dom
+	return #h > #suf and h:sub(-#suf) == suf
+end
+
 local function kordon_circ_prune(now)
 	if kordon_circ_count < KORDON_CIRC_MAX_HOSTS then
 		return
@@ -22,14 +46,19 @@ local function kordon_circ_prune(now)
 	if kordon_circ_count < KORDON_CIRC_MAX_HOSTS then
 		return
 	end
-	local target = math.floor(KORDON_CIRC_MAX_HOSTS / 2)
-	local removed = 0
-	for k in pairs(kordon_circ_hosts) do
-		kordon_circ_hosts[k] = nil
-		kordon_circ_count = kordon_circ_count - 1
-		removed = removed + 1
-		if removed >= target then
-			break
+	-- Evict oldest last_seen entries down to 75% capacity (LRU instead of random pairs()).
+	local entries = {}
+	for k, v in pairs(kordon_circ_hosts) do
+		entries[#entries + 1] = { key = k, ts = (v and v.last_seen) or 0 }
+	end
+	table.sort(entries, function(a, b) return a.ts < b.ts end)
+	local keep = math.floor(KORDON_CIRC_MAX_HOSTS * 0.75)
+	local to_remove = #entries - keep
+	for i = 1, to_remove do
+		local k = entries[i].key
+		if kordon_circ_hosts[k] ~= nil then
+			kordon_circ_hosts[k] = nil
+			kordon_circ_count = kordon_circ_count - 1
 		end
 	end
 end
@@ -110,7 +139,7 @@ function kordon_rstdrop(ctx, desync)
 	if bitand(flags, TH_RST) ~= 0 then
 		local max_drops = tonumber(desync.arg and desync.arg.max_drops) or 6
 		local min_diff = tonumber(desync.arg and desync.arg.min_diff) or 3
-		if st.synack_ttl and ttl and math.abs(ttl - st.synack_ttl) >= min_diff and st.dropped < max_drops then
+		if type(st.synack_ttl) == "number" and type(ttl) == "number" and math.abs(ttl - st.synack_ttl) >= min_diff and st.dropped < max_drops then
 			st.dropped = st.dropped + 1
 			st.spoofed = true
 			DLOG("kordon_rstdrop: dropped spoofed RST ttl=" .. tostring(ttl) .. " synack_ttl=" .. tostring(st.synack_ttl))
@@ -210,20 +239,24 @@ function kordon_circular(ctx, desync)
 		if desync.outgoing and #(desync.reasm_data or desync.dis.payload or "") > 0 then
 			if kcirc then
 				if kcirc.chosen == nil then
-					local host = host_or_ip(desync) or "unknown"
-					local hkey = class_key .. ":" .. tostring(host)
-					local hrec = kordon_circ_get_host(hkey, now)
-					if hrec.active > max_strat then
-						hrec.active = 1
+					local host = desync.track and desync.track.hostname
+					if type(host) == "string" and host ~= "" and (not is_raw_ip(host)) then
+						local hkey = class_key .. ":" .. tostring(host)
+						local hrec = kordon_circ_get_host(hkey, now)
+						if hrec.active > max_strat then
+							hrec.active = 1
+						end
+						kcirc.host_key = hkey
+						kcirc.chosen = hrec.active
+					else
+						kcirc.chosen = 1
 					end
-					kcirc.host_key = hkey
-					kcirc.chosen = hrec.active
 				end
 				local seq_pos = pos_get(desync, "s", false) or 0
 				if (not desync.replay) and seq_pos <= max_seq and is_retransmission(desync) then
 					kcirc.retrans = kcirc.retrans + 1
 					local spoofed = tstate.kordon_rst and tstate.kordon_rst.spoofed
-					if not kcirc.fail_counted and (kcirc.retrans >= retrans_limit or (spoofed and kcirc.retrans >= 1)) then
+					if kcirc.host_key and (not kcirc.fail_counted) and (kcirc.retrans >= retrans_limit or (spoofed and kcirc.retrans >= 1)) then
 						kcirc.fail_counted = true
 						local hrec = kordon_circ_get_host(kcirc.host_key, now)
 						kordon_circ_record_fail(hrec, kcirc.host_key, max_strat, fails_limit, window_sec, now)
@@ -305,6 +338,9 @@ function kordon_probe_dispatch(ctx, desync)
 	local oarg = desync.arg or {}
 	local base = tonumber(oarg.base) or 41000
 	local stride = tonumber(oarg.stride) or 100
+	if not stride or stride <= 0 then
+		return VERDICT_PASS
+	end
 
 	local sport = desync.dis.tcp.th_sport
 	if not sport or sport < base then
@@ -322,10 +358,10 @@ function kordon_probe_dispatch(ctx, desync)
 	end
 
 	local h = string.lower(tostring((desync.track and desync.track.hostname) or ""))
-	local is_yt = (h:find("youtube.com", 1, true) ~= nil)
-		or (h:find("googlevideo.com", 1, true) ~= nil)
-		or (h:find("ytimg.com", 1, true) ~= nil)
-		or (h:find("youtu.be", 1, true) ~= nil)
+	local is_yt = host_matches_suffix(h, "youtube.com")
+		or host_matches_suffix(h, "googlevideo.com")
+		or host_matches_suffix(h, "ytimg.com")
+		or host_matches_suffix(h, "youtu.be")
 	local is_syn_pre = (plen == 0 and is_syn)
 
 	local verdict = VERDICT_PASS

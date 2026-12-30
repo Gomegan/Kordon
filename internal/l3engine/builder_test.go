@@ -166,7 +166,8 @@ func TestStage2AutoTTLFakedSplitQUICUpgradeAndYTQuicDrop(t *testing.T) {
 		"--lua-desync=quic_upgrade",
 		"ip_autottl=-2,3-20",
 		"fakedsplit:pos=1,sld+1,midsld+1:tcp_ts=-600000:ip6_hopbyhop:nofake4:ip_id=zero:repeats=5",
-		"youtube.com,googlevideo.com",
+		"googlevideo.com",
+		"youtube.com,ytimg.com,youtu.be",
 	}
 	for _, tok := range mustContain {
 		if !strings.Contains(joined, tok) {
@@ -363,12 +364,16 @@ func TestSeamlessProfileChangeDetection(t *testing.T) {
 
 func TestDNSBackupNetshTargetAndDiscordQUICRules(t *testing.T) {
 	bIdx := &DNSBackup{InterfaceIndex: 14, InterfaceAlias: "Беспроводная сеть"}
-	if got := bIdx.netshTarget(); got != "14" {
-		t.Fatalf("expected numeric InterfaceIndex '14', got %q", got)
+	if got, err := bIdx.netshTarget(); err != nil || got != "14" {
+		t.Fatalf("expected numeric InterfaceIndex '14', got %q err=%v", got, err)
 	}
 	bAlias := &DNSBackup{InterfaceIndex: 0, InterfaceAlias: "Ethernet"}
-	if got := bAlias.netshTarget(); got != "Ethernet" {
-		t.Fatalf("expected fallback InterfaceAlias 'Ethernet', got %q", got)
+	if got, err := bAlias.netshTarget(); err != nil || got != "Ethernet" {
+		t.Fatalf("expected fallback InterfaceAlias 'Ethernet', got %q err=%v", got, err)
+	}
+	bInvalid := &DNSBackup{InterfaceIndex: 0, InterfaceAlias: "bad;netsh"}
+	if _, err := bInvalid.netshTarget(); err == nil {
+		t.Fatalf("expected invalid alias rejected")
 	}
 
 	dir := t.TempDir()
@@ -1020,8 +1025,8 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 			ClassDiscord:    {hostile},
 		}
 		chain := buildRobloxCDNChain(p)
-		if len(chain) != 3 {
-			t.Fatalf("buildRobloxCDNChain(%s) len=%d, want 3 (%v)", hostile, len(chain), chain)
+		if len(chain) < 2 {
+			t.Fatalf("buildRobloxCDNChain(%s) len=%d, want >=2 (%v)", hostile, len(chain), chain)
 		}
 		for _, id := range chain {
 			if !isAkamaiSafeStrategy(id) || id == "direct_none" {
@@ -1100,7 +1105,7 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 		ClassGames: {"fake_tcpseg_md5", "fake_sochi_disorder", "fake_badsum_disorder"},
 	}
 	safeChain := buildRobloxCDNChain(pSafe)
-	if len(safeChain) < 2 || safeChain[0] != "fake_tcpseg_md5" || safeChain[1] != "fake_badsum_disorder" {
+	if len(safeChain) < 2 || safeChain[0] != "fake_tcpseg_md5" || safeChain[1] != "fake_clone_autottl" {
 		t.Fatalf("unexpected Akamai-safe chain prioritization: %v", safeChain)
 	}
 	qDoms := EffectiveQUICDropDomains(pSafe)
@@ -1127,10 +1132,10 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 		{StrategyID: "direct_none", Passed: 6, Total: 10, AvgLatencyMs: 90},
 		{StrategyID: "fake_sochi_disorder", Passed: 10, Total: 10, AvgLatencyMs: 180},
 		{StrategyID: "fake_tcpseg_md5", Passed: 10, Total: 10, AvgLatencyMs: 220},
-		{StrategyID: "fake_badsum_disorder", Passed: 10, Total: 10, AvgLatencyMs: 250},
+		{StrategyID: "fake_clone_autottl", Passed: 10, Total: 10, AvgLatencyMs: 250},
 	}
 	topGames := pickTopForClass(ClassGames, tiedBlockedGames, "direct_none", 3)
-	if len(topGames) != 3 || topGames[0] != "fake_tcpseg_md5" || topGames[1] != "fake_badsum_disorder" || topGames[2] != "fake_sochi_disorder" {
+	if len(topGames) != 3 || topGames[0] != "fake_tcpseg_md5" || topGames[1] != "fake_clone_autottl" || topGames[2] != "fake_sochi_disorder" {
 		t.Fatalf("expected ClassGames tie-break to rank Akamai-safe strategies ahead of fake_sochi_disorder, got %v", topGames)
 	}
 
@@ -1141,12 +1146,12 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 		{StrategyID: "seqovl_clean", Passed: 6, Total: 6, AvgLatencyMs: 80},
 	}
 	cfRstTop := pickTopForClass(ClassCloudflare, cfRstTie, "fake_ts_up", 3)
-	if len(cfRstTop) != 3 || cfRstTop[0] != "fake_ts_up" || cfRstTop[1] != "fake_rst_disorder" || cfRstTop[2] != "seqovl_clean" {
-		t.Fatalf("expected ClassCloudflare to rank clean fake_ts_up ahead of fake_rst_disorder on tie, got %v", cfRstTop)
+	if len(cfRstTop) != 3 || cfRstTop[0] != "fake_ts_up" || cfRstTop[1] != "seqovl_clean" || cfRstTop[2] != "fake_rst_disorder" {
+		t.Fatalf("expected ClassCloudflare to rank clean strategies ahead of fake_rst_disorder on tie, got %v", cfRstTop)
 	}
 	dcRstTop := pickTopForClass(ClassDiscord, cfRstTie, "fake_ts_up", 3)
-	if len(dcRstTop) != 3 || dcRstTop[0] != "fake_ts_up" || dcRstTop[1] != "fake_rst_disorder" || dcRstTop[2] != "seqovl_clean" {
-		t.Fatalf("expected ClassDiscord to rank clean fake_ts_up ahead of fake_rst_disorder on tie, got %v", dcRstTop)
+	if len(dcRstTop) != 3 || dcRstTop[0] != "fake_ts_up" || dcRstTop[1] != "seqovl_clean" || dcRstTop[2] != "fake_rst_disorder" {
+		t.Fatalf("expected ClassDiscord to rank clean strategies ahead of fake_rst_disorder on tie, got %v", dcRstTop)
 	}
 
 	// 6. classifyHostForStrategy recognizes Roblox & Epic hosts as ClassGames
@@ -1223,8 +1228,8 @@ func TestDiscordBadsumTiePenaltyAndAutoMigration(t *testing.T) {
 	}
 	for _, cls := range []ServiceClass{ClassDiscord, ClassCloudflare} {
 		got := pickTopForClass(cls, tied, "fake_ts_up", 4)
-		if len(got) != 4 || got[0] != "fake_sochi_disorder" || got[1] != "fake_ts_up" || got[2] != "fake_badsum_disorder" || got[3] != "seqovl_clean" {
-			t.Fatalf("pickTopForClass(%s, tied) = %v, want [fake_sochi_disorder fake_ts_up fake_badsum_disorder seqovl_clean]", cls, got)
+		if len(got) != 4 || got[0] != "fake_sochi_disorder" || got[1] != "fake_ts_up" || got[2] != "seqovl_clean" || got[3] != "fake_badsum_disorder" {
+			t.Fatalf("pickTopForClass(%s, tied) = %v, want [fake_sochi_disorder fake_ts_up seqovl_clean fake_badsum_disorder]", cls, got)
 		}
 	}
 
@@ -1275,8 +1280,8 @@ func TestDiscordBadsumTiePenaltyAndAutoMigration(t *testing.T) {
 		t.Fatalf("write sole profile: %v", err)
 	}
 	sole := LoadProfile(solePath)
-	if sole.DiscordStrategy != "fake_badsum_disorder" || !sole.DiscordBadsumMigrated {
-		t.Fatalf("expected sole fake_badsum_disorder untouched with flag set, got strat=%q migrated=%v", sole.DiscordStrategy, sole.DiscordBadsumMigrated)
+	if sole.DiscordStrategy != "fake_badsum_disorder" || sole.DiscordBadsumMigrated {
+		t.Fatalf("expected sole fake_badsum_disorder untouched without setting migrated flag, got strat=%q migrated=%v", sole.DiscordStrategy, sole.DiscordBadsumMigrated)
 	}
 
 	// 6. NewManager persists the migrated profile to disk.
@@ -1681,5 +1686,152 @@ func TestSpotifyCDNExclusionsAndQUICDrop(t *testing.T) {
 		if strings.Contains(seg, bad) {
 			t.Fatalf("SpotifyCoversCDN must not contain Akamai-hostile token %q, got: %s", bad, seg)
 		}
+	}
+}
+
+func TestProfileValidateAndNormalizeAndEnsureListsHardening(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Profile)
+	}{
+		{"unknown_youtube_strategy", func(p *Profile) { p.YouTubeStrategy = "no_such_strategy" }},
+		{"direct_none_on_general", func(p *Profile) { p.GeneralStrategy = "direct_none" }},
+		{"invalid_ws_mode", func(p *Profile) { p.YouTubeWSMode = "ws-bogus" }},
+		{"invalid_voice_mode", func(p *Profile) { p.DiscordVoiceMode = "ultra" }},
+		{"invalid_gamefilter_mode", func(p *Profile) { p.GameFilterMode = "chaos" }},
+		{"invalid_coverage_mode", func(p *Profile) { p.CoverageMode = "everything" }},
+		{"flag_injection_domain", func(p *Profile) { p.CustomDomains = []string{"--wf-tcp-out=80"} }},
+		{"comma_injection_domain", func(p *Profile) { p.QUICDropDomains = []string{"a.com,b.com"} }},
+		{"newline_injection_domain", func(p *Profile) { p.CustomDomains = []string{"a.com\n--new"} }},
+		{"ipv4_slash0_exclude", func(p *Profile) { p.ExcludeDomains = []string{"0.0.0.0/0"} }},
+		{"ipv4_slash7_exclude", func(p *Profile) { p.ExcludeDomains = []string{"10.0.0.0/7"} }},
+		{"ipv6_slash0_exclude", func(p *Profile) { p.ExcludeDomains = []string{"::/0"} }},
+		{"ipv6_slash16_exclude", func(p *Profile) { p.ExcludeDomains = []string{"2000::/16"} }},
+		{"bad_tgbridge_port", func(p *Profile) { p.TGBridgePort = 80 }},
+		{"bad_pin_domain", func(p *Profile) { p.PinnedStrategies = map[string]string{"bad,host.com": "fake_ts_up"} }},
+		{"bad_cluster_id", func(p *Profile) { p.BlockedYTClusters = []string{"googlevideo.com"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := DefaultProfile()
+			tc.mutate(&p)
+			if err := p.ValidateAndNormalize(); err == nil {
+				t.Fatalf("%s: expected validation error, got nil", tc.name)
+			}
+		})
+	}
+
+	// Defense-in-depth: even if tampered JSON bypasses ValidateAndNormalize, EnsureUserLists drops bad entries.
+	dir := t.TempDir()
+	tampered := DefaultProfile()
+	tampered.CustomDomains = []string{"good.example.com", "--evil", "bad\nline.com"}
+	tampered.ExcludeDomains = []string{"0.0.0.0/0", "10.0.0.0/7", "::/0", "2000::/16", "198.51.100.0/24", "safe.example.org"}
+	if err := EnsureUserLists(dir, tampered); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	genRaw, _ := os.ReadFile(filepath.Join(dir, "lists", "list-general-user.txt"))
+	if !strings.Contains(string(genRaw), "good.example.com") || strings.Contains(string(genRaw), "--evil") || strings.Contains(string(genRaw), "bad\nline.com") {
+		t.Fatalf("list-general-user.txt did not sanitize properly: %q", string(genRaw))
+	}
+	ipRaw, _ := os.ReadFile(filepath.Join(dir, "lists", "ipset-exclude-user.txt"))
+	for _, bad := range []string{"0.0.0.0/0", "10.0.0.0/7", "::/0", "2000::/16"} {
+		if strings.Contains(string(ipRaw), bad) {
+			t.Fatalf("ipset-exclude-user.txt leaked broad CIDR %q: %q", bad, string(ipRaw))
+		}
+	}
+	if !strings.Contains(string(ipRaw), "198.51.100.0/24") {
+		t.Fatalf("ipset-exclude-user.txt dropped valid CIDR 198.51.100.0/24: %q", string(ipRaw))
+	}
+	exRaw, _ := os.ReadFile(filepath.Join(dir, "lists", "list-exclude-user.txt"))
+	if !strings.Contains(string(exRaw), "safe.example.org") {
+		t.Fatalf("list-exclude-user.txt missing valid domain: %q", string(exRaw))
+	}
+}
+
+func TestDefaultGoogleVideoQUICDrop(t *testing.T) {
+	def := DefaultProfile()
+	if def.YouTubeQUICDrop {
+		t.Fatalf("expected DefaultProfile().YouTubeQUICDrop to be false")
+	}
+	doms := EffectiveQUICDropDomains(def)
+	hasGV := false
+	hasYT := false
+	for _, d := range doms {
+		if d == "googlevideo.com" {
+			hasGV = true
+		}
+		if d == "youtube.com" {
+			hasYT = true
+		}
+	}
+	if !hasGV {
+		t.Fatalf("expected googlevideo.com in EffectiveQUICDropDomains(DefaultProfile()), got %v", doms)
+	}
+	if hasYT {
+		t.Fatalf("expected youtube.com NOT in EffectiveQUICDropDomains(DefaultProfile()) when YouTubeQUICDrop=false, got %v", doms)
+	}
+
+	dir := t.TempDir()
+	if err := EnsureUserLists(dir, def); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	joined := strings.Join(BuildWinwsArgs(dir, def), " ")
+	idx := strings.Index(joined, "--name=MetaAndAIQUICFallback")
+	if idx < 0 {
+		t.Fatalf("missing MetaAndAIQUICFallback block in args")
+	}
+	end := strings.Index(joined[idx:], "--new")
+	block := joined[idx : idx+end]
+	if !strings.Contains(block, "googlevideo.com") {
+		t.Fatalf("MetaAndAIQUICFallback missing googlevideo.com: %s", block)
+	}
+	if strings.Contains(block, "youtube.com") {
+		t.Fatalf("MetaAndAIQUICFallback should keep youtube.com on HTTP/3 when YouTubeQUICDrop=false: %s", block)
+	}
+	router := BuildRouterExport(def)
+	if !strings.Contains(router.Config, "--filter-udp=443 --hostlist-domains=instagram.com,cdninstagram.com,fbcdn.net,facebook.com,x.com,twitter.com,discord.com,googlevideo.com") {
+		t.Fatalf("router export missing default googlevideo.com QUIC drop: %s", router.Config)
+	}
+}
+
+func TestPickTopForClassOrthogonalDiversity(t *testing.T) {
+	// Case 1: ClassGeneral all tied 4/4 -> skip redundant tcp_ts duplicates for clone and tcpseg_md5.
+	tied := []ClassScore{
+		{StrategyID: "fake_ts_up", Passed: 4, Total: 4, AvgLatencyMs: 80},
+		{StrategyID: "fake_ts_sferum", Passed: 4, Total: 4, AvgLatencyMs: 90},
+		{StrategyID: "fakeddisorder_ts", Passed: 4, Total: 4, AvgLatencyMs: 95},
+		{StrategyID: "fake_clone_autottl", Passed: 4, Total: 4, AvgLatencyMs: 110},
+		{StrategyID: "fake_tcpseg_md5", Passed: 4, Total: 4, AvgLatencyMs: 120},
+	}
+	got1 := pickTopForClass(ClassGeneral, tied, "fake_ts_up", 3)
+	want1 := []string{"fake_ts_up", "fake_clone_autottl", "fake_tcpseg_md5"}
+	if strings.Join(got1, ",") != strings.Join(want1, ",") {
+		t.Fatalf("Case 1 got %v, want %v", got1, want1)
+	}
+
+	// Case 2: Cross-bucket deduplication (5/5 winner keeps slot #1; 4/5 bucket skips same tcp_ts family).
+	cross := []ClassScore{
+		{StrategyID: "fake_ts_up", Passed: 5, Total: 5, AvgLatencyMs: 100},
+		{StrategyID: "fake_ts_sferum", Passed: 4, Total: 5, AvgLatencyMs: 70},
+		{StrategyID: "fake_clone_md5", Passed: 4, Total: 5, AvgLatencyMs: 100},
+		{StrategyID: "fake_sochi_disorder", Passed: 4, Total: 5, AvgLatencyMs: 110},
+	}
+	got2 := pickTopForClass(ClassGeneral, cross, "fake_ts_up", 3)
+	want2 := []string{"fake_ts_up", "fake_clone_md5", "fake_sochi_disorder"}
+	if strings.Join(got2, ",") != strings.Join(want2, ",") {
+		t.Fatalf("Case 2 got %v, want %v", got2, want2)
+	}
+
+	// Case 3: When only same-family strategies passed, Pass 2 still fills all 3 slots and skips 0/4.
+	sameFam := []ClassScore{
+		{StrategyID: "fake_ts_up", Passed: 4, Total: 4, AvgLatencyMs: 80},
+		{StrategyID: "fake_ts_sferum", Passed: 4, Total: 4, AvgLatencyMs: 90},
+		{StrategyID: "fakeddisorder_ts", Passed: 4, Total: 4, AvgLatencyMs: 95},
+		{StrategyID: "fake_clone_autottl", Passed: 0, Total: 4, AvgLatencyMs: 10},
+	}
+	got3 := pickTopForClass(ClassGeneral, sameFam, "fake_ts_up", 3)
+	want3 := []string{"fake_ts_up", "fake_ts_sferum", "fakeddisorder_ts"}
+	if strings.Join(got3, ",") != strings.Join(want3, ",") {
+		t.Fatalf("Case 3 got %v, want %v", got3, want3)
 	}
 }

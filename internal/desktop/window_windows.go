@@ -4,6 +4,7 @@ package desktop
 
 import (
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -16,6 +17,9 @@ import (
 	"unsafe"
 
 	"github.com/jchv/go-webview2/pkg/edge"
+	"golang.org/x/sys/windows"
+
+	"kordon/internal/winsys"
 )
 
 const (
@@ -45,7 +49,8 @@ const (
 	swpNoZOrder   = 0x0004
 	swpNoActivate = 0x0010
 
-	waInactive = 0
+	waInactive    = 0
+	sizeMinimized = 1
 
 	imageIcon     = 1
 	lrDefaultSize = 0x00000040
@@ -53,6 +58,11 @@ const (
 
 	smCxScreen = 0
 	smCyScreen = 1
+
+	spiGetWorkArea = 0x0030
+
+	exitCodeWebViewUnavailable = 3
+	uiTokenEnvName             = "KORDON_UI_TOKEN"
 
 	dwmwaUseImmersiveDarkMode = 20
 	dwmwaBorderColor          = 34
@@ -75,11 +85,11 @@ const (
 )
 
 var (
-	user32   = syscall.NewLazyDLL("user32.dll")
-	kernel32 = syscall.NewLazyDLL("kernel32.dll")
-	gdi32    = syscall.NewLazyDLL("gdi32.dll")
-	dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
-	ole32    = syscall.NewLazyDLL("ole32.dll")
+	user32   = windows.NewLazySystemDLL("user32.dll")
+	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
+	dwmapi   = windows.NewLazySystemDLL("dwmapi.dll")
+	ole32    = windows.NewLazySystemDLL("ole32.dll")
 
 	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
 	procOpenProcess              = kernel32.NewProc("OpenProcess")
@@ -108,6 +118,9 @@ var (
 	procLoadImageW               = user32.NewProc("LoadImageW")
 	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
 	procGetDpiForSystem          = user32.NewProc("GetDpiForSystem")
+	procAdjustWindowRectExForDpi = user32.NewProc("AdjustWindowRectExForDpi")
+	procAdjustWindowRectEx       = user32.NewProc("AdjustWindowRectEx")
+	procSystemParametersInfoW    = user32.NewProc("SystemParametersInfoW")
 	procGetAncestor              = user32.NewProc("GetAncestor")
 	procIsDialogMessageW         = user32.NewProc("IsDialogMessageW")
 	procCreateSolidBrush         = gdi32.NewProc("CreateSolidBrush")
@@ -151,15 +164,196 @@ type winMsg struct {
 }
 
 type controllerVtbl struct {
-	queryInterface uintptr
-	addRef         uintptr
-	release        uintptr
-	_              [21]uintptr // slots 3..23
-	close          uintptr     // slot 24: ICoreWebView2Controller::Close
+	_               [2]uintptr // slots 0..1: QueryInterface, AddRef
+	release         uintptr    // slot 2
+	_               [21]uintptr // slots 3..23
+	close           uintptr    // slot 24: ICoreWebView2Controller::Close
+	getCoreWebView2 uintptr    // slot 25: ICoreWebView2Controller::get_CoreWebView2
 }
 
 type controllerObj struct {
 	vtbl *controllerVtbl
+}
+
+type webview2Vtbl struct {
+	_                     [7]uintptr // slots 0..6: IUnknown + GetSettings..NavigateToString
+	addNavigationStarting uintptr    // slot 7
+	_                     [36]uintptr // slots 8..43
+	addNewWindowRequested uintptr    // slot 44
+}
+
+type webview2Obj struct {
+	vtbl *webview2Vtbl
+}
+
+type navStartingArgsVtbl struct {
+	_         [3]uintptr // IUnknown
+	getURI    uintptr    // slot 3
+	_         [4]uintptr // slots 4..7
+	putCancel uintptr    // slot 8
+}
+
+type navStartingArgsObj struct {
+	vtbl *navStartingArgsVtbl
+}
+
+type newWindowArgsVtbl struct {
+	_          [6]uintptr // IUnknown + get_Uri + put_NewWindow + get_NewWindow
+	putHandled uintptr    // slot 6
+}
+
+type newWindowArgsObj struct {
+	vtbl *newWindowArgsVtbl
+}
+
+type comEventHandlerVtbl struct {
+	queryInterface uintptr
+	addRef         uintptr
+	release        uintptr
+	invoke         uintptr
+}
+
+type comEventHandler struct {
+	vtbl        *comEventHandlerVtbl
+	expectedIID windows.GUID
+}
+
+var (
+	iidIUnknown = windows.GUID{
+		Data1: 0x00000000, Data2: 0x0000, Data3: 0x0000,
+		Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46},
+	}
+	iidNavigationStartingEventHandler = windows.GUID{
+		Data1: 0x9ADBE429, Data2: 0xF36D, Data3: 0x432B,
+		Data4: [8]byte{0x9D, 0xDC, 0xF8, 0x88, 0x1F, 0xBD, 0x76, 0xE3},
+	}
+	iidNewWindowRequestedEventHandler = windows.GUID{
+		Data1: 0xD4C185FE, Data2: 0xC81C, Data3: 0x4989,
+		Data4: [8]byte{0x97, 0xAF, 0x2D, 0x3F, 0xA7, 0xAB, 0x56, 0x51},
+	}
+
+	guardHandlersOnce sync.Once
+	navStartVtbl      comEventHandlerVtbl
+	newWinVtbl        comEventHandlerVtbl
+	navGuardOriginMu  sync.RWMutex
+	navGuardOrigin    string
+)
+
+func ptrFromUintptr(addr uintptr) unsafe.Pointer {
+	var p unsafe.Pointer
+	*(*uintptr)(unsafe.Pointer(&p)) = addr
+	return p
+}
+
+func guardQI(this, refiid, object uintptr) uintptr {
+	if object == 0 {
+		return 0x80004003 // E_POINTER
+	}
+	*(*uintptr)(ptrFromUintptr(object)) = 0
+	if this == 0 || refiid == 0 {
+		return 0x80004002 // E_NOINTERFACE
+	}
+	iid := *(*windows.GUID)(ptrFromUintptr(refiid))
+	h := (*comEventHandler)(ptrFromUintptr(this))
+	if iid == iidIUnknown || iid == h.expectedIID {
+		*(*uintptr)(ptrFromUintptr(object)) = this
+		return 0 // S_OK
+	}
+	return 0x80004002 // E_NOINTERFACE
+}
+func guardAddRef(_ uintptr) uintptr  { return 1 }
+func guardRelease(_ uintptr) uintptr { return 1 }
+
+func guardNavStartingInvoke(_, _, argsPtr uintptr) uintptr {
+	if argsPtr == 0 {
+		return 0
+	}
+	args := (*navStartingArgsObj)(ptrFromUintptr(argsPtr))
+	if args == nil || args.vtbl == nil || args.vtbl.getURI == 0 || args.vtbl.putCancel == 0 {
+		return 0
+	}
+	var uriPtr *uint16
+	hr, _, _ := syscall.SyscallN(args.vtbl.getURI, argsPtr, uintptr(unsafe.Pointer(&uriPtr)))
+	if hr != 0 || uriPtr == nil {
+		return 0
+	}
+	uri := windows.UTF16PtrToString(uriPtr)
+	windows.CoTaskMemFree(unsafe.Pointer(uriPtr))
+	navGuardOriginMu.RLock()
+	allowed := navGuardOrigin
+	navGuardOriginMu.RUnlock()
+	if allowed != "" && uri != "about:blank" && !IsSameLoopbackOrigin(uri, allowed) {
+		log.Printf("[desktop] заблокирован переход WebView2 на внешний origin: %q", uri)
+		_, _, _ = syscall.SyscallN(args.vtbl.putCancel, argsPtr, 1)
+	}
+	return 0
+}
+
+func guardNewWindowInvoke(_, _, argsPtr uintptr) uintptr {
+	if argsPtr == 0 {
+		return 0
+	}
+	args := (*newWindowArgsObj)(ptrFromUintptr(argsPtr))
+	if args != nil && args.vtbl != nil && args.vtbl.putHandled != 0 {
+		_, _, _ = syscall.SyscallN(args.vtbl.putHandled, argsPtr, 1)
+	}
+	return 0
+}
+
+func attachNavigationGuards(ctrl *edge.ICoreWebView2Controller, allowedOrigin string, pinner *runtime.Pinner) []*comEventHandler {
+	if ctrl == nil {
+		return nil
+	}
+	obj := (*controllerObj)(unsafe.Pointer(ctrl))
+	if obj == nil || obj.vtbl == nil || obj.vtbl.getCoreWebView2 == 0 {
+		return nil
+	}
+	var wvPtr uintptr
+	hr, _, _ := syscall.SyscallN(obj.vtbl.getCoreWebView2, uintptr(unsafe.Pointer(ctrl)), uintptr(unsafe.Pointer(&wvPtr)))
+	if hr != 0 || wvPtr == 0 {
+		return nil
+	}
+	defer releaseCOM(ptrFromUintptr(wvPtr))
+	wv := (*webview2Obj)(ptrFromUintptr(wvPtr))
+	if wv == nil || wv.vtbl == nil {
+		return nil
+	}
+
+	navGuardOriginMu.Lock()
+	navGuardOrigin = allowedOrigin
+	navGuardOriginMu.Unlock()
+
+	guardHandlersOnce.Do(func() {
+		qi := syscall.NewCallback(guardQI)
+		ar := syscall.NewCallback(guardAddRef)
+		rel := syscall.NewCallback(guardRelease)
+		navStartVtbl = comEventHandlerVtbl{
+			queryInterface: qi,
+			addRef:         ar,
+			release:        rel,
+			invoke:         syscall.NewCallback(guardNavStartingInvoke),
+		}
+		newWinVtbl = comEventHandlerVtbl{
+			queryInterface: qi,
+			addRef:         ar,
+			release:        rel,
+			invoke:         syscall.NewCallback(guardNewWindowInvoke),
+		}
+	})
+
+	navHandler := &comEventHandler{vtbl: &navStartVtbl, expectedIID: iidNavigationStartingEventHandler}
+	winHandler := &comEventHandler{vtbl: &newWinVtbl, expectedIID: iidNewWindowRequestedEventHandler}
+	pinner.Pin(navHandler)
+	pinner.Pin(winHandler)
+
+	var tok1, tok2 uint64
+	if wv.vtbl.addNavigationStarting != 0 {
+		_, _, _ = syscall.SyscallN(wv.vtbl.addNavigationStarting, wvPtr, uintptr(unsafe.Pointer(navHandler)), uintptr(unsafe.Pointer(&tok1)))
+	}
+	if wv.vtbl.addNewWindowRequested != 0 {
+		_, _, _ = syscall.SyscallN(wv.vtbl.addNewWindowRequested, wvPtr, uintptr(unsafe.Pointer(winHandler)), uintptr(unsafe.Pointer(&tok2)))
+	}
+	return []*comEventHandler{navHandler, winHandler}
 }
 
 type winRect struct{ left, top, right, bottom int32 }
@@ -183,6 +377,8 @@ type windowState struct {
 	minTrackY     int32
 	embedding     atomic.Bool
 	closeDeferred atomic.Bool
+	pinner        runtime.Pinner
+	guardRefs     []*comEventHandler
 }
 
 var (
@@ -222,7 +418,8 @@ func mainWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		r, _, _ := procDefWindowProcW.Call(hwnd, message, wParam, lParam)
 		return r
 	case wmSize:
-		if st != nil && st.chromium != nil {
+		if wParam != sizeMinimized && st != nil && st.chromium != nil {
+			_ = st.chromium.Show()
 			st.chromium.Resize()
 		}
 		return 0
@@ -271,6 +468,10 @@ func mainWndProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		if st != nil && st.chromium != nil {
 			closeWebViewController(st.chromium)
 			st.chromium = nil
+		}
+		if st != nil {
+			st.pinner.Unpin()
+			st.guardRefs = nil
 		}
 		setWindowState(hwnd, nil)
 		_, _, _ = procPostQuitMessage.Call(0)
@@ -361,20 +562,57 @@ func findWindowByPID(pid uint32) uintptr {
 type Manager struct {
 	Title      string
 	URL        string
+	AuthToken  string
 	DataPath   string
 	OnFallback func()
 
-	mu        sync.Mutex
-	childCmd  *exec.Cmd
-	childPID  uint32
-	childDone chan struct{}
-	opening   bool
-	closing   atomic.Bool
+	mu                 sync.Mutex
+	childCmd           *exec.Cmd
+	childPID           uint32
+	childStdin         *os.File
+	childJob           windows.Handle
+	childDone          chan struct{}
+	opening            bool
+	closing            atomic.Bool
+	webviewUnavailable atomic.Bool
+}
+
+func assignChildKillOnCloseJob(pid uint32) windows.Handle {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil || job == 0 {
+		return 0
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	if err != nil || proc == 0 {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	defer windows.CloseHandle(proc)
+	if err := windows.AssignProcessToJobObject(job, proc); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	return job
 }
 
 // Show displays the isolated WebView2 desktop window, restoring it if already open, or spawning a fresh child process.
 func (m *Manager) Show() {
 	if m == nil || m.closing.Load() {
+		return
+	}
+	if m.webviewUnavailable.Load() {
+		m.fallback()
 		return
 	}
 	m.mu.Lock()
@@ -416,11 +654,21 @@ func (m *Manager) Show() {
 		m.fallback()
 		return
 	}
+	rPipe, wPipe, perr := os.Pipe()
+	if perr != nil {
+		log.Printf("[desktop] не удалось создать канал жизни окна WebView2: %v — открываем в браузере", perr)
+		m.mu.Lock()
+		m.opening = false
+		m.mu.Unlock()
+		m.fallback()
+		return
+	}
 	title := m.Title
 	if title == "" {
 		title = "Kordon"
 	}
 	// Do NOT set HideWindow=true in SysProcAttr so the child GUI window displays normally.
+	// Pass session token strictly via environment variable (never CLI args).
 	cmd := exec.Command(exe,
 		"-ui-window",
 		"-ui-url", m.URL,
@@ -428,7 +676,21 @@ func (m *Manager) Show() {
 		"-ui-title", title,
 		"-ui-parent-pid", strconv.Itoa(os.Getpid()),
 	)
+	cmd.Stdin = rPipe
+	if tok := strings.TrimSpace(m.AuthToken); tok != "" {
+		env := make([]string, 0, len(os.Environ())+1)
+		prefix := uiTokenEnvName + "="
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(strings.ToUpper(kv), prefix) {
+				env = append(env, kv)
+			}
+		}
+		env = append(env, uiTokenEnvName+"="+tok)
+		cmd.Env = env
+	}
 	if err := cmd.Start(); err != nil {
+		_ = rPipe.Close()
+		_ = wPipe.Close()
 		log.Printf("[desktop] не удалось запустить изолированное окно WebView2: %v — открываем в браузере", err)
 		m.mu.Lock()
 		m.opening = false
@@ -436,16 +698,33 @@ func (m *Manager) Show() {
 		m.fallback()
 		return
 	}
+	_ = rPipe.Close()
 
 	pid := uint32(cmd.Process.Pid)
-	_, _, _ = procAllowSetForegroundWindow.Call(uintptr(pid))
+	job := assignChildKillOnCloseJob(pid)
 	done := make(chan struct{})
+
 	m.mu.Lock()
+	if m.closing.Load() {
+		m.opening = false
+		m.mu.Unlock()
+		_ = wPipe.Close()
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
+		_ = cmd.Process.Kill()
+		go func() { _ = cmd.Wait(); close(done) }()
+		return
+	}
 	m.childCmd = cmd
 	m.childPID = pid
+	m.childStdin = wPipe
+	m.childJob = job
 	m.childDone = done
 	m.opening = false
 	m.mu.Unlock()
+
+	_, _, _ = procAllowSetForegroundWindow.Call(uintptr(pid))
 
 	go func() {
 		werr := cmd.Wait()
@@ -453,18 +732,29 @@ func (m *Manager) Show() {
 		if m.childDone == done {
 			m.childCmd = nil
 			m.childPID = 0
+			if m.childStdin != nil {
+				_ = m.childStdin.Close()
+				m.childStdin = nil
+			}
+			if m.childJob != 0 {
+				_ = windows.CloseHandle(m.childJob)
+				m.childJob = 0
+			}
 			m.childDone = nil
 		}
 		m.mu.Unlock()
 		close(done)
 		if werr != nil && !m.closing.Load() {
+			if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == exitCodeWebViewUnavailable {
+				m.webviewUnavailable.Store(true)
+			}
 			log.Printf("[desktop] окно WebView2 завершилось с ошибкой (%v) — открываем Kordon в браузере (защита и DNS не затронуты)", werr)
 			m.fallback()
 		}
 	}()
 }
 
-// Close posts WM_CLOSE to the isolated WebView2 child window immediately (used during application exit).
+// Close closes the stdin EOF signal pipe and posts WM_CLOSE to the WebView2 child window immediately.
 func (m *Manager) Close() {
 	if m == nil {
 		return
@@ -472,7 +762,12 @@ func (m *Manager) Close() {
 	m.closing.Store(true)
 	m.mu.Lock()
 	pid := m.childPID
+	stdin := m.childStdin
+	m.childStdin = nil
 	m.mu.Unlock()
+	if stdin != nil {
+		_ = stdin.Close()
+	}
 	if pid != 0 {
 		if hwnd := findWindowByPID(pid); hwnd != 0 {
 			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
@@ -480,8 +775,7 @@ func (m *Manager) Close() {
 	}
 }
 
-// CloseAndWait posts WM_CLOSE and waits up to timeout for the WebView2 child process to exit cleanly,
-// killing it if unresponsive so dataDir locks are released.
+// CloseAndWait closes the child cleanly within timeout, terminating it (and its Job Object) if unresponsive.
 func (m *Manager) CloseAndWait(timeout time.Duration) {
 	if m == nil {
 		return
@@ -490,8 +784,13 @@ func (m *Manager) CloseAndWait(timeout time.Duration) {
 	m.mu.Lock()
 	done := m.childDone
 	cmd := m.childCmd
+	job := m.childJob
+	m.childJob = 0
 	m.mu.Unlock()
 	if done == nil || timeout <= 0 {
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
 		return
 	}
 	select {
@@ -500,40 +799,89 @@ func (m *Manager) CloseAndWait(timeout time.Duration) {
 		if cmd != nil && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+			job = 0
+		}
 		select {
 		case <-done:
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+	if job != 0 {
+		_ = windows.CloseHandle(job)
+	}
+}
+
+func buildBootstrapNavigateURL(baseURL, token string) string {
+	if token == "" {
+		return baseURL
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return baseURL
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	q := u.Query()
+	q.Set("kordon_token", token)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // RunWindowProcess runs the isolated WebView2 desktop window inside a child Kordon.exe process.
-// It validates rawURL strictly as plain HTTP loopback and self-exits if parentPID terminates.
+// It hardens DLL search order, reads/clears the session token from env, validates rawURL strictly
+// as plain HTTP loopback, and exits if parent terminates (stdin EOF pipe or parent PID handle).
 func RunWindowProcess(title, rawURL, dataPath string, parentPID int) int {
+	_ = winsys.EnableHardenedDLLSearch()
+
+	token := strings.TrimSpace(os.Getenv(uiTokenEnvName))
+	_ = os.Unsetenv(uiTokenEnvName)
+
 	if !IsAllowedLoopbackUIURL(rawURL) {
 		log.Printf("[desktop] отклонён недопустимый URL окна UI: %q", rawURL)
 		return 2
 	}
 	var activeHwnd atomic.Uintptr
+	closeAndExit := func() {
+		if hwnd := activeHwnd.Load(); hwnd != 0 {
+			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		}
+		time.Sleep(500 * time.Millisecond)
+		os.Exit(0)
+	}
 	if parentPID > 0 {
 		go func() {
 			h, _, _ := procOpenProcess.Call(synchronizeAccess, 0, uintptr(uint32(parentPID)))
 			if h == 0 {
+				closeAndExit()
 				return
 			}
 			defer procCloseHandle.Call(h)
 			_, _, _ = procWaitForSingleObject.Call(h, waitInfinite)
-			if hwnd := activeHwnd.Load(); hwnd != 0 {
-				_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+			closeAndExit()
+		}()
+		// Also monitor stdin pipe EOF so parent death always closes the UI even if PID wait fails.
+		go func() {
+			if ft, err := windows.GetFileType(windows.Handle(os.Stdin.Fd())); err != nil || ft != windows.FILE_TYPE_PIPE {
+				return
 			}
-			time.Sleep(500 * time.Millisecond)
-			os.Exit(0)
+			var b [1]byte
+			for {
+				_, err := os.Stdin.Read(b[:])
+				if err != nil {
+					closeAndExit()
+					return
+				}
+			}
 		}()
 	}
-	return runWindowDirect(title, rawURL, dataPath, &activeHwnd)
+	navURL := buildBootstrapNavigateURL(rawURL, token)
+	return runWindowDirect(title, rawURL, navURL, dataPath, &activeHwnd)
 }
 
-func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr) int {
+func runWindowDirect(title, allowedOriginURL, navURL, dataPath string, activeHwnd *atomic.Uintptr) int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -543,7 +891,11 @@ func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr)
 	}
 
 	if dataPath != "" {
-		_ = os.MkdirAll(dataPath, 0o755)
+		if err := winsys.CheckNoReparseComponents(dataPath); err != nil {
+			log.Printf("[desktop] небезопасный путь данных WebView2 %q: %v", dataPath, err)
+			return exitCodeWebViewUnavailable
+		}
+		_ = os.MkdirAll(dataPath, 0o700)
 	}
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
@@ -572,17 +924,42 @@ func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr)
 		}
 	}
 	scale := func(px int) int { return (px * dpi) / 96 }
-	w := scale(defaultWidth)
-	h := scale(defaultHeight)
-	scrW, _, _ := procGetSystemMetrics.Call(smCxScreen)
-	scrH, _, _ := procGetSystemMetrics.Call(smCyScreen)
-	posX := (int(scrW) - w) / 2
-	posY := (int(scrH) - h) / 2
-	if posX < 0 {
-		posX = 40
+	// Account for DPI-scaled non-client frame and clamp strictly inside the monitor work area.
+	rc := winRect{right: int32(scale(defaultWidth)), bottom: int32(scale(defaultHeight))}
+	if procAdjustWindowRectExForDpi.Find() == nil {
+		_, _, _ = procAdjustWindowRectExForDpi.Call(uintptr(unsafe.Pointer(&rc)), wsAppStyle, 0, 0, uintptr(dpi))
+	} else {
+		_, _, _ = procAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), wsAppStyle, 0, 0)
 	}
-	if posY < 0 {
-		posY = 40
+	w := int(rc.right - rc.left)
+	h := int(rc.bottom - rc.top)
+
+	var wa winRect
+	if procSystemParametersInfoW.Find() == nil {
+		_, _, _ = procSystemParametersInfoW.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&wa)), 0)
+	}
+	workW := int(wa.right - wa.left)
+	workH := int(wa.bottom - wa.top)
+	if workW <= 0 || workH <= 0 {
+		scrW, _, _ := procGetSystemMetrics.Call(smCxScreen)
+		scrH, _, _ := procGetSystemMetrics.Call(smCyScreen)
+		wa = winRect{left: 0, top: 0, right: int32(scrW), bottom: int32(scrH)}
+		workW = int(scrW)
+		workH = int(scrH)
+	}
+	if w > workW-24 && workW > 200 {
+		w = workW - 24
+	}
+	if h > workH-24 && workH > 200 {
+		h = workH - 24
+	}
+	posX := int(wa.left) + (workW-w)/2
+	posY := int(wa.top) + (workH-h)/2
+	if posX < int(wa.left) {
+		posX = int(wa.left)
+	}
+	if posY < int(wa.top) {
+		posY = int(wa.top)
 	}
 
 	if title == "" {
@@ -635,14 +1012,12 @@ func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr)
 		if activeHwnd != nil {
 			activeHwnd.Store(0)
 		}
+		st.pinner.Unpin()
+		st.guardRefs = nil
 		setWindowState(hwnd, nil)
 	}()
 
-	_, _, _ = procShowWindow.Call(hwnd, swShow)
-	_, _, _ = procUpdateWindow.Call(hwnd)
-	_, _, _ = procSetForegroundWindow.Call(hwnd)
-	_, _, _ = procSetFocus.Call(hwnd)
-
+	// Keep the window hidden until chromium.Embed(hwnd) succeeds so missing WebView2 never flashes an empty window.
 	st.embedding.Store(true)
 	embedOK := chromium.Embed(hwnd)
 	st.embedding.Store(false)
@@ -650,7 +1025,7 @@ func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr)
 		log.Printf("[desktop] WebView2 Runtime недоступен")
 		st.chromium = nil
 		_, _, _ = procDestroyWindow.Call(hwnd)
-		return 1
+		return exitCodeWebViewUnavailable
 	}
 	// User or parent process might have requested close while WebView2 was still initializing.
 	if st.closeDeferred.Load() {
@@ -667,6 +1042,7 @@ func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr)
 	st.chromium = chromium
 
 	if ctrl := chromium.GetController(); ctrl != nil {
+		st.guardRefs = attachNavigationGuards(ctrl, allowedOriginURL, &st.pinner)
 		if c2 := ctrl.GetICoreWebView2Controller2(); c2 != nil {
 			_ = c2.PutDefaultBackgroundColor(edge.COREWEBVIEW2_COLOR{A: 255, R: 30, G: 30, B: 33})
 			releaseCOM(unsafe.Pointer(c2))
@@ -684,8 +1060,14 @@ func runWindowDirect(title, rawURL, dataPath string, activeHwnd *atomic.Uintptr)
 		releaseCOM(unsafe.Pointer(settings))
 	}
 
+	_, _, _ = procShowWindow.Call(hwnd, swShow)
+	_, _, _ = procUpdateWindow.Call(hwnd)
+	_ = chromium.Show()
 	chromium.Resize()
-	chromium.Navigate(rawURL)
+	chromium.Navigate(navURL)
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+	_, _, _ = procSetFocus.Call(hwnd)
+	chromium.Focus()
 
 	var msg winMsg
 	for {

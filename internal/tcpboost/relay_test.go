@@ -194,11 +194,11 @@ func TestRelayRacesAndPicksFastestUpstream(t *testing.T) {
 	r := New(nil)
 	r.raceCandidates = 6
 	r.resolveHook = func(ctx context.Context, h string) ([]string, error) {
-		return []string{"198.51.100.1", "198.51.100.2"}, nil
+		return []string{"93.184.216.1", "93.184.216.2"}, nil
 	}
 	r.dialHook = func(ctx context.Context, ip, port string) (net.Conn, error) {
 		target := fastAddr
-		if ip == "198.51.100.1" {
+		if ip == "93.184.216.1" {
 			target = slowAddr
 			timer := time.NewTimer(180 * time.Millisecond)
 			select {
@@ -262,8 +262,8 @@ func TestRelayRacesAndPicksFastestUpstream(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	st := r.Status()
-	if st.LastWinnerIP != "198.51.100.2" {
-		t.Fatalf("expected fast IP 198.51.100.2 to win, got %q", st.LastWinnerIP)
+	if st.LastWinnerIP != "93.184.216.2" {
+		t.Fatalf("expected fast IP 93.184.216.2 to win, got %q", st.LastWinnerIP)
 	}
 	if st.TotalConns != 1 || st.Failovers != 0 || st.ActiveConns != 0 {
 		t.Fatalf("unexpected relay stats: %+v", st)
@@ -293,10 +293,10 @@ func TestRelayFailoversToBackupWhenPrimaryResetsHandshake(t *testing.T) {
 	r := New(nil)
 	r.raceCandidates = 2
 	r.resolveHook = func(ctx context.Context, h string) ([]string, error) {
-		return []string{"198.51.100.10", "198.51.100.20"}, nil
+		return []string{"93.184.216.10", "93.184.216.20"}, nil
 	}
 	r.dialHook = func(ctx context.Context, ip, port string) (net.Conn, error) {
-		if ip == "198.51.100.20" {
+		if ip == "93.184.216.20" {
 			time.Sleep(25 * time.Millisecond)
 			return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp4", goodAddr)
 		}
@@ -337,8 +337,8 @@ func TestRelayFailoversToBackupWhenPrimaryResetsHandshake(t *testing.T) {
 		t.Fatalf("echo after failover failed: got %q err=%v", echoed, err)
 	}
 	st := r.Status()
-	if st.Failovers != 1 || st.LastWinnerIP != "198.51.100.20" {
-		t.Fatalf("expected 1 failover to 198.51.100.20, got %+v", st)
+	if st.Failovers != 1 || st.LastWinnerIP != "93.184.216.20" {
+		t.Fatalf("expected 1 failover to 93.184.216.20, got %+v", st)
 	}
 }
 

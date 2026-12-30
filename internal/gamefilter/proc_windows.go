@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -17,7 +19,7 @@ const (
 )
 
 var (
-	iphlpapiDLL             = syscall.NewLazyDLL("iphlpapi.dll")
+	iphlpapiDLL             = windows.NewLazySystemDLL("iphlpapi.dll")
 	procGetExtendedUdpTable = iphlpapiDLL.NewProc("GetExtendedUdpTable")
 )
 
@@ -27,6 +29,8 @@ type portOwnerResolver struct {
 	pidToExe        map[uint32]string
 	lastRefresh     time.Time
 	lastMissRefresh time.Time
+	lastFreshPort   uint16
+	lastFreshAt     time.Time
 	pidRefreshAt    time.Time
 }
 
@@ -72,6 +76,7 @@ func (r *portOwnerResolver) OwnerExe(srcPort uint16) string {
 
 // OwnerExeFresh bypasses the 2ms miss-refresh cooldown when a brand-new Discord IP Discovery socket
 // appears immediately after a sibling socket miss, ensuring the 2nd socket is never misclassified.
+// Repeated misses for the exact same unknown port are rate-limited to 50ms to prevent UDP table thrashing.
 func (r *portOwnerResolver) OwnerExeFresh(srcPort uint16) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -80,9 +85,13 @@ func (r *portOwnerResolver) OwnerExeFresh(srcPort uint16) string {
 	if exe, ok := r.portToExe[srcPort]; ok && now.Sub(r.lastRefresh) < 2*time.Second {
 		return exe
 	}
-	r.refreshLocked(now)
-	r.lastRefresh = now
-	r.lastMissRefresh = now
+	if r.lastFreshPort != srcPort || now.Sub(r.lastFreshAt) >= 50*time.Millisecond {
+		r.refreshLocked(now)
+		r.lastRefresh = now
+		r.lastMissRefresh = now
+		r.lastFreshPort = srcPort
+		r.lastFreshAt = now
+	}
 	return r.portToExe[srcPort]
 }
 
@@ -141,8 +150,15 @@ func snapshotPIDToExe() map[uint32]string {
 // queryUDPv4PortOwners queries Win32 GetExtendedUdpTable(AF_INET, UDP_TABLE_OWNER_PID)
 // and returns local UDP port -> owning PID.
 func queryUDPv4PortOwners() map[uint16]uint32 {
+	const (
+		maxUDPTableBytes = 16 << 20 // 16 MiB safety cap
+		rowSize          = 12
+	)
 	var size uint32 = 16384
 	for attempt := 0; attempt < 3; attempt++ {
+		if size < 4 || uint64(size) > maxUDPTableBytes {
+			return nil
+		}
 		buf := make([]byte, size)
 		ret, _, _ := procGetExtendedUdpTable.Call(
 			uintptr(unsafe.Pointer(&buf[0])),
@@ -156,10 +172,15 @@ func queryUDPv4PortOwners() map[uint16]uint32 {
 			if len(buf) < 4 {
 				return nil
 			}
-			count := int(binary.LittleEndian.Uint32(buf[0:4]))
+			rawCount := uint64(binary.LittleEndian.Uint32(buf[0:4]))
+			maxRows := uint64(len(buf)-4) / rowSize
+			if rawCount > maxRows {
+				rawCount = maxRows
+			}
+			count := int(rawCount)
 			out := make(map[uint16]uint32, count)
 			offset := 4
-			for i := 0; i < count && offset+12 <= len(buf); i++ {
+			for i := 0; i < count; i++ {
 				// MIB_UDPROW_OWNER_PID: dwLocalAddr(4) + dwLocalPort(4, network byte order in low 16 bits) + dwOwningPid(4)
 				rawPort := binary.LittleEndian.Uint32(buf[offset+4 : offset+8])
 				port := uint16(((rawPort & 0xFF) << 8) | ((rawPort >> 8) & 0xFF))
@@ -167,7 +188,7 @@ func queryUDPv4PortOwners() map[uint16]uint32 {
 				if port != 0 && pid != 0 {
 					out[port] = pid
 				}
-				offset += 12
+				offset += rowSize
 			}
 			return out
 		}
@@ -175,7 +196,11 @@ func queryUDPv4PortOwners() map[uint16]uint32 {
 		if ret != 122 {
 			return nil
 		}
-		size += 4096
+		nextSize := uint64(size) + 4096
+		if nextSize > maxUDPTableBytes {
+			return nil
+		}
+		size = uint32(nextSize)
 	}
 	return nil
 }

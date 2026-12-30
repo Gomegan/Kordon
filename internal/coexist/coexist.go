@@ -137,7 +137,7 @@ func ReadAmbiState(path string, verifyPID func(pid uint32, updatedAt int64) bool
 		return nil, false
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := readFileBoundedNoReparse(path, MaxMarkerBytes)
 	if err != nil || len(raw) == 0 || len(raw) > MaxMarkerBytes {
 		return nil, false
 	}
@@ -218,7 +218,10 @@ func WriteKordonState(path string, st KordonState) error {
 		return nil
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if isReparsePoint(dir) || isReparsePoint(path) {
+		return fmt.Errorf("coexistence path is a reparse point: %s", path)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	if isReparsePoint(dir) || isReparsePoint(path) {
@@ -260,11 +263,21 @@ func StateFingerprint(st *AmbiState) string {
 	if st.TunInterface != nil {
 		tun = strings.TrimSpace(*st.TunInterface)
 	}
-	return fmt.Sprintf("active|%s|%s|%s", st.Mode, tun, strings.Join(st.ServerIPs, ","))
+	cidr := ""
+	if st.TunIPv4CIDR != nil {
+		cidr = strings.TrimSpace(*st.TunIPv4CIDR)
+	}
+	eps := make([]string, 0, len(st.ServerEndpoints))
+	for _, ep := range st.ServerEndpoints {
+		eps = append(eps, fmt.Sprintf("%s:%d/%s", ep.IP, ep.Port, ep.Proto))
+	}
+	sort.Strings(eps)
+	return fmt.Sprintf("active|%s|%d|%s|%s|%s|%s", st.Mode, st.ProxyPort, tun, cidr, strings.Join(st.ServerIPs, ","), strings.Join(eps, ","))
 }
 
 // WatchAmbi polls path every 2 seconds and invokes onChange (debounced by 1.5s) whenever the
 // effective Ambi coexistence state changes (including transitioning to nil when Ambi stops).
+// Transient sharing/read errors keep the previous state longer instead of prematurely dropping TUN isolation.
 func WatchAmbi(ctx context.Context, path string, initial *AmbiState, onChange func(st *AmbiState)) {
 	if strings.TrimSpace(path) == "" || onChange == nil {
 		return
@@ -273,6 +286,7 @@ func WatchAmbi(ctx context.Context, path string, initial *AmbiState, onChange fu
 	var pendingFP string
 	var pendingState *AmbiState
 	var pendingSince time.Time
+	transientErrs := 0
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -284,7 +298,21 @@ func WatchAmbi(ctx context.Context, path string, initial *AmbiState, onChange fu
 		case <-ticker.C:
 			cur, ok := ReadAmbiState(path, nil)
 			if !ok {
+				if _, statErr := os.Lstat(path); statErr != nil && !os.IsNotExist(statErr) {
+					transientErrs++
+					if transientErrs < 5 {
+						continue
+					}
+				} else if statErr == nil && lastApplied != "inactive" {
+					// File exists but temporarily failed read/JSON (e.g., mid-write sharing violation).
+					transientErrs++
+					if transientErrs < 4 {
+						continue
+					}
+				}
 				cur = nil
+			} else {
+				transientErrs = 0
 			}
 			fp := StateFingerprint(cur)
 			if fp == lastApplied {

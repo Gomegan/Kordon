@@ -177,7 +177,7 @@ func TestLocalServerTCPBoostInterceptAndToggle(t *testing.T) {
 	const boostHost = "discord-attachments-uploads-prd.storage.googleapis.com"
 	srv := NewLocalServer("127.0.0.1:0", NewResolver())
 	ready := true
-	srv.TCPBoostReady = func() bool { return ready }
+	srv.SetTCPBoostReady(func() bool { return ready })
 	srv.SetTCPBoost("127.10.44.3", []string{boostHost})
 
 	// TypeA must return 127.10.44.3 with TTL 30.

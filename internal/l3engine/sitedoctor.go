@@ -88,6 +88,25 @@ func isHostInDomainList(host string, domains []string) bool {
 
 // DiagnoseSite performs a 4-stage live network diagnosis (DNS -> TCP SYN -> TLS Handshake -> >36KB HTTP read)
 // through the active Kordon L3/L4 engine to tell the user exactly WHY a site is failing and how to fix it in 1 click.
+func isPublicSiteDiagIP(ip net.IP) bool {
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 ||
+			(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+			(v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
+			(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+			(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+			(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) ||
+			v4[0] >= 240 {
+			return false
+		}
+	}
+	return true
+}
+
 func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, rawInput string) SiteDiagnosis {
 	host := NormalizeHostInput(rawInput)
 	diag := SiteDiagnosis{Host: host}
@@ -119,7 +138,7 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 
 	// Stage 1: DoH DNS Resolution (+ lightweight System DNS comparison for poisoning / NRPT detection)
 	dnsRes, err := resolveSiteDiagFn(ctx, resolver, host, false)
-	if err != nil || len(dnsRes.IPs) == 0 {
+	if err != nil || dnsRes == nil || len(dnsRes.IPs) == 0 {
 		diag.Verdict = "DNS_FAIL"
 		diag.Error = fmt.Sprintf("%v", err)
 		diag.Summary = "Домен не удалось разрезолвить через DoH DNS"
@@ -131,6 +150,14 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 	ip := dohIP.String()
 	diag.ResolvedIP = ip
 	diag.DNSSource = dnsRes.Source
+	if !isPublicSiteDiagIP(dohIP) {
+		diag.Verdict = "DNS_FAIL"
+		diag.Error = "blocked non-public destination IP"
+		diag.Summary = fmt.Sprintf("Домен %s указывает на локальный или служебный IP (%s)", host, ip)
+		diag.Recommendation = "Диагностика выполняется только для публичных сайтов."
+		diag.SuggestedAct = "none"
+		return diag
+	}
 
 	sysCtx, sysCancel := context.WithTimeout(ctx, 1200*time.Millisecond)
 	sysRes, sysErr := resolveSiteDiagFn(sysCtx, resolver, host, true)
@@ -220,13 +247,19 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 	buf := make([]byte, 8192)
 	totalRead := 0
 	var firstLine string
+	var hdrBuf strings.Builder
 	for totalRead < 40*1024 {
 		n, rerr := tlsConn.Read(buf)
 		if n > 0 {
 			if firstLine == "" {
-				chunk := string(buf[:n])
-				if idx := strings.Index(chunk, "\r\n"); idx > 0 {
-					firstLine = chunk[:idx]
+				hdrBuf.Write(buf[:n])
+				s := hdrBuf.String()
+				if idx := strings.IndexAny(s, "\r\n"); idx > 0 {
+					firstLine = strings.TrimSpace(s[:idx])
+					hdrBuf.Reset()
+				} else if hdrBuf.Len() > 1024 {
+					firstLine = strings.TrimSpace(s[:1024])
+					hdrBuf.Reset()
 				}
 			}
 			totalRead += n
@@ -291,5 +324,8 @@ func DiagnoseSite(ctx context.Context, resolver *dns.Resolver, prof Profile, raw
 }
 
 var resolveSiteDiagFn = func(ctx context.Context, resolver *dns.Resolver, host string, useSystemOnly bool) (*dns.ResolveResult, error) {
+	if resolver == nil {
+		return nil, fmt.Errorf("DNS resolver not configured")
+	}
 	return resolver.Resolve(ctx, host, useSystemOnly)
 }

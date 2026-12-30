@@ -54,15 +54,18 @@ type ResolveResult struct {
 // Resolver is a built-in DoH + ECH (Type 65) + IP-rotation resolver.
 // It avoids ISP DNS poisoning by connecting directly to bootstrap DoH IPs.
 type Resolver struct {
-	client             *http.Client
-	upstreams          []dohUpstream
-	robloxUpstreams    []dohUpstream
-	twitchCDNUpstreams []dohUpstream
+	client                *http.Client
+	upstreams             []dohUpstream
+	robloxUpstreams       []dohUpstream
+	twitchCDNUpstreams    []dohUpstream
+	DisableSystemFallback atomic.Bool // set true when local DNS server runs on 127.0.0.1:53 to prevent self-loop
 
 	mu          sync.RWMutex
 	cache       map[string]*ResolveResult
 	badIPs      map[string]time.Time // "host|ip" -> cooldown expiry
 	twitchClean map[string]twitchCleanEntry
+	cbFails     map[string]int
+	cbUntil     map[string]time.Time
 	sysResolver *net.Resolver
 	boundIfIdx  atomic.Uint32
 }
@@ -88,6 +91,8 @@ func NewResolver() *Resolver {
 		cache:              make(map[string]*ResolveResult),
 		badIPs:             make(map[string]time.Time),
 		twitchClean:        make(map[string]twitchCleanEntry),
+		cbFails:            make(map[string]int),
+		cbUntil:            make(map[string]time.Time),
 		sysResolver:        net.DefaultResolver,
 	}
 	transport := &http.Transport{
@@ -101,6 +106,7 @@ func NewResolver() *Resolver {
 		},
 		TLSHandshakeTimeout: 2500 * time.Millisecond,
 		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     60 * time.Second,
 		ForceAttemptHTTP2:   true,
 		TLSClientConfig: &tls.Config{
@@ -109,7 +115,10 @@ func NewResolver() *Resolver {
 	}
 	r.client = &http.Client{
 		Transport: transport,
-		Timeout:   3500 * time.Millisecond,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	return r
 }
@@ -132,7 +141,11 @@ func (r *Resolver) SetBoundIfIndex(ifIdx uint32) {
 	}
 	if prev := r.boundIfIdx.Swap(ifIdx); prev != ifIdx {
 		r.mu.Lock()
+		clear(r.cache)
+		clear(r.badIPs)
 		clear(r.twitchClean)
+		clear(r.cbFails)
+		clear(r.cbUntil)
 		r.mu.Unlock()
 		r.CloseIdleConnections()
 	}
@@ -301,7 +314,7 @@ func (r *Resolver) MarkIPFailed(host string, ip net.IP) {
 	if ip == nil {
 		return
 	}
-	key := strings.ToLower(host) + "|" + ip.String()
+	key := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".") + "|" + ip.String()
 	now := time.Now()
 	r.mu.Lock()
 	if len(r.badIPs) >= maxResolverBadIPs {
@@ -350,10 +363,20 @@ func (r *Resolver) Resolve(ctx context.Context, host string, useSystemOnly bool)
 		return r.orderIPs(host, cached), nil
 	}
 
-	res, err := r.resolveDoH(ctx, host)
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer lookupCancel()
+
+	res, err := r.resolveDoH(lookupCtx, host)
 	if err != nil || res == nil || len(res.IPs) == 0 {
-		// Graceful fallback to system resolver if all DoH upstreams are blocked on ISP
-		sysRes, sysErr := r.resolveSystem(ctx, host)
+		// Prevent recursive self-loop back into 127.0.0.1:53 while LocalServer owns system DNS.
+		if r.DisableSystemFallback.Load() {
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("doh returned no IP addresses for %s", host)
+		}
+		// Graceful fallback to system resolver only when LocalServer is not running.
+		sysRes, sysErr := r.resolveSystem(lookupCtx, host)
 		if sysErr != nil {
 			if err != nil {
 				return nil, fmt.Errorf("doh failed (%v) and system dns failed (%w)", err, sysErr)
@@ -786,9 +809,10 @@ func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []
 
 	metaHost := isMetaDomain(host)
 	twitchCDNHost := isTwitchVideoCDNDomain(host)
+	orderedUpstreams := r.filterCircuitBreakerUpstreams(upstreams)
 	var fallbackRes *ResolveResult
 	var lastErr error
-	for _, up := range upstreams {
+	for _, up := range orderedUpstreams {
 		if ctx.Err() != nil {
 			if lastErr == nil {
 				lastErr = ctx.Err()
@@ -799,9 +823,11 @@ func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []
 		respA, errA := r.doDoHPost(upCtx, up.url, qA)
 		if errA != nil {
 			upCancel()
+			r.recordUpstreamResult(up.url, false)
 			lastErr = errA
 			continue
 		}
+		r.recordUpstreamResult(up.url, true)
 		if len(respA) < 12 {
 			upCancel()
 			lastErr = errors.New("truncated doh response")
@@ -874,7 +900,46 @@ func (r *Resolver) resolveDoHCore(ctx context.Context, host string, upstreams []
 	return nil, lastErr
 }
 
+func (r *Resolver) filterCircuitBreakerUpstreams(in []dohUpstream) []dohUpstream {
+	now := time.Now()
+	healthy := make([]dohUpstream, 0, len(in))
+	r.mu.RLock()
+	for _, u := range in {
+		if exp, ok := r.cbUntil[u.url]; !ok || !now.Before(exp) {
+			healthy = append(healthy, u)
+		}
+	}
+	r.mu.RUnlock()
+	if len(healthy) == 0 {
+		return in
+	}
+	return healthy
+}
+
+func (r *Resolver) recordUpstreamResult(endpoint string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cbFails == nil {
+		r.cbFails = make(map[string]int)
+	}
+	if r.cbUntil == nil {
+		r.cbUntil = make(map[string]time.Time)
+	}
+	if ok {
+		delete(r.cbFails, endpoint)
+		delete(r.cbUntil, endpoint)
+		return
+	}
+	r.cbFails[endpoint]++
+	if r.cbFails[endpoint] >= 3 {
+		r.cbUntil[endpoint] = time.Now().Add(30 * time.Second)
+	}
+}
+
 func (r *Resolver) doDoHPost(ctx context.Context, endpoint string, wireQuery []byte) ([]byte, error) {
+	if r == nil || r.client == nil {
+		return nil, errors.New("nil doh resolver")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wireQuery))
 	if err != nil {
 		return nil, err
@@ -888,7 +953,11 @@ func (r *Resolver) doDoHPost(ctx context.Context, endpoint string, wireQuery []b
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("doh http status %d", resp.StatusCode)
+	}
+	if ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))); ct != "" && !strings.Contains(ct, "application/dns-message") {
+		return nil, fmt.Errorf("unexpected doh content-type %q", ct)
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 16384))
 }
@@ -917,6 +986,7 @@ func encodeDNSQuery(host string, qtype uint16) ([]byte, error) {
 }
 
 func skipDNSName(msg []byte, offset int) (int, error) {
+	total := 0
 	for {
 		if offset >= len(msg) {
 			return 0, errors.New("truncated dns name")
@@ -929,7 +999,40 @@ func skipDNSName(msg []byte, offset int) (int, error) {
 			if offset+2 > len(msg) {
 				return 0, errors.New("truncated dns pointer")
 			}
+			ptr := int(binary.BigEndian.Uint16(msg[offset:offset+2]) & 0x3FFF)
+			if ptr >= len(msg) || ptr >= offset {
+				return 0, errors.New("invalid dns pointer")
+			}
 			return offset + 2, nil
+		}
+		// Reject reserved RFC 1035/6891 label bits (0x40 / 0x80).
+		if l&0xC0 != 0 {
+			return 0, errors.New("invalid dns label type")
+		}
+		total += 1 + l
+		if total > 255 || offset+1+l > len(msg) {
+			return 0, errors.New("invalid dns name length")
+		}
+		offset += 1 + l
+	}
+}
+
+func skipUncompressedDNSName(msg []byte, offset int) (int, error) {
+	total := 0
+	for {
+		if offset >= len(msg) {
+			return 0, errors.New("truncated dns name")
+		}
+		l := int(msg[offset])
+		if l == 0 {
+			return offset + 1, nil
+		}
+		if l&0xC0 != 0 {
+			return 0, errors.New("compressed or reserved label forbidden")
+		}
+		total += 1 + l
+		if total > 255 || offset+1+l > len(msg) {
+			return 0, errors.New("invalid dns name length")
 		}
 		offset += 1 + l
 	}
@@ -1028,9 +1131,9 @@ func decodeHTTPSResponse(msg []byte) ([]net.IP, []byte, error) {
 		if rrType != TypeHTTPS || len(rdata) < 3 {
 			continue
 		}
-		// SvcPriority (2 bytes), skip TargetName (wire-encoded without compression)
+		// SvcPriority (2 bytes), skip TargetName (wire-encoded strictly without compression per RFC 9460 §2.2)
 		rpos := 2
-		rpos, err = skipDNSName(rdata, rpos)
+		rpos, err = skipUncompressedDNSName(rdata, rpos)
 		if err != nil {
 			continue
 		}

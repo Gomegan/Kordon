@@ -33,7 +33,7 @@ func DetectNetworkSignature() NetworkSignature {
 		return NetworkSignature{}
 	}
 	v4 := localAddr.IP.To4()
-	if v4 == nil {
+	if v4 == nil || v4.IsLinkLocalUnicast() || v4.IsLoopback() || v4.IsUnspecified() {
 		return NetworkSignature{}
 	}
 
@@ -109,11 +109,30 @@ func DetectNetworkSignature() NetworkSignature {
 }
 
 // WatchNetworkChanges monitors for Ethernet <-> Wi-Fi <-> Mobile Hotspot switches every 15 seconds
-// (zero process spawns, paused while any game is running) and invokes onChanged when the active network changes.
+// (zero process spawns, paused while any game is running, 2-tick debounce ignoring transient flaps)
+// and dispatches onChanged asynchronously so ctx.Done() is never blocked.
 func WatchNetworkChanges(ctx context.Context, isGameRunning func() string, onChanged func(prev, cur NetworkSignature)) {
 	last := DetectNetworkSignature()
+	var pendingKey string
+	var pendingSig NetworkSignature
+	var pendingTicks int
+	var notifyBusy = make(chan struct{}, 1)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+
+	dispatch := func(prev, cur NetworkSignature) {
+		if onChanged == nil {
+			return
+		}
+		select {
+		case notifyBusy <- struct{}{}:
+			go func() {
+				defer func() { <-notifyBusy }()
+				onChanged(prev, cur)
+			}()
+		default:
+		}
+	}
 
 	for {
 		select {
@@ -125,25 +144,35 @@ func WatchNetworkChanges(ctx context.Context, isGameRunning func() string, onCha
 			}
 			cur := DetectNetworkSignature()
 			if cur.Key == "" {
+				pendingKey = ""
+				pendingTicks = 0
 				continue
 			}
-			if last.Key == "" {
-				log.Printf("[netwatch] сеть поднялась после офлайн-старта: %s", cur.Key)
-				prev := last
-				last = cur
-				if onChanged != nil {
-					onChanged(prev, cur)
-				}
+			if cur.Key == last.Key {
+				pendingKey = ""
+				pendingTicks = 0
 				continue
 			}
-			if cur.Key != last.Key {
-				log.Printf("[netwatch] обнаружена смена сети/провайдера: %s -> %s", last.Key, cur.Key)
-				prev := last
-				last = cur
-				if onChanged != nil {
-					onChanged(prev, cur)
-				}
+			if cur.Key != pendingKey {
+				pendingKey = cur.Key
+				pendingSig = cur
+				pendingTicks = 1
+				continue
 			}
+			pendingTicks++
+			if pendingTicks < 2 {
+				continue
+			}
+			prev := last
+			last = pendingSig
+			pendingKey = ""
+			pendingTicks = 0
+			if prev.Key == "" {
+				log.Printf("[netwatch] сеть поднялась после офлайн-старта: %s", last.Key)
+			} else {
+				log.Printf("[netwatch] обнаружена смена сети/провайдера: %s -> %s", prev.Key, last.Key)
+			}
+			dispatch(prev, last)
 		}
 	}
 }

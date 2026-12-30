@@ -2,10 +2,16 @@ package l3engine
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"sort"
 	"sync"
 	"time"
+
+	"kordon/internal/winsys"
+)
+
+const (
+	maxISPStoreEntries = 64
+	maxISPStoreBytes   = 256 << 10
 )
 
 // ISPProfileEntry stores a winning synthesized strategy subset for a specific network/ISP signature.
@@ -51,7 +57,7 @@ func NewISPProfileStore(path string) *ISPProfileStore {
 		path: path,
 		data: make(map[string]ISPProfileEntry),
 	}
-	if raw, err := os.ReadFile(path); err == nil {
+	if raw, err := winsys.ReadFileBoundedNoReparse(path, maxISPStoreBytes); err == nil {
 		var loaded map[string]ISPProfileEntry
 		if json.Unmarshal(raw, &loaded) == nil && loaded != nil {
 			s.data = loaded
@@ -60,27 +66,65 @@ func NewISPProfileStore(path string) *ISPProfileStore {
 	return s
 }
 
+func (s *ISPProfileStore) saveLocked() error {
+	for len(s.data) > maxISPStoreEntries {
+		type item struct {
+			key string
+			at  time.Time
+		}
+		items := make([]item, 0, len(s.data))
+		for k, v := range s.data {
+			items = append(items, item{key: k, at: v.UpdatedAt})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].at.Before(items[j].at)
+		})
+		for _, it := range items {
+			if len(s.data) <= maxISPStoreEntries {
+				break
+			}
+			delete(s.data, it.key)
+		}
+	}
+	raw, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return err
+	}
+	return winsys.AtomicWriteDurable(s.path, raw, 0o600)
+}
+
 // Lookup returns the cached profile entry for networkKey if present.
 func (s *ISPProfileStore) Lookup(networkKey string) (ISPProfileEntry, bool) {
 	if s == nil || networkKey == "" {
 		return ISPProfileEntry{}, false
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
 	ent, ok := s.data[networkKey]
 	if ok {
 		ent.FallbackStrategies = cloneFallbackMap(ent.FallbackStrategies)
-		if ent.DiscordStrategy == "fake_badsum_disorder" {
-			if nextDC, nextFB, changed := promoteCleanDiscordFallback(ent.DiscordStrategy, ent.FallbackStrategies[ClassDiscord]); changed {
-				ent.DiscordStrategy = nextDC
-				if ent.FallbackStrategies == nil {
-					ent.FallbackStrategies = make(map[ServiceClass][]string)
-				}
-				ent.FallbackStrategies[ClassDiscord] = nextFB
+	}
+	s.mu.RUnlock()
+	if !ok {
+		return ISPProfileEntry{}, false
+	}
+	if ent.DiscordStrategy == "fake_badsum_disorder" {
+		if nextDC, nextFB, changed := promoteCleanDiscordFallback(ent.DiscordStrategy, ent.FallbackStrategies[ClassDiscord]); changed {
+			ent.DiscordStrategy = nextDC
+			if ent.FallbackStrategies == nil {
+				ent.FallbackStrategies = make(map[ServiceClass][]string)
 			}
+			ent.FallbackStrategies[ClassDiscord] = nextFB
+			s.mu.Lock()
+			if cur, exists := s.data[networkKey]; exists && cur.DiscordStrategy == "fake_badsum_disorder" {
+				cur.DiscordStrategy = nextDC
+				cur.FallbackStrategies = cloneFallbackMap(ent.FallbackStrategies)
+				s.data[networkKey] = cur
+				_ = s.saveLocked()
+			}
+			s.mu.Unlock()
 		}
 	}
-	return ent, ok
+	return ent, true
 }
 
 // Save records the winning strategy tuple for networkKey and persists atomically to disk.
@@ -101,39 +145,7 @@ func (s *ISPProfileStore) Save(sig NetworkSignature, p Profile) error {
 		FallbackStrategies: cloneFallbackMap(p.FallbackStrategies),
 		UpdatedAt:          time.Now(),
 	}
-	raw, err := json.MarshalIndent(s.data, "", "  ")
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(s.path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	tmpFile, err := os.CreateTemp(dir, "kordon-isp-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := tmpFile.Write(raw); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return s.saveLocked()
 }
 
 // Count returns how many distinct networks/ISPs are cached.

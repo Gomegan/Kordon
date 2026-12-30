@@ -4,6 +4,12 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
+)
+
+var (
+	cfCIDRsOnce sync.Once
+	cfCIDRsList []*net.IPNet
 )
 
 // RouterExport holds a ready-to-paste zapret2 (nfqws2) configuration for OpenWrt / Keenetic (Entware)
@@ -13,17 +19,29 @@ type RouterExport struct {
 	Config  string `json:"config"`
 }
 
+// posixShellSingleQuote escapes s for safe embedding inside POSIX single-quoted shell arguments.
+func posixShellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // IsCloudflareIP reports whether ip falls within official Cloudflare IPv4 or IPv6 CIDR ranges.
 func IsCloudflareIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	for _, line := range strings.Split(cloudflareIPSet, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	cfCIDRsOnce.Do(func() {
+		for _, line := range strings.Split(cloudflareIPSet, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			if _, cidr, err := net.ParseCIDR(line); err == nil && cidr != nil {
+				cfCIDRsList = append(cfCIDRsList, cidr)
+			}
 		}
-		if _, cidr, err := net.ParseCIDR(line); err == nil && cidr.Contains(ip) {
+	})
+	for _, cidr := range cfCIDRsList {
+		if cidr.Contains(ip) {
 			return true
 		}
 	}
@@ -130,7 +148,7 @@ func BuildRouterExport(p Profile) RouterExport {
 
 	// 4. QUIC -> TCP instant fallback for Instagram / X / Discord / AI (and Roblox when Games bypass is active)
 	b.WriteString("# 4. Отключение медленного QUIC (принудительный быстрый TCP)\n")
-	quicDoms := "instagram.com,cdninstagram.com,fbcdn.net,facebook.com,x.com,twitter.com,discord.com"
+	quicDoms := "instagram.com,cdninstagram.com,fbcdn.net,facebook.com,x.com,twitter.com,discord.com,googlevideo.com"
 	if p.GamesStrategy != "direct_none" {
 		quicDoms += ",roblox.com,rbxcdn.com"
 	}
@@ -143,6 +161,16 @@ func BuildRouterExport(p Profile) RouterExport {
 	b.WriteString("--filter-tcp=80,443,2053,2083,2087,2096,8443 --hostlist-domains=x.com,twitter.com,cloudflare.com,cdnjs.cloudflare.com\n")
 	writeRouterSpecArgs(&b, cfSpec.PreArgs, cfSpec.HTTPArgs, cfSpec.TLSArgs)
 	b.WriteString("--new\n")
+
+	// 5a. Spotify covers CDN (Akamai-safe chain) when Spotify unlock is enabled.
+	if p.SpotifyUnlockEnabled() {
+		spChain := buildSpotifyCoversChain(p)
+		spSpec := FindStrategy(spChain[0])
+		b.WriteString("# 5a. Spotify обложки CDN (строго Akamai-безопасная стратегия)\n")
+		b.WriteString("--filter-tcp=443,8443 --hostlist-domains=i.scdn.co\n")
+		writeRouterSpecArgs(&b, spSpec.PreArgs, nil, spSpec.TLSArgs)
+		b.WriteString("--new\n")
+	}
 
 	// 5b. Roblox CDN (Akamai-safe guard) & Games Signaling when Games bypass is active
 	if p.GamesStrategy != "direct_none" {

@@ -2,6 +2,8 @@ package l3engine
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -26,6 +28,20 @@ func matchNRPTNamespace(host, ns string) bool {
 	return h == n
 }
 
+func isNRPTLoopbackServer(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	s = strings.TrimPrefix(strings.TrimSuffix(s, "]"), "[")
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.String() == "127.0.0.1" || addr.String() == "::1"
+}
+
 func parseNRPTServersIsExternal(servers string) bool {
 	fields := strings.FieldsFunc(servers, func(r rune) bool {
 		return r == ';' || r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
@@ -35,7 +51,7 @@ func parseNRPTServersIsExternal(servers string) bool {
 		if s == "" {
 			continue
 		}
-		if s != "127.0.0.1" && s != "::1" {
+		if !isNRPTLoopbackServer(s) {
 			return true
 		}
 	}

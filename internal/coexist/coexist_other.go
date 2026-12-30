@@ -2,9 +2,16 @@
 
 package coexist
 
-import "os"
+import (
+	"os"
+
+	"kordon/internal/winsys"
+)
 
 func isReparsePoint(path string) bool {
+	if err := winsys.CheckNoReparseComponents(path); err != nil {
+		return true
+	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return false
@@ -13,15 +20,11 @@ func isReparsePoint(path string) bool {
 }
 
 func atomicWriteFile(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return winsys.AtomicWriteDurable(path, data, 0o600)
+}
+
+func readFileBoundedNoReparse(path string, maxBytes int64) ([]byte, error) {
+	return winsys.ReadFileBoundedNoReparse(path, maxBytes)
 }
 
 func verifyAmbiProcess(pid uint32, updatedAt int64) bool {

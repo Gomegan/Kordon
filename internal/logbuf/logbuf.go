@@ -3,7 +3,30 @@ package logbuf
 import (
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
+
+const maxLineBytes = 4096
+
+func truncateLineUTF8(line string, limit int) string {
+	if len(line) <= limit {
+		return line
+	}
+	const ellipsis = "..."
+	if limit <= len(ellipsis) {
+		cut := limit
+		for cut > 0 && !utf8.RuneStart(line[cut]) {
+			cut--
+		}
+		return line[:cut]
+	}
+	// Reserve room for "..." and walk back to a valid UTF-8 rune boundary.
+	cut := limit - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(line[cut]) {
+		cut--
+	}
+	return line[:cut] + ellipsis
+}
 
 // Ring captures the last N log lines in memory for live display in the Web UI
 // (especially useful when Kordon runs silently in the Windows system tray without a console).
@@ -26,6 +49,7 @@ func New(maxLines int) *Ring {
 
 func (r *Ring) Write(p []byte) (int, error) {
 	text := strings.ReplaceAll(string(p), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
 	parts := strings.Split(strings.TrimRight(text, "\n"), "\n")
 
 	r.mu.Lock()
@@ -33,6 +57,7 @@ func (r *Ring) Write(p []byte) (int, error) {
 		if line == "" {
 			continue
 		}
+		line = truncateLineUTF8(line, maxLineBytes)
 		if len(r.lines) >= r.max {
 			copy(r.lines, r.lines[1:])
 			r.lines[len(r.lines)-1] = line

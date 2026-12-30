@@ -12,4 +12,4 @@ func elevateCurrentProcess() {}
 
 func ensureTCPTimestamps() {}
 
-func UnloadWinDivertDriver() {}
+func UnloadWinDivertDriver() error { return nil }

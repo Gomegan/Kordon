@@ -408,6 +408,12 @@ func TestTier1GameStatelessHandshakeDetectionAndFilters(t *testing.T) {
 	if proto, _ := DetectGameStatelessHandshake(buildPkt(15000, dtlsReq), "game.exe"); proto != ProtoDTLS {
 		t.Fatalf("expected ProtoDTLS for cookie_len==0 ClientHello, got %v", proto)
 	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(3478, dtlsReq), "Minecraft.Windows.exe"); proto != ProtoDTLS {
+		t.Fatalf("expected ProtoDTLS for Bedrock NetherNet/WebRTC ClientHello on :3478, got %v", proto)
+	}
+	if proto, _ := DetectGameStatelessHandshake(buildPkt(3478, dtlsReq), "chrome.exe"); proto != ProtoNone {
+		t.Fatalf("expected chrome.exe excluded from DTLS on :3478, got %v", proto)
+	}
 	dtlsWithCookie := append([]byte(nil), dtlsReq...)
 	dtlsWithCookie[60] = 0x08
 	if proto, _ := DetectGameStatelessHandshake(buildPkt(15000, dtlsWithCookie), "game.exe"); proto != ProtoNone {
@@ -923,6 +929,170 @@ func TestBuildFiltersWithBoundIfIndexCompile(t *testing.T) {
 		}
 		if err := CompileFilter(dllPath, inFilter); err != nil {
 			t.Fatalf("WinDivert rejected inbound ifIdx filter %q: %v", inFilter, err)
+		}
+	}
+}
+
+func TestNormalizeFragmentedRakNetOCR1(t *testing.T) {
+	buildFrag := func(ipTotal, origUDPLen int, fragField uint16, ipID uint16, payloadPrefix []byte) []byte {
+		pkt := make([]byte, ipTotal)
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(ipTotal))
+		binary.BigEndian.PutUint16(pkt[4:6], ipID)
+		binary.BigEndian.PutUint16(pkt[6:8], fragField)
+		pkt[8] = 128
+		pkt[9] = 17
+		copy(pkt[12:16], net.IPv4(192, 168, 0, 100).To4())
+		copy(pkt[16:20], net.IPv4(40, 223, 15, 108).To4())
+		binary.BigEndian.PutUint16(pkt[20:22], 56642)
+		binary.BigEndian.PutUint16(pkt[22:24], 3478)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(origUDPLen))
+		copy(pkt[28:], payloadPrefix)
+		binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
+		return pkt
+	}
+
+	ocrPrefix := make([]byte, 18)
+	ocrPrefix[0] = 0x05
+	copy(ocrPrefix[1:17], rakNetMagic)
+	ocrPrefix[17] = 11
+
+	// Fragment 1 of a 1492B UDP payload (ipTotal=1500, MF=1, offset=0, origUDPLen=1500)
+	frag1 := buildFrag(1500, 1500, 0x2000, 0x1234, ocrPrefix)
+	if _, _, _, _, _, ok := ParseIPv4UDP(frag1); ok {
+		t.Fatalf("ParseIPv4UDP must remain strict and reject fragmented IPv4 packets")
+	}
+	norm, ok := NormalizeFragmentedRakNetOCR1(frag1, 0x5555)
+	if !ok {
+		t.Fatalf("expected NormalizeFragmentedRakNetOCR1 to accept valid RakNet OCR1 first fragment")
+	}
+	if len(norm) != 1492 {
+		t.Fatalf("expected normalized len=1492 (20+8+1464), got %d", len(norm))
+	}
+	if fragOff := binary.BigEndian.Uint16(norm[6:8]); fragOff != 0 {
+		t.Fatalf("expected fragOff=0, got 0x%04x", fragOff)
+	}
+	if gotID := binary.BigEndian.Uint16(norm[4:6]); gotID != 0x5555 {
+		t.Fatalf("expected ipID=0x5555, got 0x%04x", gotID)
+	}
+	srcIP, dstIP, srcPort, dstPort, _, parsedOK := ParseIPv4UDP(norm)
+	if !parsedOK {
+		t.Fatalf("normalized packet failed ParseIPv4UDP")
+	}
+	if !srcIP.Equal(net.IPv4(192, 168, 0, 100)) || !dstIP.Equal(net.IPv4(40, 223, 15, 108)) || srcPort != 56642 || dstPort != 3478 {
+		t.Fatalf("normalized 5-tuple mismatch: %s:%d -> %s:%d", srcIP, srcPort, dstIP, dstPort)
+	}
+	if proto, payload := DetectGameStatelessHandshake(norm, "Minecraft.Windows.exe"); proto != ProtoRakNet || len(payload) != 1464 {
+		t.Fatalf("expected ProtoRakNet with 1464B payload, got proto=%v len=%d", proto, len(payload))
+	}
+
+	// Verify pure-Go IPv4 & UDP checksums match WinDivertHelperCalcChecksums when DLL is present.
+	origIPCS := binary.BigEndian.Uint16(norm[10:12])
+	origUDPCS := binary.BigEndian.Uint16(norm[26:28])
+	if wantIPCS := ipv4Checksum(withZeroedField(norm[:20], 10)); origIPCS != wantIPCS {
+		t.Fatalf("IPv4 checksum mismatch: got 0x%04x want 0x%04x", origIPCS, wantIPCS)
+	}
+	if wantUDPCS := udpChecksum(norm[12:16], norm[16:20], withZeroedField(norm[20:], 6)); origUDPCS != wantUDPCS {
+		t.Fatalf("UDP checksum mismatch: got 0x%04x want 0x%04x", origUDPCS, wantUDPCS)
+	}
+	dllPath := `..\..\engine\bin\WinDivert.dll`
+	if _, err := os.Stat(dllPath); err == nil {
+		wdCopy := append([]byte(nil), norm...)
+		if err := CalcChecksumsWithDLL(dllPath, wdCopy); err != nil {
+			t.Fatalf("CalcChecksumsWithDLL failed: %v", err)
+		}
+		if !bytes.Equal(wdCopy, norm) {
+			t.Fatalf("normalized checksums differ from WinDivertHelperCalcChecksums: ip=0x%04x/0x%04x udp=0x%04x/0x%04x",
+				origIPCS, binary.BigEndian.Uint16(wdCopy[10:12]),
+				origUDPCS, binary.BigEndian.Uint16(wdCopy[26:28]))
+		}
+	}
+
+	// Smaller-MTU Fragment 1 (ipTotal=1400, availPayload=1372 < 1464)
+	smallFrag := buildFrag(1400, 1500, 0x2000, 0x1235, ocrPrefix)
+	smallNorm, ok := NormalizeFragmentedRakNetOCR1(smallFrag, 0x5556)
+	if !ok || len(smallNorm) != 1400 {
+		t.Fatalf("expected small normalized len=1400, got ok=%v len=%d", ok, len(smallNorm))
+	}
+	if _, _, _, _, _, parsedOK := ParseIPv4UDP(smallNorm); !parsedOK {
+		t.Fatalf("small normalized packet failed ParseIPv4UDP")
+	}
+
+	// Negative cases: Fragment 2, middle fragment, unfragmented 0x05, non-RakNet payload, truncated fragment
+	badMagic := append([]byte(nil), ocrPrefix...)
+	badMagic[0] = 0x84
+	cases := []struct {
+		name string
+		pkt  []byte
+	}{
+		{"frag2", buildFrag(64, 1500, 185, 0x1234, ocrPrefix)},
+		{"middle_frag", buildFrag(1500, 1500, 0x2000|185, 0x1234, ocrPrefix)},
+		{"unfragmented", buildFrag(1500, 1480, 0x0000, 0x1234, ocrPrefix)},
+		{"non_raknet", buildFrag(1500, 1500, 0x2000, 0x1234, badMagic)},
+		{"truncated", buildFrag(45, 1500, 0x2000, 0x1234, ocrPrefix[:17])},
+	}
+	for _, tc := range cases {
+		if _, ok := NormalizeFragmentedRakNetOCR1(tc.pkt, 0x5557); ok {
+			t.Errorf("case %s: expected ok=false, got ok=true", tc.name)
+		}
+	}
+}
+
+func withZeroedField(buf []byte, off int) []byte {
+	cp := append([]byte(nil), buf...)
+	cp[off], cp[off+1] = 0, 0
+	return cp
+}
+
+func TestIsRakNetUnconnectedPing(t *testing.T) {
+	buildPkt := func(fragField uint16, payload []byte) []byte {
+		pkt := make([]byte, 20+8+len(payload))
+		pkt[0] = 0x45
+		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
+		binary.BigEndian.PutUint16(pkt[6:8], fragField)
+		pkt[8] = 128
+		pkt[9] = 17
+		copy(pkt[12:16], net.IPv4(192, 168, 0, 100).To4())
+		copy(pkt[16:20], net.IPv4(40, 223, 15, 108).To4())
+		binary.BigEndian.PutUint16(pkt[20:22], 56642)
+		binary.BigEndian.PutUint16(pkt[22:24], 3478)
+		binary.BigEndian.PutUint16(pkt[24:26], uint16(8+len(payload)))
+		copy(pkt[28:], payload)
+		return pkt
+	}
+
+	ping01 := BuildRakNetUnconnectedPing(1, 0)
+	if !IsRakNetUnconnectedPing(buildPkt(0, ping01)) {
+		t.Fatalf("expected RakNet 0x01 ping recognized")
+	}
+	ping02 := append([]byte(nil), ping01...)
+	ping02[0] = 0x02
+	if !IsRakNetUnconnectedPing(buildPkt(0, ping02)) {
+		t.Fatalf("expected RakNet 0x02 ping recognized")
+	}
+
+	ocr1 := make([]byte, 33)
+	ocr1[0] = 0x05
+	copy(ocr1[1:17], rakNetMagic)
+	pong := make([]byte, 33)
+	pong[0] = 0x1C
+	copy(pong[17:33], rakNetMagic)
+	wrongMagic := append([]byte(nil), ping01...)
+	wrongMagic[12] ^= 0xFF
+
+	cases := []struct {
+		name string
+		pkt  []byte
+	}{
+		{"ocr1", buildPkt(0, ocr1)},
+		{"pong", buildPkt(0, pong)},
+		{"wrong_magic", buildPkt(0, wrongMagic)},
+		{"truncated", buildPkt(0, ping01[:24])},
+		{"fragmented", buildPkt(0x2000, ping01)},
+	}
+	for _, tc := range cases {
+		if IsRakNetUnconnectedPing(tc.pkt) {
+			t.Errorf("case %s: expected false, got true", tc.name)
 		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,7 +45,57 @@ func (m desyncMode) String() string {
 	}
 }
 
-const maxCachedHostModes = 1024
+const (
+	maxCachedHostModes    = 1024
+	maxProxyConns         = 256
+	proxyIdleReadTimeout  = 5 * time.Minute
+	proxyHalfCloseTimeout = 30 * time.Second
+)
+
+var allowedConnectPorts = map[string]bool{
+	"80":   true,
+	"443":  true,
+	"2053": true,
+	"2083": true,
+	"2087": true,
+	"2096": true,
+	"5222": true,
+	"5223": true,
+	"8080": true,
+	"8443": true,
+}
+
+func isPublicUnicastIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 ||
+			(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+			(v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
+			(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+			(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+			(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) ||
+			v4[0] >= 240 {
+			return false
+		}
+	}
+	return true
+}
+
+func isHopByHopHeader(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"proxy-connection", "te", "trailer", "transfer-encoding", "upgrade":
+		return true
+	default:
+		return false
+	}
+}
 
 // Proxy implements a pure user-space HTTP/HTTPS CONNECT proxy with ByeDPI-grade techniques:
 // TLS record fragmentation (RFC 5246/8446), Winsock MSG_OOB (TCP Urgent byte), TCP segmentation,
@@ -59,6 +110,8 @@ type Proxy struct {
 	excludeCIDRs []*net.IPNet
 	hostModes    map[string]desyncMode
 	dialFunc     func(ctx context.Context, network, addr string) (net.Conn, error) // test hook
+	allowPrivate bool                                                              // test-only override for loopback httptest fixtures
+	sem          chan struct{}
 	activeConns  atomic.Int64
 	handledConns atomic.Uint64
 	cancel       context.CancelFunc
@@ -78,6 +131,7 @@ func NewProxy() *Proxy {
 	return &Proxy{
 		excludeSet: make(map[string]struct{}),
 		hostModes:  make(map[string]desyncMode, 64),
+		sem:        make(chan struct{}, maxProxyConns),
 	}
 }
 
@@ -222,16 +276,34 @@ func (p *Proxy) acceptLoop(ctx context.Context, ln net.Listener) {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
 			continue
 		}
-		p.wg.Add(1)
-		go func(c net.Conn) {
-			defer p.wg.Done()
-			p.activeConns.Add(1)
-			p.handledConns.Add(1)
-			defer p.activeConns.Add(-1)
-			p.handleClient(ctx, c)
-		}(conn)
+		if p.sem == nil {
+			p.sem = make(chan struct{}, maxProxyConns)
+		}
+		select {
+		case p.sem <- struct{}{}:
+			p.wg.Add(1)
+			go func(c net.Conn) {
+				defer func() {
+					<-p.sem
+					p.wg.Done()
+				}()
+				p.activeConns.Add(1)
+				p.handledConns.Add(1)
+				defer p.activeConns.Add(-1)
+				p.handleClient(ctx, c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -292,12 +364,57 @@ func (p *Proxy) setHostMode(host string, m desyncMode) {
 	p.hostModes[h] = m
 }
 
+func (p *Proxy) resolveAndValidatePublicTarget(ctx context.Context, target string) (string, error) {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil {
+		return "", err
+	}
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".lan") || strings.HasSuffix(h, ".internal") {
+		return "", fmt.Errorf("blocked local destination %q", host)
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if !isPublicUnicastIP(ip) {
+			return "", fmt.Errorf("blocked non-public IP %s", ip)
+		}
+		return net.JoinHostPort(ip.String(), port), nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, h)
+	if err != nil || len(addrs) == 0 {
+		if err == nil {
+			err = errors.New("no addresses")
+		}
+		return "", err
+	}
+	var chosen net.IP
+	for _, a := range addrs {
+		if !isPublicUnicastIP(a.IP) {
+			return "", fmt.Errorf("blocked resolved non-public IP %s for %s", a.IP, h)
+		}
+		if chosen == nil && a.IP.To4() != nil {
+			chosen = a.IP.To4()
+		}
+	}
+	if chosen == nil {
+		chosen = addrs[0].IP
+	}
+	return net.JoinHostPort(chosen.String(), port), nil
+}
+
 func (p *Proxy) dialUpstream(ctx context.Context, target string) (net.Conn, error) {
 	p.mu.Lock()
 	fn := p.dialFunc
+	allowPriv := p.allowPrivate
 	p.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, "tcp", target)
+	}
+	if !allowPriv {
+		safeTarget, err := p.resolveAndValidatePublicTarget(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		target = safeTarget
 	}
 	return (&net.Dialer{Timeout: 6 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, "tcp", target)
 }
@@ -308,6 +425,24 @@ func (p *Proxy) handleConnect(ctx context.Context, client net.Conn, br *bufio.Re
 		host = target
 		port = "443"
 		target = net.JoinHostPort(host, port)
+	}
+	p.mu.Lock()
+	hasDialHook := p.dialFunc != nil
+	allowPriv := p.allowPrivate
+	p.mu.Unlock()
+	if !hasDialHook && !allowPriv {
+		if !allowedConnectPorts[port] {
+			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		checkCtx, checkCancel := context.WithTimeout(ctx, 5*time.Second)
+		safeTarget, verr := p.resolveAndValidatePublicTarget(checkCtx, target)
+		checkCancel()
+		if verr != nil {
+			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
+		target = safeTarget
 	}
 
 	// Excluded hosts (RU, LAN, Steam/Epic CDNs) pass through directly without ClientHello buffering.
@@ -444,11 +579,16 @@ func (p *Proxy) handlePlainHTTP(ctx context.Context, client net.Conn, br *bufio.
 		port = "80"
 		host = net.JoinHostPort(hOnly, port)
 	}
+	_ = port
 
 	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	up, err := (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext(dialCtx, "tcp", host)
+	up, err := p.dialUpstream(dialCtx, host)
 	cancel()
 	if err != nil {
+		if strings.Contains(err.Error(), "blocked ") {
+			_, _ = io.WriteString(client, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
 		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
@@ -462,7 +602,15 @@ func (p *Proxy) handlePlainHTTP(ctx context.Context, client net.Conn, br *bufio.
 		_ = tc.SetNoDelay(true)
 	}
 
-	// Rebuild origin-form HTTP/1.1 request line & headers
+	// Rebuild origin-form HTTP/1.1 request line & headers, stripping RFC 9110 hop-by-hop headers.
+	dynamicHop := make(map[string]bool)
+	for _, connVal := range req.Header.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+				dynamicHop[t] = true
+			}
+		}
+	}
 	reqPath := req.URL.RequestURI()
 	if reqPath == "" {
 		reqPath = "/"
@@ -472,16 +620,21 @@ func (p *Proxy) handlePlainHTTP(ctx context.Context, client net.Conn, br *bufio.
 	fmt.Fprintf(&hdr, "Host: %s\r\n", req.Host)
 	for k, vals := range req.Header {
 		kl := strings.ToLower(k)
-		if kl == "proxy-connection" || kl == "proxy-authorization" || kl == "host" {
+		if kl == "host" || isHopByHopHeader(kl) || dynamicHop[kl] {
 			continue
 		}
 		for _, v := range vals {
 			fmt.Fprintf(&hdr, "%s: %s\r\n", k, v)
 		}
 	}
+	isChunked := len(req.TransferEncoding) > 0 && strings.EqualFold(req.TransferEncoding[0], "chunked")
+	if isChunked {
+		hdr.WriteString("Transfer-Encoding: chunked\r\n")
+	}
 	hdr.WriteString("Connection: close\r\n\r\n")
 	rawHdr := []byte(hdr.String())
 
+	_ = up.SetWriteDeadline(time.Now().Add(proxyIdleReadTimeout))
 	if !p.isExcludedHost(hOnly) && len(rawHdr) > 24 {
 		// Split right inside the Host header value to confuse stateless HTTP DPI
 		splitPos := strings.Index(hdr.String(), "Host: ")
@@ -504,12 +657,45 @@ func (p *Proxy) handlePlainHTTP(ctx context.Context, client net.Conn, br *bufio.
 	}
 
 	if req.Body != nil {
-		_, _ = io.Copy(up, req.Body)
+		if isChunked {
+			cw := httputil.NewChunkedWriter(&deadlineWriter{conn: up})
+			buf := make([]byte, 32*1024)
+			for {
+				_ = client.SetReadDeadline(time.Now().Add(proxyIdleReadTimeout))
+				n, rerr := req.Body.Read(buf)
+				if n > 0 {
+					if _, werr := cw.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if rerr != nil {
+					break
+				}
+			}
+			if err := cw.Close(); err != nil {
+				return
+			}
+			_ = up.SetWriteDeadline(time.Now().Add(proxyIdleReadTimeout))
+			if _, err := io.WriteString(up, "\r\n"); err != nil {
+				return
+			}
+		} else {
+			copyWithIdleDeadline(up, client, req.Body)
+		}
 	}
 	if tc, ok := up.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
 	}
-	_, _ = io.Copy(client, up)
+	copyWithIdleDeadline(client, up, up)
+}
+
+type deadlineWriter struct {
+	conn net.Conn
+}
+
+func (w *deadlineWriter) Write(p []byte) (int, error) {
+	_ = w.conn.SetWriteDeadline(time.Now().Add(proxyIdleReadTimeout))
+	return w.conn.Write(p)
 }
 
 func readInitialTLSRecord(client net.Conn, br *bufio.Reader) ([]byte, error) {
@@ -728,17 +914,34 @@ func writeSegmented(up net.Conn, chunks [][]byte) error {
 	return nil
 }
 
+func copyWithIdleDeadline(dst, src net.Conn, reader io.Reader) {
+	buf := make([]byte, 32*1024)
+	for {
+		_ = src.SetReadDeadline(time.Now().Add(proxyIdleReadTimeout))
+		n, rerr := reader.Read(buf)
+		if n > 0 {
+			_ = dst.SetWriteDeadline(time.Now().Add(proxyIdleReadTimeout))
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
 func relayBidirectional(ctx context.Context, client net.Conn, clientReader io.Reader, up net.Conn) {
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(up, clientReader)
+		copyWithIdleDeadline(up, client, clientReader)
 		if tc, ok := up.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, up)
+		copyWithIdleDeadline(client, up, up)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -747,10 +950,14 @@ func relayBidirectional(ctx context.Context, client net.Conn, clientReader io.Re
 	select {
 	case <-ctx.Done():
 	case <-done:
+		timer := time.NewTimer(proxyHalfCloseTimeout)
+		defer timer.Stop()
 		select {
 		case <-ctx.Done():
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-timer.C:
+			_ = client.Close()
+			_ = up.Close()
 		}
 	}
 }

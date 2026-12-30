@@ -98,6 +98,9 @@ func parseClientHandshake(handshake []byte, secret16 []byte) (*parsedHandshake, 
 	if dc == 0 {
 		dc = 2
 	}
+	if dc != 203 && (dc < 1 || dc > 5) {
+		return nil, false
+	}
 
 	var tagBytes [4]byte
 	copy(tagBytes[:], decrypted[protoTagPos:protoTagPos+4])
@@ -236,6 +239,11 @@ func newMsgSplitter(proto uint32) *msgSplitter {
 	return &msgSplitter{proto: proto}
 }
 
+const (
+	maxSplitBufBytes    = 4 << 20   // 4 MiB safety cap per direction
+	shrinkSplitBufBytes = 128 << 10 // release oversized backing arrays once drained
+)
+
 func (s *msgSplitter) split(cipherChunk, plainChunk []byte) [][]byte {
 	if len(cipherChunk) == 0 {
 		return nil
@@ -243,6 +251,18 @@ func (s *msgSplitter) split(cipherChunk, plainChunk []byte) [][]byte {
 	if s.disabled {
 		cp := append([]byte(nil), cipherChunk...)
 		return [][]byte{cp}
+	}
+	if uint64(len(s.cipherBuf))+uint64(len(cipherChunk)) > maxSplitBufBytes ||
+		uint64(len(s.plainBuf))+uint64(len(plainChunk)) > maxSplitBufBytes {
+		var out [][]byte
+		if len(s.cipherBuf) > 0 {
+			out = append(out, append([]byte(nil), s.cipherBuf...))
+		}
+		out = append(out, append([]byte(nil), cipherChunk...))
+		s.cipherBuf = nil
+		s.plainBuf = nil
+		s.disabled = true
+		return out
 	}
 	s.cipherBuf = append(s.cipherBuf, cipherChunk...)
 	s.plainBuf = append(s.plainBuf, plainChunk...)
@@ -255,7 +275,7 @@ func (s *msgSplitter) split(cipherChunk, plainChunk []byte) [][]byte {
 		if !ready {
 			break
 		}
-		if pktLen <= 0 {
+		if pktLen <= 0 || uint64(pktLen) > maxSplitBufBytes {
 			cp := append([]byte(nil), s.cipherBuf[off:]...)
 			parts = append(parts, cp)
 			off = total
@@ -267,8 +287,19 @@ func (s *msgSplitter) split(cipherChunk, plainChunk []byte) [][]byte {
 		off += pktLen
 	}
 	if off > 0 {
-		s.cipherBuf = append(s.cipherBuf[:0], s.cipherBuf[off:]...)
-		s.plainBuf = append(s.plainBuf[:0], s.plainBuf[off:]...)
+		rem := total - off
+		if rem == 0 {
+			if cap(s.cipherBuf) > shrinkSplitBufBytes {
+				s.cipherBuf = nil
+				s.plainBuf = nil
+			} else {
+				s.cipherBuf = s.cipherBuf[:0]
+				s.plainBuf = s.plainBuf[:0]
+			}
+		} else {
+			s.cipherBuf = append(s.cipherBuf[:0], s.cipherBuf[off:]...)
+			s.plainBuf = append(s.plainBuf[:0], s.plainBuf[off:]...)
+		}
 	}
 	return parts
 }
@@ -290,22 +321,23 @@ func (s *msgSplitter) nextPacketLen(off, avail int) (int, bool) {
 	switch s.proto {
 	case protoTagAbridged:
 		first := s.plainBuf[off]
-		var payloadLen, hdrLen int
+		var payloadLen uint64
+		var hdrLen uint64
 		if first == 0x7F || first == 0xFF {
 			if avail < 4 {
 				return 0, false
 			}
-			words := int(s.plainBuf[off+1]) | int(s.plainBuf[off+2])<<8 | int(s.plainBuf[off+3])<<16
+			words := uint64(s.plainBuf[off+1]) | uint64(s.plainBuf[off+2])<<8 | uint64(s.plainBuf[off+3])<<16
 			payloadLen = words * 4
 			hdrLen = 4
 		} else {
-			payloadLen = int(first&0x7F) * 4
+			payloadLen = uint64(first&0x7F) * 4
 			hdrLen = 1
 		}
-		if payloadLen <= 0 {
+		if payloadLen == 0 || hdrLen+payloadLen > maxSplitBufBytes {
 			return 0, true
 		}
-		pktLen := hdrLen + payloadLen
+		pktLen := int(hdrLen + payloadLen)
 		if avail < pktLen {
 			return 0, false
 		}
@@ -314,11 +346,11 @@ func (s *msgSplitter) nextPacketLen(off, avail int) (int, bool) {
 		if avail < 4 {
 			return 0, false
 		}
-		payloadLen := int(binary.LittleEndian.Uint32(s.plainBuf[off:off+4]) & 0x7FFFFFFF)
-		if payloadLen <= 0 {
+		payloadLen := uint64(binary.LittleEndian.Uint32(s.plainBuf[off:off+4]) & 0x7FFFFFFF)
+		if payloadLen == 0 || 4+payloadLen > maxSplitBufBytes {
 			return 0, true
 		}
-		pktLen := 4 + payloadLen
+		pktLen := int(4 + payloadLen)
 		if avail < pktLen {
 			return 0, false
 		}

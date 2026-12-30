@@ -28,6 +28,7 @@ local function allow_reset(desync)
 end
 
 function wssize_first_retry(ctx, desync)
+    if not desync or not desync.dis or not desync.track then return end
     local dis, track = desync.dis, desync.track
     local tcp = dis.tcp
 
@@ -64,10 +65,18 @@ function wssize_first_retry(ctx, desync)
         return
     end
 
-    if state.reset_sent and os.time() - state.reset_sent_at >= 2 then
-        state.failed = true
-        instance_cutoff(ctx)
-        return
+    if state.reset_sent then
+        local now = os.time()
+        local dt = now - (state.reset_sent_at or now)
+        if dt < 0 then
+            state.reset_sent_at = now
+            dt = 0
+        end
+        if dt >= 2 then
+            state.failed = true
+            instance_cutoff(ctx)
+            return
+        end
     end
 
     if not state.reset_sent then

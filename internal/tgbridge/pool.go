@@ -37,9 +37,10 @@ func newWSPool() *wsPool {
 
 // Pop returns a live pre-warmed WebSocket for dc if available, evicting any stale entries.
 func (p *wsPool) Pop(dc int) (*wsConn, string, bool) {
+	var stale []*wsConn
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil, "", false
 	}
 	now := time.Now()
@@ -49,19 +50,28 @@ func (p *wsPool) Pop(dc int) (*wsConn, string, bool) {
 		bucket = bucket[1:]
 		if item.ws == nil || item.ws.IsClosed() || now.Sub(item.createdAt) >= wsPoolMaxAge {
 			if item.ws != nil {
-				_ = item.ws.Close()
+				stale = append(stale, item.ws)
 			}
 			continue
 		}
 		p.idle[dc] = bucket
+		p.mu.Unlock()
+		for _, ws := range stale {
+			_ = ws.Close()
+		}
 		return item.ws, item.route, true
 	}
 	p.idle[dc] = nil
+	p.mu.Unlock()
+	for _, ws := range stale {
+		_ = ws.Close()
+	}
 	return nil, "", false
 }
 
 // ScheduleRefill asynchronously tops up dc's idle bucket up to wsPoolTargetPerDC.
 func (p *wsPool) ScheduleRefill(ctx context.Context, dc int, dialFn func(context.Context) (*wsConn, string, error)) {
+	var stale []*wsConn
 	p.mu.Lock()
 	if p.closed || p.refilling[dc] {
 		p.mu.Unlock()
@@ -74,18 +84,24 @@ func (p *wsPool) ScheduleRefill(ctx context.Context, dc int, dialFn func(context
 		if item.ws != nil && !item.ws.IsClosed() && now.Sub(item.createdAt) < wsPoolMaxAge {
 			alive = append(alive, item)
 		} else if item.ws != nil {
-			_ = item.ws.Close()
+			stale = append(stale, item.ws)
 		}
 	}
 	p.idle[dc] = alive
 	need := wsPoolTargetPerDC - len(alive)
 	if need <= 0 {
 		p.mu.Unlock()
+		for _, ws := range stale {
+			_ = ws.Close()
+		}
 		return
 	}
 	p.refilling[dc] = true
 	p.wg.Add(1)
 	p.mu.Unlock()
+	for _, ws := range stale {
+		_ = ws.Close()
+	}
 
 	go func() {
 		defer p.wg.Done()

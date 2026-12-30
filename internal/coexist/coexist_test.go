@@ -181,3 +181,32 @@ func TestReadLiveAmbiMarkerIfPresent(t *testing.T) {
 	t.Logf("Verified live Ambi marker: mode=%s proxy_port=%d runner_pid=%d server_ips=%d endpoints=%d",
 		st.Mode, st.ProxyPort, st.RunnerPID, len(st.ServerIPs), len(st.ServerEndpoints))
 }
+
+func TestStateFingerprintTracksPortCIDRAndEndpoints(t *testing.T) {
+	cidr1 := "172.19.10.1/30"
+	cidr2 := "172.19.10.5/30"
+	base := &AmbiState{
+		Mode:            "proxy_only",
+		ProxyPort:       17808,
+		TunIPv4CIDR:     &cidr1,
+		ServerIPs:       []string{"198.51.100.10"},
+		ServerEndpoints: []ServerEndpoint{{IP: "198.51.100.10", Port: 443, Proto: "tcp"}},
+	}
+	fpBase := StateFingerprint(base)
+
+	p2 := *base
+	p2.ProxyPort = 17809
+	if StateFingerprint(&p2) == fpBase {
+		t.Fatalf("expected fingerprint change when ProxyPort changes")
+	}
+	p3 := *base
+	p3.TunIPv4CIDR = &cidr2
+	if StateFingerprint(&p3) == fpBase {
+		t.Fatalf("expected fingerprint change when TunIPv4CIDR changes")
+	}
+	p4 := *base
+	p4.ServerEndpoints = []ServerEndpoint{{IP: "198.51.100.10", Port: 8443, Proto: "udp"}}
+	if StateFingerprint(&p4) == fpBase {
+		t.Fatalf("expected fingerprint change when ServerEndpoints changes")
+	}
+}

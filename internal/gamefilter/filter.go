@@ -344,7 +344,19 @@ func ParseIPv4UDP(pkt []byte) (srcIP, dstIP net.IP, srcPort, dstPort uint16, ttl
 	if ihl < 20 || len(pkt) < ihl+8 {
 		return nil, nil, 0, 0, 0, false
 	}
+	// Reject fragmented IPv4 packets (MF flag or non-zero fragment offset).
+	if fragOff := binary.BigEndian.Uint16(pkt[6:8]); fragOff&0x3FFF != 0 {
+		return nil, nil, 0, 0, 0, false
+	}
+	ipTotalLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if ipTotalLen < ihl+8 || ipTotalLen > len(pkt) {
+		return nil, nil, 0, 0, 0, false
+	}
 	if pkt[9] != 17 { // IPPROTO_UDP
+		return nil, nil, 0, 0, 0, false
+	}
+	udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6]))
+	if udpLen < 8 || ihl+udpLen > ipTotalLen {
 		return nil, nil, 0, 0, 0, false
 	}
 	srcIP = make(net.IP, 4)
@@ -355,6 +367,48 @@ func ParseIPv4UDP(pkt []byte) (srcIP, dstIP net.IP, srcPort, dstPort uint16, ttl
 	srcPort = binary.BigEndian.Uint16(pkt[ihl : ihl+2])
 	dstPort = binary.BigEndian.Uint16(pkt[ihl+2 : ihl+4])
 	return srcIP, dstIP, srcPort, dstPort, ttl, true
+}
+
+// NormalizeFragmentedRakNetOCR1 detects an IPv4 first fragment (MF=1, offset=0) carrying a
+// RakNet OpenConnectionRequest1 (0x05 + rakNetMagic) handshake and returns a clean, unfragmented
+// copy capped at 1464 bytes of UDP payload (<= 1492 bytes IPv4 on a 20-byte header) with a fresh
+// IP ID so trailing fragments cannot collide in any IPv4 reassembly cache.
+func NormalizeFragmentedRakNetOCR1(pkt []byte, newIPID uint16) ([]byte, bool) {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return nil, false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8+18 {
+		return nil, false
+	}
+	fragOff := binary.BigEndian.Uint16(pkt[6:8])
+	if (fragOff&0x2000) == 0 || (fragOff&0x1FFF) != 0 {
+		return nil, false
+	}
+	ipTotalLen := int(binary.BigEndian.Uint16(pkt[2:4]))
+	if ipTotalLen < ihl+8+18 || ipTotalLen > len(pkt) {
+		return nil, false
+	}
+	origUDPLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6]))
+	if origUDPLen < 8+18 || ihl+origUDPLen <= ipTotalLen {
+		return nil, false
+	}
+	fragPayload := pkt[ihl+8 : ipTotalLen]
+	if len(fragPayload) < 18 || fragPayload[0] != 0x05 || !bytes.Equal(fragPayload[1:17], rakNetMagic) {
+		return nil, false
+	}
+	targetPayloadLen := min(len(fragPayload), 1464)
+	norm := make([]byte, ihl+8+targetPayloadLen)
+	copy(norm[:ihl+8+18], pkt[:ihl+8+18])
+	binary.BigEndian.PutUint16(norm[2:4], uint16(len(norm)))
+	binary.BigEndian.PutUint16(norm[4:6], newIPID)
+	binary.BigEndian.PutUint16(norm[6:8], 0)
+	norm[10], norm[11] = 0, 0
+	binary.BigEndian.PutUint16(norm[10:12], ipv4Checksum(norm[:ihl]))
+	binary.BigEndian.PutUint16(norm[ihl+4:ihl+6], uint16(8+targetPayloadLen))
+	norm[ihl+6], norm[ihl+7] = 0, 0
+	binary.BigEndian.PutUint16(norm[ihl+6:ihl+8], udpChecksum(norm[12:16], norm[16:20], norm[ihl:]))
+	return norm, true
 }
 
 // BuildFakeUDPPacket crafts a complete valid IPv4+UDP packet carrying fakePayload (e.g. ACTIVE_GAME_UDP.bin)
@@ -639,6 +693,30 @@ func IsKordonRakNetProbeReply(pkt []byte) bool {
 	return (binary.BigEndian.Uint64(p[1:9]) & rakNetProbeMagicMask) == rakNetProbeMagic
 }
 
+// IsRakNetUnconnectedPing reports whether pkt is an unfragmented IPv4+UDP RakNet
+// ID_UNCONNECTED_PING (0x01) or ID_UNCONNECTED_PING_OPEN_CONNECTIONS (0x02) packet.
+func IsRakNetUnconnectedPing(pkt []byte) bool {
+	if len(pkt) < 28 || pkt[0]>>4 != 4 || pkt[9] != 17 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	if ihl < 20 || len(pkt) < ihl+8 {
+		return false
+	}
+	if fragOff := binary.BigEndian.Uint16(pkt[6:8]); fragOff&0x3FFF != 0 {
+		return false
+	}
+	end := len(pkt)
+	if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
+	}
+	p := pkt[ihl+8 : end]
+	return len(p) >= 25 && (p[0] == 0x01 || p[0] == 0x02) && bytes.Equal(p[9:25], rakNetMagic)
+}
+
 // IsUnrealGameExe reports whether exeName belongs to a known Unreal Engine game using
 // StatelessConnectHandlerComponent (excluding any anti-cheat/non-game process).
 func IsUnrealGameExe(exeName string) bool {
@@ -704,15 +782,20 @@ func DetectGameStatelessHandshake(pkt []byte, ownerExe string) (GameHandshakePro
 		return ProtoSource, payload
 	}
 
-	if IsRegionalQoSPort(dstPort) || IsDiscordVoicePort(dstPort) {
+	if IsDiscordVoicePort(dstPort) {
 		return ProtoNone, nil
 	}
-	// 3. DTLS ClientHello with cookie_len == 0 (stateless HelloVerifyRequest phase)
+	// 3. DTLS ClientHello with cookie_len == 0 (stateless HelloVerifyRequest phase;
+	// matched before IsRegionalQoSPort for Bedrock NetherNet/WebRTC muxed on :3478,
+	// RFC 7983-disjoint from STUN 0x00 0x01).
 	if len(payload) >= 61 && payload[0] == 0x16 && payload[1] == 0xFE && (payload[2] == 0xFD || payload[2] == 0xFF) && payload[13] == 0x01 {
 		sessLen := int(payload[59])
 		if 60+sessLen < len(payload) && payload[60+sessLen] == 0 {
 			return ProtoDTLS, payload
 		}
+	}
+	if IsRegionalQoSPort(dstPort) {
+		return ProtoNone, nil
 	}
 	// 4. Unreal Engine StatelessConnectHandlerComponent initial handshake packet
 	if IsUnrealGameExe(ownerExe) && len(payload) >= 20 && len(payload) <= 128 {
@@ -969,6 +1052,9 @@ func rewriteUDPPort(pkt []byte, portOffset int, newPort uint16) bool {
 	end := len(pkt)
 	if ipTotal >= ihl+8 && ipTotal <= len(pkt) {
 		end = ipTotal
+	}
+	if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+		end = ihl + udpLen
 	}
 	udpSeg := pkt[ihl:end]
 	binary.BigEndian.PutUint16(udpSeg[portOffset:portOffset+2], newPort)

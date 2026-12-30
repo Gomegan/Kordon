@@ -4,6 +4,7 @@ package l3engine
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows/registry"
@@ -31,6 +32,9 @@ func ReadSystemDiagSnapshot(localIPv4 string) SystemDiagSnapshot {
 		k.Close()
 		parts := make([]string, 0, 3)
 		if p := strings.TrimSpace(prod); p != "" {
+			if bn, berr := strconv.Atoi(strings.TrimSpace(build)); berr == nil && bn >= 22000 && strings.HasPrefix(p, "Windows 10") {
+				p = strings.Replace(p, "Windows 10", "Windows 11", 1)
+			}
 			parts = append(parts, p)
 		}
 		if d := strings.TrimSpace(disp); d != "" {
@@ -52,7 +56,7 @@ func ReadSystemDiagSnapshot(localIPv4 string) SystemDiagSnapshot {
 		k.Close()
 		if serr == nil {
 			if startVal == 4 && derr == nil && delFlag == 1 {
-				snap.WinDivertStartType = "running (delete-on-close)"
+				snap.WinDivertStartType = "delete-pending / delete-on-close"
 			} else {
 				switch startVal {
 				case 0:

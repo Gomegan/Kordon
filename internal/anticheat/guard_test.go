@@ -1,6 +1,7 @@
 package anticheat
 
 import (
+	"errors"
 	"runtime"
 	"testing"
 	"time"
@@ -10,7 +11,10 @@ func TestListProcessNamesLowerReturnsRunningProcesses(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("windows only")
 	}
-	procs := listProcessNamesLower()
+	procs, err := listProcessNamesLower()
+	if err != nil {
+		t.Fatalf("listProcessNamesLower failed: %v", err)
+	}
 	if len(procs) < 5 {
 		t.Fatalf("expected at least 5 running Windows processes from CreateToolhelp32Snapshot, got %d", len(procs))
 	}
@@ -86,5 +90,41 @@ func TestAmbiRunnerDetectionAndServiceList(t *testing.T) {
 	}
 	if !checked["ambi.exe"] || !checked["rf-vpn-runner.exe"] {
 		t.Fatalf("missing ambi.exe or rf-vpn-runner.exe in knownVPNSpecs: %v", checked)
+	}
+}
+
+func TestScanOnceFailsSafeOnProcessListError(t *testing.T) {
+	orig := listProcessesFn
+	listProcessesFn = func() (map[string]struct{}, error) {
+		return nil, errors.New("toolhelp snapshot failed")
+	}
+	defer func() { listProcessesFn = orig }()
+
+	g := NewGuard()
+	g.mu.Lock()
+	g.detectedAntiCheat = "Riot Vanguard"
+	g.activeGame = "Fortnite"
+	g.activeVPN = "Ambi VPN"
+	g.mu.Unlock()
+
+	st := g.ScanOnce()
+	if st.DetectedAntiCheat != "Riot Vanguard" || st.ActiveGame != "Fortnite" || st.ActiveVPN != "Ambi VPN" {
+		t.Fatalf("expected previous status preserved on list error (fail-safe), got %+v", st)
+	}
+}
+
+func TestActiveGameDetectionIncludesMinecraftAndCSGO(t *testing.T) {
+	orig := listProcessesFn
+	defer func() { listProcessesFn = orig }()
+
+	for _, exe := range []string{"minecraft.windows.exe", "minecraft.exe", "windows10universal.exe", "csgo.exe"} {
+		listProcessesFn = func() (map[string]struct{}, error) {
+			return map[string]struct{}{exe: {}}, nil
+		}
+		g := NewGuard()
+		st := g.ScanOnce()
+		if st.ActiveGame == "" {
+			t.Errorf("expected %s detected as active game", exe)
+		}
 	}
 }

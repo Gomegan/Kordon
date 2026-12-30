@@ -34,3 +34,37 @@ func TestIsAllowedLoopbackUIURL(t *testing.T) {
 		}
 	}
 }
+
+func TestIsSameLoopbackOrigin(t *testing.T) {
+	base := "http://127.0.0.1:10809"
+	if !IsSameLoopbackOrigin("http://127.0.0.1:10809/", base) {
+		t.Fatalf("expected root path on same origin allowed")
+	}
+	if !IsSameLoopbackOrigin("http://127.0.0.1:10809/api/status?x=1", base) {
+		t.Fatalf("expected subpath on same origin allowed")
+	}
+	for _, bad := range []string{
+		"http://127.0.0.1:10810/",
+		"http://localhost:10809/",
+		"https://127.0.0.1:10809/",
+		"https://evil.example.com/",
+		"http://user:pass@127.0.0.1:10809/",
+		"javascript:alert(1)",
+	} {
+		if IsSameLoopbackOrigin(bad, base) {
+			t.Errorf("expected IsSameLoopbackOrigin(%q, %q) == false", bad, base)
+		}
+	}
+}
+
+func TestBuildBootstrapNavigateURL(t *testing.T) {
+	base := "http://127.0.0.1:10809"
+	got := buildBootstrapNavigateURL(base, "abc123")
+	want := "http://127.0.0.1:10809/?kordon_token=abc123"
+	if got != want {
+		t.Fatalf("buildBootstrapNavigateURL() = %q, want %q", got, want)
+	}
+	if !IsSameLoopbackOrigin(got, base) {
+		t.Fatalf("expected bootstrap URL %q to satisfy IsSameLoopbackOrigin against %q", got, base)
+	}
+}

@@ -3,29 +3,24 @@
 package coexist
 
 import (
-	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"kordon/internal/winsys"
 )
 
 const (
-	fileAttributeReparsePoint     = 0x0400
-	invalidFileAttributes         = 0xFFFFFFFF
 	processQueryLimitedInfo       = 0x1000
 	stillActiveExitCode           = 259
-	moveFileReplaceExisting       = 0x1
-	moveFileWriteThrough          = 0x8
 	windowsEpochDiffSeconds int64 = 11644473600
 )
 
 var (
-	modKernel32                  = syscall.NewLazyDLL("kernel32.dll")
-	procGetFileAttributesW       = modKernel32.NewProc("GetFileAttributesW")
-	procMoveFileExW              = modKernel32.NewProc("MoveFileExW")
+	modKernel32                  = windows.NewLazySystemDLL("kernel32.dll")
 	procOpenProcess              = modKernel32.NewProc("OpenProcess")
 	procGetExitCodeProcess       = modKernel32.NewProc("GetExitCodeProcess")
 	procQueryFullProcessImgNameW = modKernel32.NewProc("QueryFullProcessImageNameW")
@@ -42,59 +37,18 @@ func isReparsePoint(path string) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
 	}
-	p, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
+	if err := winsys.CheckNoReparseComponents(path); err != nil {
 		return true // fail closed
 	}
-	r1, _, _ := procGetFileAttributesW.Call(uintptr(unsafe.Pointer(p)))
-	attrs := uint32(r1)
-	if attrs == invalidFileAttributes {
-		return false
-	}
-	return attrs&fileAttributeReparsePoint != 0
+	return false
 }
 
 func atomicWriteFile(path string, data []byte) error {
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
+	return winsys.AtomicWriteDurable(path, data, 0o600)
+}
 
-	srcPtr, err := syscall.UTF16PtrFromString(tmp)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	dstPtr, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	r1, _, lastErr := procMoveFileExW.Call(
-		uintptr(unsafe.Pointer(srcPtr)),
-		uintptr(unsafe.Pointer(dstPtr)),
-		uintptr(moveFileReplaceExisting|moveFileWriteThrough),
-	)
-	if r1 == 0 {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("MoveFileExW %s -> %s: %w", tmp, path, lastErr)
-	}
-	return nil
+func readFileBoundedNoReparse(path string, maxBytes int64) ([]byte, error) {
+	return winsys.ReadFileBoundedNoReparse(path, maxBytes)
 }
 
 func verifyAmbiProcess(pid uint32, updatedAt int64) bool {
@@ -121,7 +75,7 @@ func verifyAmbiProcess(pid uint32, updatedAt int64) bool {
 			return false
 		}
 
-		// Reject reused PIDs whose process started noticeably after the marker was written.
+		// Fail closed if process creation time cannot be read; reject reused PIDs started after marker update.
 		var creation, exit, kernel, user syscall.Filetime
 		if r1, _, _ := procGetProcessTimes.Call(
 			h,
@@ -129,14 +83,12 @@ func verifyAmbiProcess(pid uint32, updatedAt int64) bool {
 			uintptr(unsafe.Pointer(&exit)),
 			uintptr(unsafe.Pointer(&kernel)),
 			uintptr(unsafe.Pointer(&user)),
-		); r1 != 0 {
-			ft100ns := (uint64(creation.HighDateTime) << 32) | uint64(creation.LowDateTime)
-			createdUnix := int64(ft100ns/10_000_000) - windowsEpochDiffSeconds
-			if createdUnix > updatedAt+120 {
-				return false
-			}
+		); r1 == 0 {
+			return false
 		}
-		return true
+		ft100ns := (uint64(creation.HighDateTime) << 32) | uint64(creation.LowDateTime)
+		createdUnix := int64(ft100ns/10_000_000) - windowsEpochDiffSeconds
+		return createdUnix <= updatedAt+120
 	}
 
 	// Fallback for SYSTEM-owned AmbiService runner when OpenProcess returns ERROR_ACCESS_DENIED.

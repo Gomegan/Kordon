@@ -397,3 +397,168 @@ func TestDiagnosticsReportIncludesTGBridgeNRPTAndRedactsSecret(t *testing.T) {
 		t.Fatalf("diagnostics report leaked TGBridgeSecret!")
 	}
 }
+
+func TestSecurityMiddlewareTokenAuthAndExactOrigin(t *testing.T) {
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	h := securityMiddlewareWithToken(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), tok)
+
+	// 1. Missing token on /api/status -> 401 + security headers
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/api/status", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("Content-Security-Policy") == "" {
+		t.Fatalf("missing security headers: %v", rec.Header())
+	}
+
+	// 2. GET /?kordon_token= sets HttpOnly SameSite=Strict cookie & 302 redirects to /
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/?kordon_token="+tok, nil))
+	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/" {
+		t.Fatalf("expected 302 -> /, got %d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != sessionCookieName || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+		t.Fatalf("unexpected session cookie: %+v", cookies)
+	}
+
+	// 3. Valid cookie on /api/status -> 200
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/api/status", nil)
+	req.AddCookie(cookies[0])
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid cookie, got %d", rec.Code)
+	}
+
+	// 4. Valid X-Kordon-Token header on POST -> 200, cross-port loopback Origin -> 403, Sec-Fetch-Site -> 403
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:10809/api/l3/start", nil)
+	req.Header.Set(tokenHeaderName, tok)
+	req.Header.Set("X-Kordon-UI", "1")
+	req.Header.Set("Origin", "http://127.0.0.1:3000")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-port loopback Origin, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:10809/api/l3/start", nil)
+	req.Header.Set(tokenHeaderName, tok)
+	req.Header.Set("X-Kordon-UI", "1")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site, got %d", rec.Code)
+	}
+
+	// 5. GET / without cookie -> 401 friendly Russian HTML
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/", nil))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "Kordon") {
+		t.Fatalf("expected 401 HTML page on unauth /, got %d", rec.Code)
+	}
+
+	// 6. Fix #8: GET /?kordon_token=invalid without cookie -> 401 (never 200 OK)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:10809/?kordon_token=invalid", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 HTML page on invalid kordon_token, got %d", rec.Code)
+	}
+}
+
+func TestListenWithFallbackRejectsNonLoopbackAndPart1Handlers(t *testing.T) {
+	if _, _, err := ListenWithFallback("0.0.0.0:10809"); err == nil {
+		t.Fatalf("expected non-loopback bind rejected")
+	}
+
+	dir := t.TempDir()
+	mgr := l3engine.NewManager(dir, filepath.Join(dir, "profile.json"))
+	const tgSec = "abcdef0123456789abcdef0123456789"
+	_, err := mgr.MutateProfile(func(p *l3engine.Profile) error {
+		p.TGBridgeSecret = tgSec
+		p.TGBridgeWorker = "my.workers.dev"
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("seed MutateProfile: %v", err)
+	}
+	srv := &Server{
+		Manager:     mgr,
+		Synthesizer: l3engine.NewSynthesizer(mgr, nil),
+	}
+
+	// 1. handleProfile preserves server-managed TGBridgeSecret/Worker and rejects broad CIDR
+	badBody := `{"youtube_strategy":"fake_ts_up","exclude_domains":["0.0.0.0/0"]}`
+	rec := httptest.NewRecorder()
+	srv.handleProfile(rec, httptest.NewRequest(http.MethodPost, "/api/l3/profile", strings.NewReader(badBody)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 0.0.0.0/0 in handleProfile, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	okBody := `{"youtube_strategy":"fake_ts_up","tg_bridge_secret":"wiped","tg_bridge_worker":"evil.com"}`
+	rec = httptest.NewRecorder()
+	srv.handleProfile(rec, httptest.NewRequest(http.MethodPost, "/api/l3/profile", strings.NewReader(okBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid handleProfile, got %d: %s", rec.Code, rec.Body.String())
+	}
+	gotProf := mgr.Profile()
+	if gotProf.TGBridgeSecret != tgSec || gotProf.TGBridgeWorker != "my.workers.dev" {
+		t.Fatalf("handleProfile overwrote server-managed TGBridge fields: %+v", gotProf)
+	}
+
+	// 2. Oversized JSON rejected via MaxBytesReader
+	huge := `{"host":"` + strings.Repeat("a", maxJSONBodyBytes+1024) + `"}`
+	rec = httptest.NewRecorder()
+	srv.handleSiteDiagnose(rec, httptest.NewRequest(http.MethodPost, "/api/site/diagnose", strings.NewReader(huge)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on oversized JSON body, got %d", rec.Code)
+	}
+
+	// 3. /api/update/check is POST-only (GET -> 405)
+	rec = httptest.NewRecorder()
+	srv.handleUpdateCheck(rec, httptest.NewRequest(http.MethodGet, "/api/update/check", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /api/update/check, got %d", rec.Code)
+	}
+
+	// 4. /api/status rejects POST (405)
+	rec = httptest.NewRecorder()
+	srv.handleStatus(rec, httptest.NewRequest(http.MethodPost, "/api/status", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/status, got %d", rec.Code)
+	}
+
+	// 5. /api/system/uninstall CAS returns 409 on second call
+	rec = httptest.NewRecorder()
+	srv.handleFullUninstall(rec, httptest.NewRequest(http.MethodPost, "/api/system/uninstall", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for first uninstall, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.handleFullUninstall(rec, httptest.NewRequest(http.MethodPost, "/api/system/uninstall", nil))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate uninstall, got %d", rec.Code)
+	}
+
+	// 6. handleDiagnosticsReport tolerates nil Guard and redacts query token + secret
+	rec = httptest.NewRecorder()
+	srv.handleDiagnosticsReport(rec, httptest.NewRequest(http.MethodPost, "/api/diagnostics/report", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for diagnostics with nil Guard, got %d", rec.Code)
+	}
+	redacted := sanitizeReportText("http://127.0.0.1:10809/?KORDON_TOKEN=deadbeef0123 tg://proxy?secret=0123456789abcdef0123456789abcdef")
+	if strings.Contains(redacted, "deadbeef0123") || strings.Contains(redacted, "0123456789abcdef0123456789abcdef") {
+		t.Fatalf("sanitizeReportText failed to redact secrets: %s", redacted)
+	}
+
+	// 7. handleOpenURL blocks tg://resolve (only tg://proxy allowed)
+	rec = httptest.NewRecorder()
+	srv.handleOpenURL(rec, httptest.NewRequest(http.MethodPost, "/api/open-url", strings.NewReader(`{"url":"tg://resolve?domain=foo"}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for tg://resolve, got %d", rec.Code)
+	}
+}

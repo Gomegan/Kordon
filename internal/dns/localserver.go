@@ -123,8 +123,8 @@ func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
 		} else if mainPinned != "" {
 			ip = net.ParseIP(mainPinned).To4()
 		}
-		if ip == nil || ip.IsUnspecified() {
-			if activeURL == "" {
+		if ip == nil || isSinkholedOrInvalidPublicIP(ip) {
+			if activeURL == "" || s.Resolver == nil {
 				chk.Error = "нет живого SNI-прокси"
 				return chk
 			}
@@ -145,8 +145,8 @@ func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
 			}
 			ip = ips[0].To4()
 		}
-		if ip == nil || ip.IsUnspecified() {
-			chk.Error = "заблокированный IP (0.0.0.0)"
+		if ip == nil || isSinkholedOrInvalidPublicIP(ip) {
+			chk.Error = "некорректный или заблокированный IP"
 			return chk
 		}
 		chk.ProxyIP = ip.String()
@@ -187,13 +187,13 @@ func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
 			return chk
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
 		chk.PingMs = time.Since(start).Milliseconds()
 		chk.HTTPStatus = resp.StatusCode
 		if isGoogleSorryOrRateLimited(resp, body) {
 			chk.OK = false
 			chk.Error = "Google /sorry/ (прокси перегружен — нажмите «Сменить ИИ-прокси»)"
-		} else if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+		} else if isHealthyProbeHTTPStatus(resp.StatusCode) {
 			chk.OK = true
 		} else {
 			chk.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
@@ -230,8 +230,15 @@ func (s *LocalServer) CheckAIServices(ctx context.Context) []AIServiceCheck {
 }
 
 const (
-	maxDNSCacheEntries   = 4096
-	maxConcurrentQueries = 64
+	maxDNSCacheEntries      = 4096
+	maxDNSCacheBytes        = 8 << 20
+	maxConcurrentUDPQueries = 64
+	maxConcurrentTCPQueries = 16
+	dnsStaleGrace           = 5 * time.Minute
+	dnsStaleReplyTTL        = uint32(5)
+	maxConcurrentSWR        = 8
+	defaultDoHHedgeDelay    = 80 * time.Millisecond
+	defaultSNIGraceWindow   = 450 * time.Millisecond
 )
 
 type dnsCacheKey struct {
@@ -240,9 +247,45 @@ type dnsCacheKey struct {
 }
 
 type dnsCacheEntry struct {
-	wire      []byte
-	expiresAt time.Time
-	isAI      bool
+	wire       []byte
+	expiresAt  time.Time
+	staleUntil time.Time // non-zero enables Stale-While-Revalidate for non-AI NOERROR entries
+	nextSWRAt  time.Time // backoff gate after a failed background SWR attempt
+	isAI       bool
+}
+
+type cacheLookupState uint8
+
+const (
+	cacheMiss cacheLookupState = iota
+	cacheHitFresh
+	cacheHitStale
+)
+
+type sniProbeOutcome struct {
+	cand   aiUpstreamCandidate
+	ip     string
+	latMs  int64
+	reason string
+	ok     bool
+}
+
+type dohEvalKind uint8
+
+const (
+	dohEvalSkip dohEvalKind = iota
+	dohEvalAccept
+	dohEvalErrStatus
+	dohEvalEmptyA
+	dohEvalSinkhole
+	dohEvalMetaFallback
+	dohEvalTwitchFallback
+)
+
+type dohEvalResult struct {
+	kind       dohEvalKind
+	resp       []byte
+	decodedIPs []net.IP
 }
 
 // LocalServer is a high-speed caching local UDP DNS server (127.0.0.1:53 + [::1]:53) that forwards:
@@ -259,14 +302,15 @@ type LocalServer struct {
 	ruUpstream     string
 	aiUnlock       atomic.Bool
 
-	aiMu            sync.RWMutex
-	aiActiveURL     string
-	aiStatus        AIProviderStatus
-	geminiProxyIP   string
-	geminiProvider  string
-	aiConsecFails   int
-	aiRefreshing    atomic.Bool
-	geminiHealing   atomic.Bool
+	aiMu              sync.RWMutex
+	aiActiveURL       string
+	aiStatus          AIProviderStatus
+	aiEpoch           atomic.Uint64
+	geminiProxyIP     string
+	geminiProvider    string
+	aiConsecFails     int
+	aiRefreshing      atomic.Bool
+	geminiHealing     atomic.Bool
 	probeDirectAIHook func(ctx context.Context, ipStr, host, path string) (int64, bool)
 	findGeminiHook    func(ctx context.Context, avoidIP string) (name, ip string, latMs int64, ok bool)
 
@@ -274,16 +318,21 @@ type LocalServer struct {
 	twitchMu          sync.RWMutex
 	twitchActiveURL   string
 	twitchStatus      AIProviderStatus
+	twitchEpoch       atomic.Uint64
 	twitchConsecFails int
-	twitchRefreshing  atomic.Bool
+	twitchRefreshing    atomic.Bool
+	probeTwitchDoHHook  func(ctx context.Context, dohURL string) (string, int64, string, bool)
 
-	spotifyUnlock      atomic.Bool
-	spotifyMu          sync.RWMutex
-	spotifyActiveURL   string
-	spotifyStatus      AIProviderStatus
-	spotifyConsecFails int
-	spotifyRefreshing  atomic.Bool
-	probeSpotifyIPHook func(ctx context.Context, ip net.IP) (string, int64, string, bool)
+	spotifyUnlock       atomic.Bool
+	spotifyMu           sync.RWMutex
+	spotifyActiveURL    string
+	spotifyStatus       AIProviderStatus
+	spotifyEpoch        atomic.Uint64
+	spotifyConsecFails  int
+	spotifyRefreshing   atomic.Bool
+	probeSpotifyIPHook  func(ctx context.Context, ip net.IP) (string, int64, string, bool)
+	probeSpotifyDoHHook func(ctx context.Context, dohURL string) (string, int64, string, bool)
+	probeAIUpstreamHook func(ctx context.Context, dohURL, host, path, avoidIP string, requireClaude bool) (string, int64, bool)
 
 	twitchCleanMu    sync.RWMutex
 	twitchCleanCache map[string]twitchCleanEntry
@@ -297,9 +346,20 @@ type LocalServer struct {
 	tgWebRefreshing atomic.Bool
 	probeTGWebHook  func(ctx context.Context, ipStr string) (int64, bool)
 
-	cacheMu sync.RWMutex
-	cache   map[dnsCacheKey]dnsCacheEntry
-	sem     chan struct{}
+	cacheMu            sync.RWMutex
+	cache              map[dnsCacheKey]dnsCacheEntry
+	cacheBytes         int
+	cacheGen           atomic.Uint64
+	swrMu              sync.Mutex
+	swrInFlight        map[dnsCacheKey]struct{}
+	swrSem             chan struct{}
+	serverCtxMu        sync.RWMutex
+	serverCtx          context.Context
+	dohHedgeDelay      time.Duration // 0 => defaultDoHHedgeDelay (80ms); < 0 => disabled
+	sniGraceWindow     time.Duration // 0 => defaultSNIGraceWindow (450ms); < 0 => 0
+	flushNotifyPending atomic.Bool
+	udpSem             chan struct{}
+	tcpSem             chan struct{}
 
 	antiDropECH         atomic.Bool
 	ipv6SuppressForeign atomic.Bool
@@ -309,7 +369,7 @@ type LocalServer struct {
 	ytBlockMu  sync.RWMutex
 	ytBlockSet map[string]struct{} // normalized sn-<cluster> prefixes blocked with NXDOMAIN (ZERO hosts file edits!)
 
-	TCPBoostReady func() bool // optional runtime predicate (e.g. engine running and DNS not paused for VPN)
+	tcpBoostReady atomic.Pointer[func() bool] // optional runtime predicate (e.g. engine running and DNS not paused for VPN)
 	tcpBoostMu    sync.RWMutex
 	tcpBoostIP    net.IP
 	tcpBoostHosts map[string]struct{}
@@ -339,9 +399,13 @@ func NewLocalServer(listenAddr string, resolver *Resolver) *LocalServer {
 			Provider: spotifySmartDoHCandidates[0].Name,
 		},
 		cache:            make(map[dnsCacheKey]dnsCacheEntry, 256),
+		swrInFlight:      make(map[dnsCacheKey]struct{}),
+		swrSem:           make(chan struct{}, maxConcurrentSWR),
 		twitchCleanCache: make(map[string]twitchCleanEntry),
-		sem:              make(chan struct{}, maxConcurrentQueries),
+		udpSem:           make(chan struct{}, maxConcurrentUDPQueries),
+		tcpSem:           make(chan struct{}, maxConcurrentTCPQueries),
 	}
+	s.cacheGen.Store(1)
 	s.aiUnlock.Store(true)
 	s.twitchUnlock.Store(true)
 	s.spotifyUnlock.Store(true)
@@ -408,23 +472,42 @@ func (s *LocalServer) SetTCPBoost(bindIP string, hosts []string) {
 
 	if len(toFlush) > 0 {
 		s.cacheMu.Lock()
-		for k := range s.cache {
+		s.cacheGen.Add(1)
+		for k, ent := range s.cache {
 			if _, hit := toFlush[k.qname]; hit {
+				s.cacheBytes -= len(ent.wire)
+				if s.cacheBytes < 0 {
+					s.cacheBytes = 0
+				}
 				delete(s.cache, k)
 			}
 		}
 		s.cacheMu.Unlock()
 	}
-	if changed && s.OnCacheFlushed != nil {
-		go s.OnCacheFlushed()
+	if changed {
+		s.notifyCacheFlushed()
 	}
+}
+
+// SetTCPBoostReady atomically installs the optional runtime predicate controlling whether TCPBoost
+// loopback steering is active. Safe to call concurrently with active DNS serving.
+func (s *LocalServer) SetTCPBoostReady(fn func() bool) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.tcpBoostReady.Store(nil)
+		return
+	}
+	cp := fn
+	s.tcpBoostReady.Store(&cp)
 }
 
 func (s *LocalServer) matchTCPBoost(qname string) (net.IP, bool) {
 	if s == nil {
 		return nil, false
 	}
-	if s.TCPBoostReady != nil && !s.TCPBoostReady() {
+	if fnPtr := s.tcpBoostReady.Load(); fnPtr != nil && *fnPtr != nil && !(*fnPtr)() {
 		return nil, false
 	}
 	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(qname)), ".")
@@ -707,6 +790,17 @@ func hasGlobalIPv6Addr() bool {
 				continue
 			}
 			if ipn.IP.IsGlobalUnicast() && !ipn.IP.IsPrivate() {
+				ip16 := ipn.IP.To16()
+				if ip16 == nil {
+					continue
+				}
+				// Skip Teredo (2001:0000::/32) and 6to4 (2002::/16) transition addresses.
+				if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x00 {
+					continue
+				}
+				if ip16[0] == 0x20 && ip16[1] == 0x02 {
+					continue
+				}
 				return true
 			}
 		}
@@ -755,8 +849,9 @@ func (s *LocalServer) ActiveTwitchStatus() AIProviderStatus {
 	return st
 }
 
-// RefreshTwitchUpstream probes Twitch manifest Smart-DoH candidates end-to-end (verifying the returned
-// SNI proxy is NOT a direct Fastly/AWS IP and responds cleanly to TLS on gql.twitch.tv).
+// RefreshTwitchUpstream probes Twitch manifest Smart-DoH candidates end-to-end in parallel
+// (verifying the returned SNI proxy is NOT a direct Fastly/AWS IP and responds cleanly to TLS on
+// gql.twitch.tv), selecting the fastest healthy proxy within the grace window.
 func (s *LocalServer) RefreshTwitchUpstream(ctx context.Context) {
 	if s == nil || !s.twitchUnlock.Load() {
 		return
@@ -766,43 +861,63 @@ func (s *LocalServer) RefreshTwitchUpstream(ctx context.Context) {
 	}
 	defer s.twitchRefreshing.Store(false)
 
-	for _, cand := range twitchSmartDoHCandidates {
-		if ctx.Err() != nil {
-			return
+	winner, found, failures := s.pickFastestHealthySNI(ctx, twitchSmartDoHCandidates, func(pCtx context.Context, c aiUpstreamCandidate) sniProbeOutcome {
+		var (
+			ip     string
+			latMs  int64
+			reason string
+			ok     bool
+		)
+		if s.probeTwitchDoHHook != nil {
+			ip, latMs, reason, ok = s.probeTwitchDoHHook(pCtx, c.URL)
+		} else {
+			ip, latMs, reason, ok = s.probeTwitchUpstream(pCtx, c.URL)
 		}
-		ip, latMs, reason, ok := s.probeTwitchUpstream(ctx, cand.URL)
-		if ok {
-			s.setActiveTwitch(cand.URL, AIProviderStatus{
-				Enabled:  s.twitchUnlock.Load(),
-				Checked:  true,
-				Provider: cand.Name,
-				ProxyIP:  ip,
-				PingMs:   latMs,
-			})
-			log.Printf("[dns] Twitch 1080p/2K: выбран живой SNI-прокси %s (%s, %d ms) для usher/gql (видео идёт напрямую)", cand.Name, ip, latMs)
-			return
-		}
-		log.Printf("[dns] Twitch 1080p/2K: кандидат %s пропущен (%s)", cand.Name, reason)
+		return sniProbeOutcome{cand: c, ip: ip, latMs: latMs, reason: reason, ok: ok}
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	for _, f := range failures {
+		log.Printf("[dns] Twitch 1080p/2K: кандидат %s пропущен (%s)", f.cand.Name, f.reason)
+	}
+	if found {
+		s.setActiveTwitch(winner.cand.URL, AIProviderStatus{
+			Enabled:  s.twitchUnlock.Load(),
+			Checked:  true,
+			Provider: winner.cand.Name,
+			ProxyIP:  winner.ip,
+			PingMs:   winner.latMs,
+		})
+		log.Printf("[dns] Twitch 1080p/2K: выбран живой SNI-прокси %s (%s, %d ms) для usher/gql (видео идёт напрямую)", winner.cand.Name, winner.ip, winner.latMs)
+		return
 	}
 
-	// Fallback: probe xbox-dns.ru direct UDP resolver (111.88.96.54:53) in case DoH is blocked on ISP
-	for _, udpAddr := range twitchUDPFallbacks {
-		if ctx.Err() != nil {
-			return
-		}
-		ip, latMs, reason, ok := s.probeTwitchUDP(ctx, udpAddr)
-		if ok {
-			s.setActiveTwitch("udp://"+udpAddr, AIProviderStatus{
-				Enabled:  s.twitchUnlock.Load(),
-				Checked:  true,
-				Provider: "xbox-dns-udp",
-				ProxyIP:  ip,
-				PingMs:   latMs,
-			})
-			log.Printf("[dns] Twitch 1080p/2K: выбран живой UDP-резолвер %s -> SNI-прокси %s (%d ms)", udpAddr, ip, latMs)
-			return
-		}
-		log.Printf("[dns] Twitch 1080p/2K: UDP %s пропущен (%s)", udpAddr, reason)
+	// Fallback: probe xbox-dns.ru direct UDP resolvers in parallel in case DoH is blocked on ISP
+	udpCands := make([]aiUpstreamCandidate, len(twitchUDPFallbacks))
+	for i, addr := range twitchUDPFallbacks {
+		udpCands[i] = aiUpstreamCandidate{Name: "xbox-dns-udp", URL: addr}
+	}
+	udpWinner, udpFound, udpFailures := s.pickFastestHealthySNI(ctx, udpCands, func(pCtx context.Context, c aiUpstreamCandidate) sniProbeOutcome {
+		ip, latMs, reason, ok := s.probeTwitchUDP(pCtx, c.URL)
+		return sniProbeOutcome{cand: c, ip: ip, latMs: latMs, reason: reason, ok: ok}
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	for _, f := range udpFailures {
+		log.Printf("[dns] Twitch 1080p/2K: UDP %s пропущен (%s)", f.cand.URL, f.reason)
+	}
+	if udpFound {
+		s.setActiveTwitch("udp://"+udpWinner.cand.URL, AIProviderStatus{
+			Enabled:  s.twitchUnlock.Load(),
+			Checked:  true,
+			Provider: "xbox-dns-udp",
+			ProxyIP:  udpWinner.ip,
+			PingMs:   udpWinner.latMs,
+		})
+		log.Printf("[dns] Twitch 1080p/2K: выбран живой UDP-резолвер %s -> SNI-прокси %s (%d ms)", udpWinner.cand.URL, udpWinner.ip, udpWinner.latMs)
+		return
 	}
 
 	s.setActiveTwitch("", AIProviderStatus{
@@ -818,6 +933,7 @@ func (s *LocalServer) setActiveTwitch(url string, st AIProviderStatus) {
 	s.twitchActiveURL = url
 	s.twitchStatus = st
 	s.twitchConsecFails = 0
+	s.twitchEpoch.Add(1)
 	s.twitchMu.Unlock()
 	if changed {
 		s.flushAICache()
@@ -840,6 +956,7 @@ func (s *LocalServer) RefreshTwitchUpstreamPeriodic(ctx context.Context) {
 	s.twitchMu.RLock()
 	activeURL := s.twitchActiveURL
 	proxyIP := s.twitchStatus.ProxyIP
+	epoch := s.twitchEpoch.Load()
 	s.twitchMu.RUnlock()
 
 	if activeURL != "" && proxyIP != "" {
@@ -847,15 +964,24 @@ func (s *LocalServer) RefreshTwitchUpstreamPeriodic(ctx context.Context) {
 			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			_, latMs, _, ok := s.verifyTwitchProxyIP(pCtx, ip)
 			cancel()
+			if ctx.Err() != nil || s.twitchEpoch.Load() != epoch {
+				return
+			}
 			if ok {
 				s.twitchMu.Lock()
-				s.twitchConsecFails = 0
-				s.twitchStatus.PingMs = latMs
-				s.twitchStatus.Checked = true
+				if s.twitchEpoch.Load() == epoch {
+					s.twitchConsecFails = 0
+					s.twitchStatus.PingMs = latMs
+					s.twitchStatus.Checked = true
+				}
 				s.twitchMu.Unlock()
 				return
 			}
 			s.twitchMu.Lock()
+			if s.twitchEpoch.Load() != epoch {
+				s.twitchMu.Unlock()
+				return
+			}
 			s.twitchConsecFails++
 			fails := s.twitchConsecFails
 			s.twitchMu.Unlock()
@@ -864,10 +990,16 @@ func (s *LocalServer) RefreshTwitchUpstreamPeriodic(ctx context.Context) {
 			}
 		}
 	}
+	if ctx.Err() != nil || s.twitchEpoch.Load() != epoch {
+		return
+	}
 	s.RefreshTwitchUpstream(ctx)
 }
 
 func (s *LocalServer) probeTwitchUpstream(ctx context.Context, dohURL string) (string, int64, string, bool) {
+	if s.Resolver == nil {
+		return "", 0, "resolver не инициализирован", false
+	}
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	qA, err := encodeDNSQuery("gql.twitch.tv", TypeA)
 	if err != nil {
@@ -920,7 +1052,7 @@ func (s *LocalServer) probeTwitchUDP(ctx context.Context, udpAddr string) (strin
 	if err != nil {
 		return "", 0, err.Error(), false
 	}
-	respWire, err := forwardRawUDP(qA, udpAddr, s.boundIfIdx())
+	respWire, err := forwardRawUDP(pCtx, qA, udpAddr, s.boundIfIdx())
 	if err != nil {
 		return "", 0, "UDP: " + err.Error(), false
 	}
@@ -944,7 +1076,7 @@ func buildTwitchGQLProbeRequest(ctx context.Context) (*http.Request, error) {
 }
 
 func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (string, int64, string, bool) {
-	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+	if ip == nil || isSinkholedOrInvalidPublicIP(ip) {
 		return "", 0, fmt.Sprintf("некорректный IP %v", ip), false
 	}
 	// Ignore direct Fastly/Twitch IPs (151.101.*, 146.75.*, 199.232.*) which are not SNI proxies
@@ -976,8 +1108,14 @@ func (s *LocalServer) verifyTwitchProxyIP(ctx context.Context, ip net.IP) (strin
 		return "", 0, fmt.Sprintf("TLS %s: %v", ip, err), false
 	}
 	defer resp.Body.Close()
-	_, _ = io.ReadAll(io.LimitReader(resp.Body, 512))
-	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if len(body) > 0 {
+		bl := strings.ToLower(string(body))
+		if strings.Contains(bl, "authz_geo") || strings.Contains(bl, "geo_blocked") {
+			return "", 0, fmt.Sprintf("геоблок Twitch (%s)", ip), false
+		}
+	}
+	if isHealthyProbeHTTPStatus(resp.StatusCode) {
 		return ip.String(), time.Since(start).Milliseconds(), "", true
 	}
 	return "", 0, fmt.Sprintf("HTTP %d от %s", resp.StatusCode, ip), false
@@ -1009,8 +1147,9 @@ func (s *LocalServer) ActiveSpotifyStatus() AIProviderStatus {
 	return st
 }
 
-// RefreshSpotifyUpstream probes Spotify Smart-DoH candidates end-to-end, verifying that
-// accounts.spotify.com/en/login responds without redirecting to /why-not-available/.
+// RefreshSpotifyUpstream probes Spotify Smart-DoH candidates end-to-end in parallel, verifying that
+// accounts.spotify.com/en/login responds without redirecting to /why-not-available/, and selecting
+// the fastest healthy proxy within the grace window.
 func (s *LocalServer) RefreshSpotifyUpstream(ctx context.Context) {
 	if s == nil || !s.spotifyUnlock.Load() {
 		return
@@ -1020,23 +1159,36 @@ func (s *LocalServer) RefreshSpotifyUpstream(ctx context.Context) {
 	}
 	defer s.spotifyRefreshing.Store(false)
 
-	for _, cand := range spotifySmartDoHCandidates {
-		if ctx.Err() != nil {
-			return
+	winner, found, failures := s.pickFastestHealthySNI(ctx, spotifySmartDoHCandidates, func(pCtx context.Context, c aiUpstreamCandidate) sniProbeOutcome {
+		var (
+			ip     string
+			latMs  int64
+			reason string
+			ok     bool
+		)
+		if s.probeSpotifyDoHHook != nil {
+			ip, latMs, reason, ok = s.probeSpotifyDoHHook(pCtx, c.URL)
+		} else {
+			ip, latMs, reason, ok = s.probeSpotifyUpstream(pCtx, c.URL)
 		}
-		ip, latMs, reason, ok := s.probeSpotifyUpstream(ctx, cand.URL)
-		if ok {
-			s.setActiveSpotify(cand.URL, AIProviderStatus{
-				Enabled:  s.spotifyUnlock.Load(),
-				Checked:  true,
-				Provider: cand.Name,
-				ProxyIP:  ip,
-				PingMs:   latMs,
-			})
-			log.Printf("[dns] Spotify: выбран живой SNI-прокси %s (%s, %d ms) для входа/API (музыка, обложки и AP:4070 идут напрямую)", cand.Name, ip, latMs)
-			return
-		}
-		log.Printf("[dns] Spotify: кандидат %s пропущен (%s)", cand.Name, reason)
+		return sniProbeOutcome{cand: c, ip: ip, latMs: latMs, reason: reason, ok: ok}
+	})
+	if ctx.Err() != nil {
+		return
+	}
+	for _, f := range failures {
+		log.Printf("[dns] Spotify: кандидат %s пропущен (%s)", f.cand.Name, f.reason)
+	}
+	if found {
+		s.setActiveSpotify(winner.cand.URL, AIProviderStatus{
+			Enabled:  s.spotifyUnlock.Load(),
+			Checked:  true,
+			Provider: winner.cand.Name,
+			ProxyIP:  winner.ip,
+			PingMs:   winner.latMs,
+		})
+		log.Printf("[dns] Spotify: выбран живой SNI-прокси %s (%s, %d ms) для входа/API (музыка, обложки и AP:4070 идут напрямую)", winner.cand.Name, winner.ip, winner.latMs)
+		return
 	}
 
 	s.setActiveSpotify("", AIProviderStatus{
@@ -1052,6 +1204,7 @@ func (s *LocalServer) setActiveSpotify(url string, st AIProviderStatus) {
 	s.spotifyActiveURL = url
 	s.spotifyStatus = st
 	s.spotifyConsecFails = 0
+	s.spotifyEpoch.Add(1)
 	s.spotifyMu.Unlock()
 	if changed {
 		s.flushAICache()
@@ -1074,6 +1227,7 @@ func (s *LocalServer) RefreshSpotifyUpstreamPeriodic(ctx context.Context) {
 	s.spotifyMu.RLock()
 	activeURL := s.spotifyActiveURL
 	proxyIP := s.spotifyStatus.ProxyIP
+	epoch := s.spotifyEpoch.Load()
 	s.spotifyMu.RUnlock()
 
 	if activeURL != "" && proxyIP != "" {
@@ -1081,15 +1235,24 @@ func (s *LocalServer) RefreshSpotifyUpstreamPeriodic(ctx context.Context) {
 			pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 			_, latMs, _, ok := s.verifySpotifyProxyIP(pCtx, ip)
 			cancel()
+			if ctx.Err() != nil || s.spotifyEpoch.Load() != epoch {
+				return
+			}
 			if ok {
 				s.spotifyMu.Lock()
-				s.spotifyConsecFails = 0
-				s.spotifyStatus.PingMs = latMs
-				s.spotifyStatus.Checked = true
+				if s.spotifyEpoch.Load() == epoch {
+					s.spotifyConsecFails = 0
+					s.spotifyStatus.PingMs = latMs
+					s.spotifyStatus.Checked = true
+				}
 				s.spotifyMu.Unlock()
 				return
 			}
 			s.spotifyMu.Lock()
+			if s.spotifyEpoch.Load() != epoch {
+				s.spotifyMu.Unlock()
+				return
+			}
 			s.spotifyConsecFails++
 			fails := s.spotifyConsecFails
 			s.spotifyMu.Unlock()
@@ -1097,6 +1260,9 @@ func (s *LocalServer) RefreshSpotifyUpstreamPeriodic(ctx context.Context) {
 				return
 			}
 		}
+	}
+	if ctx.Err() != nil || s.spotifyEpoch.Load() != epoch {
+		return
 	}
 	s.RefreshSpotifyUpstream(ctx)
 }
@@ -1111,6 +1277,9 @@ func (s *LocalServer) isSpotifyDegraded() bool {
 }
 
 func (s *LocalServer) probeSpotifyUpstream(ctx context.Context, dohURL string) (string, int64, string, bool) {
+	if s.Resolver == nil {
+		return "", 0, "resolver не инициализирован", false
+	}
 	pCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	qA, err := encodeDNSQuery("accounts.spotify.com", TypeA)
 	if err != nil {
@@ -1180,7 +1349,7 @@ func (s *LocalServer) verifySpotifyProxyIP(ctx context.Context, ip net.IP) (stri
 		return s.probeSpotifyIPHook(ctx, ip)
 	}
 	ip4 := ip.To4()
-	if ip4 == nil || ip4.IsUnspecified() || ip4.IsLoopback() || ip4.IsPrivate() {
+	if ip4 == nil || isSinkholedOrInvalidPublicIP(ip4) {
 		return "", 0, fmt.Sprintf("некорректный IP %v", ip), false
 	}
 	if isDirectSpotifyOrFastlyIP(ip4) {
@@ -1248,15 +1417,17 @@ func (s *LocalServer) ActiveTelegramWebFallbackIP() string {
 
 func (s *LocalServer) flushTelegramWebCache() {
 	s.cacheMu.Lock()
-	for k := range s.cache {
+	for k, ent := range s.cache {
 		if isTelegramWebDomain(k.qname) {
+			s.cacheBytes -= len(ent.wire)
+			if s.cacheBytes < 0 {
+				s.cacheBytes = 0
+			}
 			delete(s.cache, k)
 		}
 	}
 	s.cacheMu.Unlock()
-	if s.OnCacheFlushed != nil {
-		go s.OnCacheFlushed()
-	}
+	s.notifyCacheFlushed()
 }
 
 func (s *LocalServer) probeTelegramWebIP(ctx context.Context, ipStr string) (int64, bool) {
@@ -1264,7 +1435,7 @@ func (s *LocalServer) probeTelegramWebIP(ctx context.Context, ipStr string) (int
 		return s.probeTGWebHook(ctx, ipStr)
 	}
 	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
-	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+	if ip == nil || isSinkholedOrInvalidPublicIP(ip) {
 		return 0, false
 	}
 	start := time.Now()
@@ -1302,7 +1473,13 @@ func (s *LocalServer) probeTelegramWebIP(ctx context.Context, ipStr string) (int
 // RefreshTelegramWebFallback checks whether normal DNS IP for telegram.org works directly; only if it is
 // unreachable (e.g. ISP TCP-SYN blackhole on 149.154.167.99) does it activate a verified official Telegram edge IP.
 func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
-	if s == nil || !s.tgWebRefreshing.CompareAndSwap(false, true) {
+	if s == nil {
+		return
+	}
+	if s.IsGameRunning != nil && s.IsGameRunning() != "" {
+		return
+	}
+	if !s.tgWebRefreshing.CompareAndSwap(false, true) {
 		return
 	}
 	defer s.tgWebRefreshing.Store(false)
@@ -1312,7 +1489,7 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 		pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 		if res, err := s.Resolver.Resolve(pCtx, "telegram.org", false); err == nil && res != nil {
 			for _, rip := range res.IPs {
-				if v4 := rip.To4(); v4 != nil && !v4.IsUnspecified() && !v4.IsLoopback() && !v4.IsPrivate() {
+				if v4 := rip.To4(); v4 != nil && !isSinkholedOrInvalidPublicIP(v4) {
 					primaryIP = v4.String()
 					break
 				}
@@ -1321,6 +1498,9 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 		cancel()
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	if _, ok := s.probeTelegramWebIP(ctx, primaryIP); ok {
 		s.tgWebMu.Lock()
 		changed := s.tgWebFallbackIP != ""
@@ -1335,6 +1515,9 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 	}
 
 	for _, candIP := range telegramWebFallbackIPs {
+		if ctx.Err() != nil {
+			return
+		}
 		if candIP == primaryIP {
 			continue
 		}
@@ -1355,6 +1538,9 @@ func (s *LocalServer) RefreshTelegramWebFallback(ctx context.Context) {
 		}
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	s.tgWebMu.Lock()
 	changed := s.tgWebFallbackIP != ""
 	s.tgWebFallbackIP = ""
@@ -1417,6 +1603,9 @@ func reorderAICandidates(cands []aiUpstreamCandidate, activeProvider string) []a
 }
 
 func (s *LocalServer) dohSupportsClaude(ctx context.Context, dohURL string) bool {
+	if s.Resolver == nil {
+		return false
+	}
 	pCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
 	qA, err := encodeDNSQuery("claude.ai", TypeA)
@@ -1432,7 +1621,7 @@ func (s *LocalServer) dohSupportsClaude(ctx context.Context, dohURL string) bool
 		return false
 	}
 	ip := ips[0].To4()
-	return ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() && !ip.IsPrivate()
+	return ip != nil && !isSinkholedOrInvalidPublicIP(ip)
 }
 
 type aiProbeCandidateResult struct {
@@ -1442,53 +1631,131 @@ type aiProbeCandidateResult struct {
 	ok    bool
 }
 
-func (s *LocalServer) pickFirstParallelAI(ctx context.Context, cands []aiUpstreamCandidate, host, path, avoidIP string, requireClaude bool) (aiProbeCandidateResult, bool) {
-	if len(cands) == 0 {
-		return aiProbeCandidateResult{}, false
+func (s *LocalServer) effectiveHedgeDelay() time.Duration {
+	if s == nil || s.dohHedgeDelay == 0 {
+		return defaultDoHHedgeDelay
+	}
+	if s.dohHedgeDelay < 0 {
+		return 0
+	}
+	return s.dohHedgeDelay
+}
+
+func (s *LocalServer) effectiveSNIGraceWindow() time.Duration {
+	if s == nil || s.sniGraceWindow == 0 {
+		return defaultSNIGraceWindow
+	}
+	if s.sniGraceWindow < 0 {
+		return 0
+	}
+	return s.sniGraceWindow
+}
+
+// pickFastestHealthySNI probes all candidates concurrently and waits up to sniGraceWindow after
+// the first healthy reply arrives, canceling remaining stragglers and picking the candidate that
+// minimizes latMs + idx*35 (fastest healthy proxy with a 35 ms priority tie-breaker).
+func (s *LocalServer) pickFastestHealthySNI(ctx context.Context, cands []aiUpstreamCandidate, probe func(ctx context.Context, c aiUpstreamCandidate) sniProbeOutcome) (sniProbeOutcome, bool, []sniProbeOutcome) {
+	if len(cands) == 0 || ctx.Err() != nil {
+		return sniProbeOutcome{}, false, nil
 	}
 	subCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	type indexedRes struct {
+	type indexedOutcome struct {
 		idx int
-		res aiProbeCandidateResult
+		out sniProbeOutcome
 	}
-	ch := make(chan indexedRes, len(cands))
+	ch := make(chan indexedOutcome, len(cands))
 	for i, cand := range cands {
 		go func(idx int, c aiUpstreamCandidate) {
-			var r aiProbeCandidateResult
+			var out sniProbeOutcome
 			if subCtx.Err() == nil {
-				ip, latMs, ok := s.probeAIUpstream(subCtx, c.URL, host, path, avoidIP)
-				if ok && requireClaude && !s.dohSupportsClaude(subCtx, c.URL) {
-					ok = false
-				}
-				if ok {
-					r = aiProbeCandidateResult{cand: c, ip: ip, latMs: latMs, ok: true}
+				out = probe(subCtx, c)
+				if out.cand.URL == "" {
+					out.cand = c
 				}
 			}
-			ch <- indexedRes{idx: idx, res: r}
+			ch <- indexedOutcome{idx: idx, out: out}
 		}(i, cand)
 	}
 
-	done := make([]bool, len(cands))
-	results := make([]aiProbeCandidateResult, len(cands))
-	for completed := 0; completed < len(cands); completed++ {
-		ev := <-ch
-		done[ev.idx] = true
-		results[ev.idx] = ev.res
-		// Strict priority early-exit: as soon as the highest unfinished priority slot succeeds,
-		// cancel slower dead candidates immediately instead of waiting 8-12s for their timeouts!
-		for i := 0; i < len(cands); i++ {
-			if !done[i] {
-				break
-			}
-			if results[i].ok {
-				cancel()
-				return results[i], true
+	grace := s.effectiveSNIGraceWindow()
+	var (
+		best      sniProbeOutcome
+		bestScore int64
+		hasBest   bool
+		graceT    *time.Timer
+		graceCh   <-chan time.Time
+		failures  []sniProbeOutcome
+	)
+	stopGrace := func() {
+		if graceT != nil {
+			graceT.Stop()
+			graceT = nil
+			graceCh = nil
+		}
+	}
+	defer stopGrace()
+
+	for completed := 0; completed < len(cands); {
+		select {
+		case <-ctx.Done():
+			return sniProbeOutcome{}, false, nil
+		case <-graceCh:
+			cancel()
+			return best, hasBest, failures
+		case ev := <-ch:
+			completed++
+			if ev.out.ok {
+				score := ev.out.latMs + int64(ev.idx)*35
+				if !hasBest || score < bestScore {
+					best = ev.out
+					bestScore = score
+					hasBest = true
+				}
+				if graceT == nil {
+					if grace <= 0 {
+						cancel()
+						return best, true, failures
+					}
+					graceT = time.NewTimer(grace)
+					graceCh = graceT.C
+				}
+			} else {
+				failures = append(failures, ev.out)
 			}
 		}
 	}
-	return aiProbeCandidateResult{}, false
+	if ctx.Err() != nil {
+		return sniProbeOutcome{}, false, nil
+	}
+	if hasBest {
+		return best, true, failures
+	}
+	return sniProbeOutcome{}, false, failures
+}
+
+func (s *LocalServer) pickFirstParallelAI(ctx context.Context, cands []aiUpstreamCandidate, host, path, avoidIP string, requireClaude bool) (aiProbeCandidateResult, bool) {
+	winner, found, _ := s.pickFastestHealthySNI(ctx, cands, func(subCtx context.Context, c aiUpstreamCandidate) sniProbeOutcome {
+		var (
+			ip    string
+			latMs int64
+			ok    bool
+		)
+		if s.probeAIUpstreamHook != nil {
+			ip, latMs, ok = s.probeAIUpstreamHook(subCtx, c.URL, host, path, avoidIP, requireClaude)
+		} else {
+			ip, latMs, ok = s.probeAIUpstream(subCtx, c.URL, host, path, avoidIP)
+			if ok && requireClaude && !s.dohSupportsClaude(subCtx, c.URL) {
+				ok = false
+			}
+		}
+		return sniProbeOutcome{cand: c, ip: ip, latMs: latMs, ok: ok}
+	})
+	if !found {
+		return aiProbeCandidateResult{}, false
+	}
+	return aiProbeCandidateResult{cand: winner.cand, ip: winner.ip, latMs: winner.latMs, ok: true}, true
 }
 
 func baseAIProviderName(provider string) string {
@@ -1506,7 +1773,7 @@ func (s *LocalServer) probeGeminiUDP(ctx context.Context, udpAddr, avoidIP strin
 	if err != nil {
 		return "", 0, false
 	}
-	respWire, err := forwardRawUDP(qA, udpAddr, s.boundIfIdx())
+	respWire, err := forwardRawUDP(ctx, qA, udpAddr, s.boundIfIdx())
 	if err != nil {
 		return "", 0, false
 	}
@@ -1516,7 +1783,7 @@ func (s *LocalServer) probeGeminiUDP(ctx context.Context, udpAddr, avoidIP strin
 	}
 	for _, rawIP := range ips {
 		ip := rawIP.To4()
-		if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || isDirectGoogleIP(ip) {
+		if ip == nil || isSinkholedOrInvalidPublicIP(ip) || isDirectGoogleIP(ip) {
 			continue
 		}
 		ipStr := ip.String()
@@ -1562,16 +1829,20 @@ func (s *LocalServer) healGeminiUpstream(ctx context.Context, badIP string) bool
 	}
 	defer s.geminiHealing.Store(false)
 
+	startEpoch := s.aiEpoch.Load()
 	gemName, gemIP, gemLat, ok := s.findCleanGeminiProxy(ctx, strings.TrimSpace(badIP))
-	if !ok || gemIP == "" {
+	if !ok || gemIP == "" || ctx.Err() != nil {
 		return false
 	}
 
-	s.aiMu.RLock()
+	s.aiMu.Lock()
+	if s.aiEpoch.Load() != startEpoch {
+		s.aiMu.Unlock()
+		return false
+	}
 	mainURL := s.aiActiveURL
 	mainIP := strings.TrimSpace(s.aiStatus.ProxyIP)
 	mainName := baseAIProviderName(s.aiStatus.Provider)
-	s.aiMu.RUnlock()
 
 	label := gemName + " (Gemini)"
 	pinGemIP := gemIP
@@ -1586,13 +1857,23 @@ func (s *LocalServer) healGeminiUpstream(ctx context.Context, badIP string) bool
 		}
 	}
 
-	s.setActiveAI(mainURL, AIProviderStatus{
+	changed := s.aiActiveURL != mainURL || s.aiStatus.ProxyIP != mainIP || s.geminiProxyIP != pinGemIP
+	s.aiActiveURL = mainURL
+	s.aiStatus = AIProviderStatus{
 		Enabled:  s.aiUnlock.Load(),
 		Checked:  true,
 		Provider: label,
 		ProxyIP:  mainIP,
 		PingMs:   gemLat,
-	}, pinGemIP, pinGemName)
+	}
+	s.geminiProxyIP = pinGemIP
+	s.geminiProvider = pinGemName
+	s.aiConsecFails = 0
+	s.aiEpoch.Add(1)
+	s.aiMu.Unlock()
+	if changed {
+		s.flushAICache()
+	}
 
 	if badIP != "" {
 		log.Printf("[dns] AI Unlock: автопереключение Gemini после сбоя (%s) -> %s (%s, %d ms) — Claude/ChatGPT без разрыва", badIP, gemName, gemIP, gemLat)
@@ -1659,22 +1940,27 @@ func (s *LocalServer) refreshAIInternal(ctx context.Context, rotate bool) {
 		gemOK   bool
 		wg      sync.WaitGroup
 	)
+	stageCtx, stageCancel := context.WithCancel(ctx)
+	defer stageCancel()
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		fullRes, fullOK = s.pickFirstParallelAI(ctx, cands, "gemini.google.com", "/app", avoidIP, true)
+		fullRes, fullOK = s.pickFirstParallelAI(stageCtx, cands, "gemini.google.com", "/app", avoidIP, true)
+		if fullOK {
+			stageCancel()
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		mainRes, mainOK = s.pickFirstParallelAI(ctx, cands, "chatgpt.com", "/", avoidIP, true)
+		mainRes, mainOK = s.pickFirstParallelAI(stageCtx, cands, "chatgpt.com", "/", avoidIP, true)
 	}()
 	go func() {
 		defer wg.Done()
-		gemRes, gemOK = s.pickFirstParallelAI(ctx, geminiCands, "gemini.google.com", "/app", gemAvoid, false)
+		gemRes, gemOK = s.pickFirstParallelAI(stageCtx, geminiCands, "gemini.google.com", "/app", gemAvoid, false)
 	}()
 	wg.Wait()
 
-	if fullOK {
+	if fullOK && ctx.Err() == nil {
 		s.setActiveAI(fullRes.cand.URL, AIProviderStatus{
 			Enabled:  s.aiUnlock.Load(),
 			Checked:  true,
@@ -1742,6 +2028,9 @@ func (s *LocalServer) refreshAIInternal(ctx context.Context, rotate bool) {
 		return
 	}
 
+	if ctx.Err() != nil {
+		return
+	}
 	// No healthy SNI proxy found — disable dead-IP hijacking so browser doesn't time out endlessly
 	s.setActiveAI("", AIProviderStatus{
 		Enabled: s.aiUnlock.Load(),
@@ -1758,6 +2047,7 @@ func (s *LocalServer) setActiveAI(url string, st AIProviderStatus, geminiIP, gem
 	s.geminiProxyIP = geminiIP
 	s.geminiProvider = geminiProv
 	s.aiConsecFails = 0
+	s.aiEpoch.Add(1)
 	s.aiMu.Unlock()
 	if changed {
 		s.flushAICache()
@@ -1769,7 +2059,7 @@ func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, pat
 		return s.probeDirectAIHook(ctx, ipStr, host, path)
 	}
 	ip := net.ParseIP(strings.TrimSpace(ipStr)).To4()
-	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+	if ip == nil || isSinkholedOrInvalidPublicIP(ip) {
 		return 0, false
 	}
 	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1803,14 +2093,19 @@ func (s *LocalServer) probeDirectAIProxyIP(ctx context.Context, ipStr, host, pat
 		return 0, false
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
 	if isGoogleSorryOrRateLimited(resp, body) {
 		return 0, false
 	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 500 {
+	if isHealthyProbeHTTPStatus(resp.StatusCode) {
 		return time.Since(start).Milliseconds(), true
 	}
 	return 0, false
+}
+
+// isHealthyProbeHTTPStatus accepts normal app responses and rejects proxy/geo/missing errors.
+func isHealthyProbeHTTPStatus(code int) bool {
+	return code >= 200 && code < 500 && code != http.StatusNotFound && code != http.StatusProxyAuthRequired && code != http.StatusMisdirectedRequest && code != http.StatusUnavailableForLegalReasons
 }
 
 // RefreshAIUpstreamPeriodic checks the currently pinned AI/Gemini SNI-proxy IP(s) directly (anti-ban stickiness).
@@ -1832,6 +2127,7 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 	proxyIP := strings.TrimSpace(s.aiStatus.ProxyIP)
 	geminiIP := strings.TrimSpace(s.geminiProxyIP)
 	provider := s.aiStatus.Provider
+	epoch := s.aiEpoch.Load()
 	s.aiMu.RUnlock()
 
 	if (activeURL != "" && proxyIP != "") || geminiIP != "" {
@@ -1879,6 +2175,9 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 
 		// Targeted instant failover for Gemini when main AI (Claude/ChatGPT) is still healthy
 		if !gemOK && mainOK && proxyIP != "" {
+			if ctx.Err() != nil || s.aiEpoch.Load() != epoch {
+				return
+			}
 			badGemIP := geminiIP
 			if badGemIP == "" {
 				badGemIP = proxyIP
@@ -1892,23 +2191,35 @@ func (s *LocalServer) RefreshAIUpstreamPeriodic(ctx context.Context) {
 			}
 		}
 
+		if ctx.Err() != nil || s.aiEpoch.Load() != epoch {
+			return
+		}
 		if mainOK && gemOK {
 			s.aiMu.Lock()
-			s.aiConsecFails = 0
-			if latMs > 0 {
-				s.aiStatus.PingMs = latMs
+			if s.aiEpoch.Load() == epoch {
+				s.aiConsecFails = 0
+				if latMs > 0 {
+					s.aiStatus.PingMs = latMs
+				}
+				s.aiStatus.Checked = true
 			}
-			s.aiStatus.Checked = true
 			s.aiMu.Unlock()
 			return
 		}
 		s.aiMu.Lock()
+		if s.aiEpoch.Load() != epoch {
+			s.aiMu.Unlock()
+			return
+		}
 		s.aiConsecFails++
 		fails := s.aiConsecFails
 		s.aiMu.Unlock()
 		if fails < 2 {
 			return
 		}
+	}
+	if ctx.Err() != nil || s.aiEpoch.Load() != epoch {
+		return
 	}
 	s.RefreshAIUpstream(ctx)
 }
@@ -1976,6 +2287,9 @@ func (s *LocalServer) RunAIRefreshLoop(ctx context.Context) {
 }
 
 func (s *LocalServer) probeAIUpstream(ctx context.Context, dohURL, host, path, avoidIP string) (string, int64, bool) {
+	if s.Resolver == nil {
+		return "", 0, false
+	}
 	qA, err := encodeDNSQuery(host, TypeA)
 	if err != nil {
 		return "", 0, false
@@ -2002,7 +2316,7 @@ func (s *LocalServer) probeAIUpstream(ctx context.Context, dohURL, host, path, a
 		}
 		for _, rawIP := range ips {
 			ip := rawIP.To4()
-			if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() {
+			if ip == nil || isSinkholedOrInvalidPublicIP(ip) {
 				continue
 			}
 			if host == "gemini.google.com" && isDirectGoogleIP(ip) {
@@ -2036,7 +2350,10 @@ func isGoogleSorryOrRateLimited(resp *http.Response, body []byte) bool {
 	}
 	if len(body) > 0 {
 		bl := strings.ToLower(string(body))
-		if strings.Contains(bl, "unusual traffic from your computer network") || strings.Contains(bl, "google.com/sorry") {
+		if strings.Contains(bl, "unusual traffic from your computer network") ||
+			strings.Contains(bl, "google.com/sorry") ||
+			strings.Contains(bl, "необычный трафик") ||
+			strings.Contains(bl, "подозрительный трафик") {
 			return true
 		}
 	}
@@ -2076,11 +2393,27 @@ func isDirectGoogleIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return (ip[0] == 142 && (ip[1] == 250 || ip[1] == 251)) ||
-		(ip[0] == 172 && ip[1] == 217) ||
-		(ip[0] == 216 && ip[1] == 58) ||
-		(ip[0] == 74 && ip[1] == 125) ||
-		(ip[0] == 64 && ip[1] == 233)
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	return (v4[0] == 142 && (v4[1] == 250 || v4[1] == 251)) ||
+		(v4[0] == 172 && v4[1] == 217) ||
+		(v4[0] == 216 && v4[1] == 58) ||
+		(v4[0] == 74 && v4[1] == 125) ||
+		(v4[0] == 64 && v4[1] == 233)
+}
+
+func validateLoopbackListenAddr(addr string) error {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid dns listen address %q: %w", addr, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("refusing to bind local dns listener to non-loopback address %q", addr)
+	}
+	return nil
 }
 
 // LocalServerReady reports listener bind results from ListenAndServeReady.
@@ -2108,11 +2441,26 @@ func (s *LocalServer) ListenAndServeReady(ctx context.Context, ready chan<- Loca
 		default:
 		}
 	}
+	if err := validateLoopbackListenAddr(s.ListenAddr); err != nil {
+		notify(LocalServerReady{Err: err})
+		return err
+	}
+	if s.ListenAddrV6 != "" {
+		if err := validateLoopbackListenAddr(s.ListenAddrV6); err != nil {
+			notify(LocalServerReady{Err: err})
+			return err
+		}
+	}
 	pc4, err := net.ListenPacket("udp4", s.ListenAddr)
 	if err != nil {
 		notify(LocalServerReady{Err: err})
 		return err
 	}
+	if s.Resolver != nil {
+		s.Resolver.DisableSystemFallback.Store(true)
+	}
+	s.setServerCtx(ctx)
+	defer s.clearServerCtx()
 	go func() {
 		<-ctx.Done()
 		_ = pc4.Close()
@@ -2167,14 +2515,26 @@ func (s *LocalServer) serveTCPListener(ctx context.Context, ln net.Listener) {
 			if ctx.Err() != nil {
 				return
 			}
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
 			continue
 		}
 		select {
-		case s.sem <- struct{}{}:
+		case s.tcpSem <- struct{}{}:
 			go func(c net.Conn) {
+				stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
 				defer func() {
+					stopClose()
 					_ = c.Close()
-					<-s.sem
+					if r := recover(); r != nil {
+						log.Printf("[dns] panic in TCP DNS worker: %v", r)
+					}
+					<-s.tcpSem
 				}()
 				s.serveTCPConn(ctx, c)
 			}(conn)
@@ -2185,7 +2545,7 @@ func (s *LocalServer) serveTCPListener(ctx context.Context, ln net.Listener) {
 }
 
 func (s *LocalServer) serveTCPConn(ctx context.Context, conn net.Conn) {
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
 		return
@@ -2198,6 +2558,7 @@ func (s *LocalServer) serveTCPConn(ctx context.Context, conn net.Conn) {
 	if _, err := io.ReadFull(conn, query); err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 	resp, ok := s.resolveWireQuery(ctx, query)
 	if !ok || len(resp) < 12 || len(resp) > 65535 {
 		return
@@ -2209,23 +2570,36 @@ func (s *LocalServer) serveTCPConn(ctx context.Context, conn net.Conn) {
 }
 
 func (s *LocalServer) servePacketConn(ctx context.Context, pc net.PacketConn) {
-	buf := make([]byte, 2048)
+	buf := make([]byte, 4096)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
+			timer := time.NewTimer(10 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
 			continue
 		}
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
+		maxUDPPayload := parseEDNS0PayloadSize(pkt)
 
 		// Fast path: serve cache hits inline without spawning a goroutine (<0.05ms!),
 		// bypassing cache for TCPBoost hosts so runtime readiness toggles apply instantly.
 		if qname, qtype, ok := parseQuestion(pkt); ok {
 			if _, boosted := s.matchTCPBoost(qname); !boosted {
 				if cached, hit := s.getCached(qname, qtype, pkt[0], pkt[1]); hit {
+					if len(cached) > maxUDPPayload {
+						if trunc := buildTruncatedReply(cached, pkt); trunc != nil {
+							cached = trunc
+						}
+					}
 					_, _ = pc.WriteTo(cached, addr)
 					continue
 				}
@@ -2234,38 +2608,129 @@ func (s *LocalServer) servePacketConn(ctx context.Context, pc net.PacketConn) {
 
 		// Bounded concurrency for network upstream lookups
 		select {
-		case s.sem <- struct{}{}:
-			go func(p []byte, a net.Addr) {
-				defer func() { <-s.sem }()
-				s.handleQuery(ctx, pc, a, p)
-			}(pkt, addr)
+		case s.udpSem <- struct{}{}:
+			go func(p []byte, a net.Addr, maxLen int) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[dns] panic in UDP DNS worker: %v", r)
+					}
+					<-s.udpSem
+				}()
+				s.handleQueryWithMaxSize(ctx, pc, a, p, maxLen)
+			}(pkt, addr, maxUDPPayload)
 		default:
 			// Drop excess burst packet cleanly instead of exhausting memory/goroutines
 		}
 	}
 }
 
+func (s *LocalServer) setServerCtx(ctx context.Context) {
+	s.serverCtxMu.Lock()
+	s.serverCtx = ctx
+	s.serverCtxMu.Unlock()
+}
+
+func (s *LocalServer) clearServerCtx() {
+	s.serverCtxMu.Lock()
+	s.serverCtx = nil
+	s.serverCtxMu.Unlock()
+}
+
+func (s *LocalServer) activeServerCtx() context.Context {
+	s.serverCtxMu.RLock()
+	ctx := s.serverCtx
+	s.serverCtxMu.RUnlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func clampReplyTTL(msg []byte, maxTTLSec uint32) {
+	if len(msg) < 12 {
+		return
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(msg[8:10]))
+	arCount := int(binary.BigEndian.Uint16(msg[10:12]))
+	pos := 12
+	var err error
+	for i := 0; i < qdCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+4 > len(msg) {
+			return
+		}
+		pos += 4
+	}
+	totalRR := anCount + nsCount + arCount
+	for i := 0; i < totalRR; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+10 > len(msg) {
+			return
+		}
+		rrType := binary.BigEndian.Uint16(msg[pos : pos+2])
+		rdLen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		if pos+10+rdLen > len(msg) {
+			return
+		}
+		// Never mutate EDNS0 OPT pseudo-RR (type 41): its TTL field encodes extended RCODE + flags.
+		if rrType != 41 {
+			if cur := binary.BigEndian.Uint32(msg[pos+4 : pos+8]); cur > maxTTLSec {
+				binary.BigEndian.PutUint32(msg[pos+4:pos+8], maxTTLSec)
+			}
+		}
+		pos += 10 + rdLen
+	}
+}
+
 func (s *LocalServer) getCached(qname string, qtype uint16, txID0, txID1 byte) ([]byte, bool) {
+	resp, state, _ := s.getCachedSWR(qname, qtype, txID0, txID1)
+	if state != cacheHitFresh {
+		return nil, false
+	}
+	return resp, true
+}
+
+func (s *LocalServer) getCachedSWR(qname string, qtype uint16, txID0, txID1 byte) ([]byte, cacheLookupState, bool) {
 	key := dnsCacheKey{qname: qname, qtype: qtype}
 	now := time.Now()
 	s.cacheMu.RLock()
 	ent, ok := s.cache[key]
 	s.cacheMu.RUnlock()
-	if !ok || now.After(ent.expiresAt) || len(ent.wire) < 12 {
-		return nil, false
+	if !ok || len(ent.wire) < 12 {
+		return nil, cacheMiss, false
 	}
-	out := make([]byte, len(ent.wire))
-	copy(out, ent.wire)
-	out[0], out[1] = txID0, txID1
-	return out, true
+	if !now.After(ent.expiresAt) {
+		out := make([]byte, len(ent.wire))
+		copy(out, ent.wire)
+		out[0], out[1] = txID0, txID1
+		return out, cacheHitFresh, false
+	}
+	if !ent.staleUntil.IsZero() && now.Before(ent.staleUntil) {
+		out := make([]byte, len(ent.wire))
+		copy(out, ent.wire)
+		clampReplyTTL(out, dnsStaleReplyTTL)
+		out[0], out[1] = txID0, txID1
+		return out, cacheHitStale, !now.Before(ent.nextSWRAt)
+	}
+	return nil, cacheMiss, false
 }
 
 func (s *LocalServer) putCached(qname string, qtype uint16, resp []byte, isAI bool) {
-	s.putCachedTTL(qname, qtype, resp, isAI, 0)
+	s.putCachedTTLIfGen(qname, qtype, resp, isAI, 0, 0)
 }
 
 func (s *LocalServer) putCachedTTL(qname string, qtype uint16, resp []byte, isAI bool, maxTTLSec uint32) {
+	s.putCachedTTLIfGen(qname, qtype, resp, isAI, maxTTLSec, 0)
+}
+
+func (s *LocalServer) putCachedTTLIfGen(qname string, qtype uint16, resp []byte, isAI bool, maxTTLSec uint32, expectedGen uint64) {
 	if len(resp) < 12 {
+		return
+	}
+	// Never cache truncated (TC=1) replies.
+	if resp[2]&0x02 != 0 {
 		return
 	}
 	// Only cache NOERROR (rcode 0) or NXDOMAIN (rcode 3) responses
@@ -2290,51 +2755,184 @@ func (s *LocalServer) putCachedTTL(qname string, qtype uint16, resp []byte, isAI
 	copy(wire, resp)
 	wire[0], wire[1] = 0, 0
 
+	key := dnsCacheKey{qname: qname, qtype: qtype}
 	now := time.Now()
+	expiresAt := now.Add(time.Duration(ttlSec) * time.Second)
+	var staleUntil time.Time
+	if !isAI && rcode == 0 && (maxTTLSec == 0 || maxTTLSec >= 30) {
+		staleUntil = expiresAt.Add(dnsStaleGrace)
+	}
 	s.cacheMu.Lock()
-	if len(s.cache) >= maxDNSCacheEntries {
+	if expectedGen != 0 && s.cacheGen.Load() != expectedGen {
+		s.cacheMu.Unlock()
+		return
+	}
+	if prev, exists := s.cache[key]; exists {
+		s.cacheBytes -= len(prev.wire)
+		if s.cacheBytes < 0 {
+			s.cacheBytes = 0
+		}
+		delete(s.cache, key)
+	}
+	if len(s.cache) >= maxDNSCacheEntries || s.cacheBytes+len(wire) > maxDNSCacheBytes {
 		for k, v := range s.cache {
-			if now.After(v.expiresAt) {
+			trulyExpired := (!v.staleUntil.IsZero() && now.After(v.staleUntil)) || (v.staleUntil.IsZero() && now.After(v.expiresAt))
+			if trulyExpired {
+				s.cacheBytes -= len(v.wire)
 				delete(s.cache, k)
 			}
 		}
-		if len(s.cache) >= maxDNSCacheEntries {
-			// Evict roughly half when still full
-			n := 0
-			for k := range s.cache {
-				delete(s.cache, k)
-				n++
-				if n >= maxDNSCacheEntries/2 {
-					break
-				}
-			}
+		if s.cacheBytes < 0 {
+			s.cacheBytes = 0
 		}
 	}
-	s.cache[dnsCacheKey{qname: qname, qtype: qtype}] = dnsCacheEntry{
-		wire:      wire,
-		expiresAt: now.Add(time.Duration(ttlSec) * time.Second),
-		isAI:      isAI,
+	if len(s.cache) >= maxDNSCacheEntries || s.cacheBytes+len(wire) > maxDNSCacheBytes {
+		for k, v := range s.cache {
+			if now.After(v.expiresAt) {
+				s.cacheBytes -= len(v.wire)
+				delete(s.cache, k)
+			}
+		}
+		if s.cacheBytes < 0 {
+			s.cacheBytes = 0
+		}
+	}
+	if len(s.cache) >= maxDNSCacheEntries || s.cacheBytes+len(wire) > maxDNSCacheBytes {
+		type cacheItem struct {
+			key       dnsCacheKey
+			expiresAt time.Time
+			size      int
+		}
+		items := make([]cacheItem, 0, len(s.cache))
+		for k, v := range s.cache {
+			items = append(items, cacheItem{key: k, expiresAt: v.expiresAt, size: len(v.wire)})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			return items[i].expiresAt.Before(items[j].expiresAt)
+		})
+		for _, it := range items {
+			if len(s.cache) < maxDNSCacheEntries && s.cacheBytes+len(wire) <= maxDNSCacheBytes {
+				break
+			}
+			delete(s.cache, it.key)
+			s.cacheBytes -= it.size
+		}
+		if s.cacheBytes < 0 {
+			s.cacheBytes = 0
+		}
+	}
+	if len(wire) <= maxDNSCacheBytes {
+		s.cache[key] = dnsCacheEntry{
+			wire:       wire,
+			expiresAt:  expiresAt,
+			staleUntil: staleUntil,
+			isAI:       isAI,
+		}
+		s.cacheBytes += len(wire)
 	}
 	s.cacheMu.Unlock()
 }
 
+func (s *LocalServer) triggerSWRRefresh(qname string, qtype uint16, query []byte) {
+	if s == nil || s.swrSem == nil {
+		return
+	}
+	key := dnsCacheKey{qname: qname, qtype: qtype}
+	gen := s.cacheGen.Load()
+	s.swrMu.Lock()
+	if s.swrInFlight == nil {
+		s.swrInFlight = make(map[dnsCacheKey]struct{})
+	}
+	if _, busy := s.swrInFlight[key]; busy {
+		s.swrMu.Unlock()
+		return
+	}
+	s.swrInFlight[key] = struct{}{}
+	s.swrMu.Unlock()
+
+	select {
+	case s.swrSem <- struct{}{}:
+	default:
+		s.swrMu.Lock()
+		delete(s.swrInFlight, key)
+		s.swrMu.Unlock()
+		return
+	}
+
+	qCopy := append([]byte(nil), query...)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[dns] panic in SWR DNS refresh: %v", r)
+			}
+			<-s.swrSem
+			s.swrMu.Lock()
+			delete(s.swrInFlight, key)
+			s.swrMu.Unlock()
+		}()
+		baseCtx := s.activeServerCtx()
+		if baseCtx.Err() != nil {
+			return
+		}
+		rCtx, cancel := context.WithTimeout(baseCtx, 4*time.Second)
+		defer cancel()
+		if _, ok := s.resolveWireQueryUncached(rCtx, qCopy, gen); !ok {
+			s.cacheMu.Lock()
+			if s.cacheGen.Load() == gen {
+				if ent, exists := s.cache[key]; exists {
+					ent.nextSWRAt = time.Now().Add(5 * time.Second)
+					s.cache[key] = ent
+				}
+			}
+			s.cacheMu.Unlock()
+		}
+	}()
+}
+
+// FlushCache clears all in-memory DNS and clean Twitch CDN caches and triggers OnCacheFlushed.
+func (s *LocalServer) FlushCache() {
+	if s == nil {
+		return
+	}
+	s.flushAllCache()
+}
+
+func (s *LocalServer) notifyCacheFlushed() {
+	if s == nil || s.OnCacheFlushed == nil {
+		return
+	}
+	if !s.flushNotifyPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.flushNotifyPending.Store(false)
+		s.OnCacheFlushed()
+	}()
+}
+
 func (s *LocalServer) flushAllCache() {
 	s.cacheMu.Lock()
+	s.cacheGen.Add(1)
 	clear(s.cache)
+	s.cacheBytes = 0
 	s.cacheMu.Unlock()
 	s.twitchCleanMu.Lock()
 	clear(s.twitchCleanCache)
 	s.twitchCleanMu.Unlock()
-	if s.OnCacheFlushed != nil {
-		go s.OnCacheFlushed()
-	}
+	s.notifyCacheFlushed()
 }
 
 func (s *LocalServer) rememberTwitchCleanIPs(qname string, ips []net.IP) {
 	if s == nil {
 		return
 	}
-	clean := filterCleanTwitchCloudFrontIPs(ips)
+	filtered := make([]net.IP, 0, len(ips))
+	for _, ip := range ips {
+		if ip != nil && !isSinkholedOrInvalidPublicIP(ip) {
+			filtered = append(filtered, ip)
+		}
+	}
+	clean := filterCleanTwitchCloudFrontIPs(filtered)
 	if len(clean) == 0 {
 		return
 	}
@@ -2395,15 +2993,18 @@ func (s *LocalServer) getTwitchCleanIPs(qname string) []net.IP {
 
 func (s *LocalServer) flushAICache() {
 	s.cacheMu.Lock()
+	s.cacheGen.Add(1)
 	for k, v := range s.cache {
 		if v.isAI || isAIDomain(k.qname) || isTwitchManifestDomain(k.qname) || isSpotifyUnlockDomain(k.qname) {
+			s.cacheBytes -= len(v.wire)
+			if s.cacheBytes < 0 {
+				s.cacheBytes = 0
+			}
 			delete(s.cache, k)
 		}
 	}
 	s.cacheMu.Unlock()
-	if s.OnCacheFlushed != nil {
-		go s.OnCacheFlushed()
-	}
+	s.notifyCacheFlushed()
 }
 
 func extractMinTTL(msg []byte) uint32 {
@@ -2448,10 +3049,63 @@ func extractMinTTL(msg []byte) uint32 {
 	return minTTL
 }
 
-func (s *LocalServer) handleQuery(ctx context.Context, pc net.PacketConn, clientAddr net.Addr, query []byte) {
+func (s *LocalServer) handleQueryWithMaxSize(ctx context.Context, pc net.PacketConn, clientAddr net.Addr, query []byte, maxUDPPayload int) {
 	if resp, ok := s.resolveWireQuery(ctx, query); ok {
+		if maxUDPPayload > 0 && len(resp) > maxUDPPayload {
+			if trunc := buildTruncatedReply(resp, query); trunc != nil {
+				resp = trunc
+			}
+		}
 		_, _ = pc.WriteTo(resp, clientAddr)
 	}
+}
+
+func (s *LocalServer) evaluateDoHResponse(qtype uint16, metaHost, twitchCDNHost bool, resp []byte, err error) dohEvalResult {
+	if err != nil || len(resp) < 12 {
+		return dohEvalResult{kind: dohEvalSkip}
+	}
+	rcode := resp[3] & 0x0F
+	if rcode == 2 || rcode == 5 { // SERVFAIL or REFUSED -> try next upstream
+		return dohEvalResult{kind: dohEvalErrStatus, resp: resp}
+	}
+	var decodedIPs []net.IP
+	if qtype == TypeA && rcode == 0 {
+		ips, _, derr := decodeDNSResponse(resp)
+		if derr != nil {
+			return dohEvalResult{kind: dohEvalSkip}
+		}
+		if len(ips) == 0 {
+			return dohEvalResult{kind: dohEvalEmptyA, resp: resp}
+		}
+		if allSinkholedOrInvalidPublicIPs(ips) {
+			// Do not cache or fall back to loopback/private DNS-rebinding answers.
+			return dohEvalResult{kind: dohEvalSinkhole}
+		}
+		decodedIPs = ips
+	}
+	if metaHost {
+		if qtype == TypeA {
+			if allBlackholedMetaIPs(decodedIPs) {
+				return dohEvalResult{kind: dohEvalMetaFallback, resp: resp}
+			}
+		} else if qtype == TypeHTTPS {
+			if hintIPs, _, herr := decodeHTTPSResponse(resp); herr == nil && allBlackholedMetaIPs(hintIPs) {
+				return dohEvalResult{kind: dohEvalMetaFallback, resp: resp}
+			}
+		}
+	}
+	if twitchCDNHost {
+		if qtype == TypeA {
+			if allThrottledTwitchCloudFrontIPs(decodedIPs) {
+				return dohEvalResult{kind: dohEvalTwitchFallback, resp: resp}
+			}
+		} else if qtype == TypeHTTPS {
+			if hintIPs, _, herr := decodeHTTPSResponse(resp); herr == nil && allThrottledTwitchCloudFrontIPs(hintIPs) {
+				return dohEvalResult{kind: dohEvalTwitchFallback, resp: resp}
+			}
+		}
+	}
+	return dohEvalResult{kind: dohEvalAccept, resp: resp, decodedIPs: decodedIPs}
 }
 
 func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byte, bool) {
@@ -2487,14 +3141,39 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 		}
 	}
 
-	if cached, hit := s.getCached(qname, qtype, txID0, txID1); hit {
+	if cached, state, needRefresh := s.getCachedSWR(qname, qtype, txID0, txID1); state != cacheMiss {
+		if state == cacheHitStale && needRefresh {
+			s.triggerSWRRefresh(qname, qtype, query)
+		}
 		return cached, true
 	}
 
-	// Keep Russian and local domains fast and CDN-local via Yandex DNS (77.88.8.8)
+	return s.resolveWireQueryUncached(ctx, query, 0)
+}
+
+func (s *LocalServer) resolveWireQueryUncached(ctx context.Context, query []byte, expectedGen uint64) ([]byte, bool) {
+	if len(query) < 12 {
+		return nil, false
+	}
+	qname, qtype, ok := parseQuestion(query)
+	if !ok {
+		return nil, false
+	}
+	txID0, txID1 := query[0], query[1]
+
+	// Never leak local/LAN/private reverse DNS queries to Yandex DNS or external DoH.
+	if isLocalOnly(qname) {
+		if nx := buildNXDOMAIN(query); nx != nil {
+			s.putCachedTTLIfGen(qname, qtype, nx, false, 30, expectedGen)
+			return nx, true
+		}
+		return nil, false
+	}
+
+	// Keep Russian domains fast and CDN-local via Yandex DNS (77.88.8.8)
 	if isRussianOrLocal(qname) {
-		if resp, err := forwardRawUDP(query, s.ruUpstream, s.boundIfIdx()); err == nil {
-			s.putCached(qname, qtype, resp, false)
+		if resp, err := forwardRawUDP(ctx, query, s.ruUpstream, s.boundIfIdx()); err == nil {
+			s.putCachedTTLIfGen(qname, qtype, resp, false, 0, expectedGen)
 			return resp, true
 		}
 	}
@@ -2522,7 +3201,7 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 			}
 			if qtype == TypeA {
 				if pinnedResp := buildSingleAResponse(query, geminiPinnedIP, 120); pinnedResp != nil {
-					s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+					s.putCachedTTLIfGen(qname, qtype, pinnedResp, true, 120, expectedGen)
 					return pinnedResp, true
 				}
 			}
@@ -2542,9 +3221,11 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 			var resp []byte
 			var err error
 			if strings.HasPrefix(activeURL, "udp://") {
-				resp, err = forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://"), s.boundIfIdx())
-			} else {
+				resp, err = forwardRawUDP(aiCtx, query, strings.TrimPrefix(activeURL, "udp://"), s.boundIfIdx())
+			} else if s.Resolver != nil {
 				resp, err = s.Resolver.doDoHPost(aiCtx, activeURL, dohQuery)
+			} else {
+				err = errors.New("resolver nil")
 			}
 			aiCancel()
 
@@ -2558,15 +3239,15 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 						}
 						if checked && pinnedIP != nil && ip4 != nil && !isDirectMajorCDNOrGoogleIP(ip4) && !ip4.Equal(pinnedIP) {
 							if pinnedResp := buildSingleAResponse(query, pinnedIP, 120); pinnedResp != nil {
-								s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+								s.putCachedTTLIfGen(qname, qtype, pinnedResp, true, 120, expectedGen)
 								return pinnedResp, true
 							}
 						}
 					}
 					if !checked {
-						s.putCachedTTL(qname, qtype, resp, true, 5)
+						s.putCachedTTLIfGen(qname, qtype, resp, true, 5, expectedGen)
 					} else {
-						s.putCached(qname, qtype, resp, true)
+						s.putCachedTTLIfGen(qname, qtype, resp, true, 0, expectedGen)
 					}
 					resp[0], resp[1] = txID0, txID1
 					return resp, true
@@ -2580,7 +3261,7 @@ func (s *LocalServer) resolveWireQuery(ctx context.Context, query []byte) ([]byt
 					log.Printf("[dns] AI Smart-DoH (%s) не ответил вовремя — откат на проверенный IP %s", qname, pinnedIP)
 				}
 				if pinnedResp := buildSingleAResponse(query, pinnedIP, 60); pinnedResp != nil {
-					s.putCachedTTL(qname, qtype, pinnedResp, true, 60)
+					s.putCachedTTLIfGen(qname, qtype, pinnedResp, true, 60, expectedGen)
 					return pinnedResp, true
 				}
 			}
@@ -2607,40 +3288,45 @@ aiFallbackDoH:
 			// instead of waiting 300-600 ms (or 2.5 s timeout) for a DoH lookup to xbox-dns.ru on every TTL expiry!
 			if qtype == TypeA && twChecked && twPinnedIP != nil {
 				if pinnedResp := buildSingleAResponse(query, twPinnedIP, 120); pinnedResp != nil {
-					s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+					s.putCachedTTLIfGen(qname, qtype, pinnedResp, true, 120, expectedGen)
 					return pinnedResp, true
 				}
 			}
 			twCtx, twCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 			if strings.HasPrefix(activeURL, "udp://") {
-				if resp, err := forwardRawUDP(query, strings.TrimPrefix(activeURL, "udp://"), s.boundIfIdx()); err == nil {
+				if resp, err := forwardRawUDP(twCtx, query, strings.TrimPrefix(activeURL, "udp://"), s.boundIfIdx()); err == nil {
 					if ips, ok := isValidSmartDoHReply(resp, qtype); ok && (qtype != TypeA || !allUnspecifiedIPs(ips)) {
 						twCancel()
 						if !twChecked {
-							s.putCachedTTL(qname, qtype, resp, true, 5)
+							s.putCachedTTLIfGen(qname, qtype, resp, true, 5, expectedGen)
 						} else {
-							s.putCached(qname, qtype, resp, true)
+							s.putCachedTTLIfGen(qname, qtype, resp, true, 0, expectedGen)
 						}
 						return resp, true
 					}
 				}
-			} else if resp, err := s.Resolver.doDoHPost(twCtx, activeURL, dohQuery); err == nil {
-				if ips, ok := isValidSmartDoHReply(resp, qtype); ok && (qtype != TypeA || !allUnspecifiedIPs(ips)) {
-					twCancel()
-					if !twChecked {
-						s.putCachedTTL(qname, qtype, resp, true, 5)
-					} else {
-						s.putCached(qname, qtype, resp, true)
+			} else if s.Resolver != nil {
+				if resp, err := s.Resolver.doDoHPost(twCtx, activeURL, dohQuery); err == nil {
+					if ips, ok := isValidSmartDoHReply(resp, qtype); ok && (qtype != TypeA || !allUnspecifiedIPs(ips)) {
+						twCancel()
+						if !twChecked {
+							s.putCachedTTLIfGen(qname, qtype, resp, true, 5, expectedGen)
+						} else {
+							s.putCachedTTLIfGen(qname, qtype, resp, true, 0, expectedGen)
+						}
+						resp[0], resp[1] = txID0, txID1
+						return resp, true
 					}
-					resp[0], resp[1] = txID0, txID1
-					return resp, true
 				}
 			}
 			twCancel()
 			for _, udpAddr := range twitchUDPFallbacks {
-				if resp, err := forwardRawUDP(query, udpAddr, s.boundIfIdx()); err == nil {
+				twUDPCtx, twUDPCancel := context.WithTimeout(ctx, 2*time.Second)
+				resp, err := forwardRawUDP(twUDPCtx, query, udpAddr, s.boundIfIdx())
+				twUDPCancel()
+				if err == nil {
 					if ips, ok := isValidSmartDoHReply(resp, qtype); ok && (qtype != TypeA || !allUnspecifiedIPs(ips)) {
-						s.putCached(qname, qtype, resp, true)
+						s.putCachedTTLIfGen(qname, qtype, resp, true, 0, expectedGen)
 						return resp, true
 					}
 				}
@@ -2664,19 +3350,25 @@ aiFallbackDoH:
 			}
 			if qtype == TypeA && spChecked && spPinnedIP != nil {
 				if pinnedResp := buildSingleAResponse(query, spPinnedIP, 120); pinnedResp != nil {
-					s.putCachedTTL(qname, qtype, pinnedResp, true, 120)
+					s.putCachedTTLIfGen(qname, qtype, pinnedResp, true, 120, expectedGen)
 					return pinnedResp, true
 				}
 			}
-			spCtx, spCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-			resp, err := s.Resolver.doDoHPost(spCtx, activeURL, dohQuery)
-			spCancel()
+			var resp []byte
+			var err error
+			if s.Resolver != nil {
+				spCtx, spCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				resp, err = s.Resolver.doDoHPost(spCtx, activeURL, dohQuery)
+				spCancel()
+			} else {
+				err = errors.New("resolver nil")
+			}
 			if err == nil {
 				if ips, ok := isValidSmartDoHReply(resp, qtype); ok && (qtype != TypeA || (!allUnspecifiedIPs(ips) && !isDirectSpotifyOrFastlyIP(ips[0].To4()))) {
 					if !spChecked {
-						s.putCachedTTL(qname, qtype, resp, true, 5)
+						s.putCachedTTLIfGen(qname, qtype, resp, true, 5, expectedGen)
 					} else {
-						s.putCached(qname, qtype, resp, true)
+						s.putCachedTTLIfGen(qname, qtype, resp, true, 0, expectedGen)
 					}
 					resp[0], resp[1] = txID0, txID1
 					return resp, true
@@ -2694,13 +3386,13 @@ aiFallbackDoH:
 		if fbIP := net.ParseIP(strings.TrimSpace(fbIPStr)).To4(); fbIP != nil {
 			if qtype == TypeHTTPS || qtype == TypeAAAA {
 				if empty := buildEmptyNOERROR(query); empty != nil {
-					s.putCachedTTL(qname, qtype, empty, false, 120)
+					s.putCachedTTLIfGen(qname, qtype, empty, false, 120, expectedGen)
 					return empty, true
 				}
 			}
 			if qtype == TypeA {
 				if pinnedResp := buildSingleAResponse(query, fbIP, 120); pinnedResp != nil {
-					s.putCachedTTL(qname, qtype, pinnedResp, false, 120)
+					s.putCachedTTLIfGen(qname, qtype, pinnedResp, false, 120, expectedGen)
 					return pinnedResp, true
 				}
 			}
@@ -2709,7 +3401,7 @@ aiFallbackDoH:
 
 	// Foreign IPv6-Guard: if startup probe confirmed ISP's foreign IPv6 is broken/blocked while IPv4 works,
 	// return clean NODATA for foreign AAAA so browsers skip 3-second Happy Eyeballs stalls (.ru keeps IPv6!).
-	if qtype == TypeAAAA && s.antiDropECH.Load() && s.ipv6SuppressForeign.Load() {
+	if qtype == TypeAAAA && s.antiDropECH.Load() && s.ipv6SuppressForeign.Load() && !isRussianOrLocal(qname) {
 		if empty := buildEmptyNOERROR(query); empty != nil {
 			return empty, true
 		}
@@ -2722,24 +3414,25 @@ aiFallbackDoH:
 	if isRobloxThumbnailAlias(qname) {
 		if qtype == TypeHTTPS {
 			if empty := buildEmptyNOERROR(query); empty != nil {
-				s.putCachedTTL(qname, qtype, empty, false, 120)
+				s.putCachedTTLIfGen(qname, qtype, empty, false, 120, expectedGen)
 				return empty, true
 			}
 		}
-		if qtype == TypeA {
+		if qtype == TypeA && s.Resolver != nil {
 			akCtx, akCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 			akRes, akErr := s.Resolver.resolveDoHAOnly(akCtx, robloxThumbnailAkamaiHost, s.Resolver.upstreamsForHost(robloxThumbnailAkamaiHost))
 			akCancel()
 			if akErr == nil && akRes != nil && len(akRes.IPs) > 0 {
 				if synthResp := buildAResponse(query, akRes.IPs, 120); synthResp != nil {
-					s.putCachedTTL(qname, qtype, synthResp, false, 120)
+					s.putCachedTTLIfGen(qname, qtype, synthResp, false, 120, expectedGen)
 					return synthResp, true
 				}
 			}
 		}
 	}
 
-	// Independent per-upstream timeout (1.8s each) so a hung upstream fails over cleanly;
+	// Independent per-upstream timeout (1.8s each) with hedged DoH (80ms delay on top 2 upstreams)
+	// so a slow primary fails over fast with zero extra traffic when the primary is snappy.
 	// Meta domains try ControlD p0 -> Cloudflare -> Quad9 first and skip RKN-blackholed 31.13.x / 157.240.205.x POPs;
 	// Roblox CDN domains try Quad9 -> ControlD p0 first, and ANY TypeA NOERROR reply with 0 A records (e.g.
 	// tr.rbxcdn.com -> trns1.rbxcdn.com NODATA under RU ECS) fails over to the next upstream instead of caching empty!
@@ -2750,96 +3443,131 @@ aiFallbackDoH:
 	var twitchFallbackResp []byte
 	var emptyAFallbackResp []byte
 	var errStatusFallbackResp []byte
-	for _, up := range s.Resolver.upstreamsForHost(qname) {
-		upCtx, upCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
-		resp, err := s.Resolver.doDoHPost(upCtx, up.url, dohQuery)
-		upCancel()
-		if err == nil && len(resp) >= 12 {
-			rcode := resp[3] & 0x0F
-			if rcode == 2 || rcode == 5 { // SERVFAIL or REFUSED -> try next upstream
-				if errStatusFallbackResp == nil {
-					errStatusFallbackResp = resp
-				}
-				continue
+	rejectedSinkhole := false
+	var upstreams []dohUpstream
+	if s.Resolver != nil {
+		upstreams = s.Resolver.upstreamsForHost(qname)
+	}
+
+	recordEval := func(ev dohEvalResult) {
+		switch ev.kind {
+		case dohEvalErrStatus:
+			if errStatusFallbackResp == nil {
+				errStatusFallbackResp = ev.resp
 			}
-			var decodedIPs []net.IP
-			if qtype == TypeA && rcode == 0 {
-				ips, _, derr := decodeDNSResponse(resp)
-				if derr != nil {
-					continue
-				}
-				if len(ips) == 0 || allUnspecifiedIPs(ips) {
-					if emptyAFallbackResp == nil {
-						emptyAFallbackResp = resp
-					}
-					continue
-				}
-				decodedIPs = ips
+		case dohEvalEmptyA:
+			if emptyAFallbackResp == nil {
+				emptyAFallbackResp = ev.resp
 			}
-			if metaHost {
-				if qtype == TypeA {
-					if allBlackholedMetaIPs(decodedIPs) {
-						if metaFallbackResp == nil {
-							metaFallbackResp = resp
-						}
-						continue
-					}
-				} else if qtype == TypeHTTPS {
-					if hintIPs, _, herr := decodeHTTPSResponse(resp); herr == nil && allBlackholedMetaIPs(hintIPs) {
-						if metaFallbackResp == nil {
-							metaFallbackResp = resp
-						}
-						continue
-					}
-				}
+		case dohEvalSinkhole:
+			rejectedSinkhole = true
+		case dohEvalMetaFallback:
+			if metaFallbackResp == nil {
+				metaFallbackResp = ev.resp
 			}
-			if twitchCDNHost {
-				if qtype == TypeA {
-					if allThrottledTwitchCloudFrontIPs(decodedIPs) {
-						if twitchFallbackResp == nil {
-							twitchFallbackResp = resp
-						}
-						continue
-					}
-					s.rememberTwitchCleanIPs(qname, decodedIPs)
-				} else if qtype == TypeHTTPS {
-					if hintIPs, _, herr := decodeHTTPSResponse(resp); herr == nil && allThrottledTwitchCloudFrontIPs(hintIPs) {
-						if twitchFallbackResp == nil {
-							twitchFallbackResp = resp
-						}
-						continue
-					}
-				}
+		case dohEvalTwitchFallback:
+			if twitchFallbackResp == nil {
+				twitchFallbackResp = ev.resp
 			}
-			// RFC 9460 sanitization: strip ECH (blocks cloudflare-ech.com) and strip h3 ALPN for QUIC-drop domains
-			// (stripH3 stays active even if antiDropECH is disabled).
-			if qtype == TypeHTTPS {
-				stripECH := s.antiDropECH.Load()
-				stripH3 := s.isQUICDropDomain(qname)
-				if stripECH || stripH3 {
-					if sanitized, changed := SanitizeHTTPSResponse(resp, stripECH, stripH3); changed {
-						resp = sanitized
-					}
-				}
-			}
-			tgWebUnchecked := false
-			if isTelegramWebDomain(qname) {
-				s.tgWebMu.RLock()
-				tgWebUnchecked = !s.tgWebChecked
-				s.tgWebMu.RUnlock()
-			}
-			// If an AI or Twitch manifest domain briefly fell back to regular DoH (e.g. SNI-proxy hiccup),
-			// tag it isAI=true and cap TTL to 15s so a direct RU IP never sticks for 5 minutes!
-			if isSpecial {
-				s.putCachedTTL(qname, qtype, resp, true, 15)
-			} else if tgWebUnchecked {
-				s.putCachedTTL(qname, qtype, resp, false, 15)
-			} else {
-				s.putCached(qname, qtype, resp, false)
-			}
-			resp[0], resp[1] = txID0, txID1
-			return resp, true
 		}
+	}
+	finalizeAccepted := func(ev dohEvalResult) ([]byte, bool) {
+		resp := ev.resp
+		if twitchCDNHost && qtype == TypeA {
+			s.rememberTwitchCleanIPs(qname, ev.decodedIPs)
+		}
+		// RFC 9460 sanitization: strip ECH (blocks cloudflare-ech.com) and strip h3 ALPN for QUIC-drop domains
+		// (stripH3 stays active even if antiDropECH is disabled).
+		if qtype == TypeHTTPS {
+			stripECH := s.antiDropECH.Load()
+			stripH3 := s.isQUICDropDomain(qname)
+			if stripECH || stripH3 {
+				if sanitized, changed := SanitizeHTTPSResponse(resp, stripECH, stripH3); changed {
+					resp = sanitized
+				}
+			}
+		}
+		tgWebUnchecked := false
+		if isTelegramWebDomain(qname) {
+			s.tgWebMu.RLock()
+			tgWebUnchecked = !s.tgWebChecked
+			s.tgWebMu.RUnlock()
+		}
+		// If an AI or Twitch manifest domain briefly fell back to regular DoH (e.g. SNI-proxy hiccup),
+		// tag it isAI=true and cap TTL to 15s so a direct RU IP never sticks for 5 minutes!
+		if isSpecial {
+			s.putCachedTTLIfGen(qname, qtype, resp, true, 15, expectedGen)
+		} else if tgWebUnchecked {
+			s.putCachedTTLIfGen(qname, qtype, resp, false, 15, expectedGen)
+		} else {
+			s.putCachedTTLIfGen(qname, qtype, resp, false, 0, expectedGen)
+		}
+		resp[0], resp[1] = txID0, txID1
+		return resp, true
+	}
+
+	startIdx := 0
+	hedgeDelay := s.effectiveHedgeDelay()
+	if len(upstreams) >= 2 && hedgeDelay > 0 && ctx.Err() == nil {
+		hedgeCtx, hedgeCancel := context.WithCancel(ctx)
+		ch := make(chan dohEvalResult, 2)
+		launchUpstream := func(up dohUpstream) {
+			go func(u dohUpstream) {
+				upCtx, upCancel := context.WithTimeout(hedgeCtx, 1800*time.Millisecond)
+				resp, err := s.Resolver.doDoHPost(upCtx, u.url, dohQuery)
+				upCancel()
+				ch <- s.evaluateDoHResponse(qtype, metaHost, twitchCDNHost, resp, err)
+			}(up)
+		}
+		launchUpstream(upstreams[0])
+		timer := time.NewTimer(hedgeDelay)
+		select {
+		case ev := <-ch:
+			timer.Stop()
+			hedgeCancel()
+			if ev.kind == dohEvalAccept {
+				return finalizeAccepted(ev)
+			}
+			recordEval(ev)
+			startIdx = 1
+		case <-ctx.Done():
+			timer.Stop()
+			hedgeCancel()
+			startIdx = len(upstreams)
+		case <-timer.C:
+			launchUpstream(upstreams[1])
+			for remaining := 2; remaining > 0; remaining-- {
+				select {
+				case ev := <-ch:
+					if ev.kind == dohEvalAccept {
+						hedgeCancel()
+						return finalizeAccepted(ev)
+					}
+					recordEval(ev)
+				case <-ctx.Done():
+					remaining = 0
+					startIdx = len(upstreams)
+				}
+			}
+			hedgeCancel()
+			if startIdx == 0 {
+				startIdx = 2
+			}
+		}
+	}
+
+	for i := startIdx; i < len(upstreams); i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		upCtx, upCancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		resp, err := s.Resolver.doDoHPost(upCtx, upstreams[i].url, dohQuery)
+		upCancel()
+		ev := s.evaluateDoHResponse(qtype, metaHost, twitchCDNHost, resp, err)
+		if ev.kind == dohEvalAccept {
+			return finalizeAccepted(ev)
+		}
+		recordEval(ev)
 	}
 	if metaFallbackResp != nil {
 		resp := metaFallbackResp
@@ -2852,7 +3580,7 @@ aiFallbackDoH:
 				}
 			}
 		}
-		s.putCachedTTL(qname, qtype, resp, false, 30)
+		s.putCachedTTLIfGen(qname, qtype, resp, false, 30, expectedGen)
 		resp[0], resp[1] = txID0, txID1
 		return resp, true
 	}
@@ -2864,12 +3592,12 @@ aiFallbackDoH:
 					log.Printf("[dns] Twitch CDN (%s): все апстримы отдали зашейпленный блок — удержан чистый IP %s из кеша", qname, cleanIPs[0])
 				}
 				if synthResp := buildAResponse(query, cleanIPs, twitchCleanReplyTTL); synthResp != nil {
-					s.putCachedTTL(qname, qtype, synthResp, false, twitchCleanReplyTTL)
+					s.putCachedTTLIfGen(qname, qtype, synthResp, false, twitchCleanReplyTTL, expectedGen)
 					return synthResp, true
 				}
 			} else if qtype == TypeHTTPS {
 				if empty := buildEmptyNOERROR(query); empty != nil {
-					s.putCachedTTL(qname, qtype, empty, false, twitchCleanReplyTTL)
+					s.putCachedTTLIfGen(qname, qtype, empty, false, twitchCleanReplyTTL, expectedGen)
 					return empty, true
 				}
 			}
@@ -2885,7 +3613,7 @@ aiFallbackDoH:
 			}
 		}
 		// Short 15s TTL so we quickly retry for a clean CloudFront subnet on the next minute.
-		s.putCachedTTL(qname, qtype, resp, false, 15)
+		s.putCachedTTLIfGen(qname, qtype, resp, false, 15, expectedGen)
 		resp[0], resp[1] = txID0, txID1
 		return resp, true
 	}
@@ -2893,20 +3621,20 @@ aiFallbackDoH:
 	// (or its direct CNAME target trns1.rbxcdn.com) — e.g. Quad9/ControlD unreachable while Google/Cloudflare
 	// return RU-ECS trns1 NODATA — resolve its official AWS CloudFront alias traws.rbxcdn.com directly over DoH
 	// (TypeA-only, never system DNS to avoid loopback recursion).
-	if qtype == TypeA && isRobloxThumbnailAlias(qname) {
+	if qtype == TypeA && isRobloxThumbnailAlias(qname) && s.Resolver != nil {
 		fbCtx, fbCancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 		fbRes, fbErr := s.Resolver.resolveDoHAOnly(fbCtx, "traws.rbxcdn.com", s.Resolver.trawsFallbackUpstreams())
 		fbCancel()
 		if fbErr == nil && fbRes != nil && len(fbRes.IPs) > 0 {
 			if synthResp := buildAResponse(query, fbRes.IPs, 120); synthResp != nil {
-				s.putCachedTTL(qname, qtype, synthResp, false, 120)
+				s.putCachedTTLIfGen(qname, qtype, synthResp, false, 120, expectedGen)
 				return synthResp, true
 			}
 		}
 	}
 	if emptyAFallbackResp != nil {
 		resp := emptyAFallbackResp
-		s.putCachedTTL(qname, qtype, resp, false, 15)
+		s.putCachedTTLIfGen(qname, qtype, resp, false, 15, expectedGen)
 		resp[0], resp[1] = txID0, txID1
 		return resp, true
 	}
@@ -2916,9 +3644,23 @@ aiFallbackDoH:
 		return resp, true
 	}
 
+	if rejectedSinkhole {
+		if sf := buildSERVFAIL(query); sf != nil {
+			return sf, true
+		}
+		return nil, false
+	}
 	// Fallback to Yandex DNS if DoH temporarily unreachable (short 15s TTL so poisoned/fallback entries never stick).
-	if resp, err := forwardRawUDP(query, s.ruUpstream, s.boundIfIdx()); err == nil {
-		s.putCachedTTL(qname, qtype, resp, false, 15)
+	if resp, err := forwardRawUDP(ctx, query, s.ruUpstream, s.boundIfIdx()); err == nil {
+		if qtype == TypeA && len(resp) >= 12 && (resp[3]&0x0F) == 0 {
+			if ips, _, derr := decodeDNSResponse(resp); derr == nil && len(ips) > 0 && allSinkholedOrInvalidPublicIPs(ips) {
+				if sf := buildSERVFAIL(query); sf != nil {
+					return sf, true
+				}
+				return nil, false
+			}
+		}
+		s.putCachedTTLIfGen(qname, qtype, resp, false, 15, expectedGen)
 		return resp, true
 	}
 	return nil, false
@@ -2931,17 +3673,33 @@ func (s *LocalServer) boundIfIdx() uint32 {
 	return s.Resolver.BoundIfIndex()
 }
 
-func forwardRawUDP(query []byte, upstream string, ifIdx uint32) ([]byte, error) {
-	c, err := netif.DialBoundUDP4(upstream, 2*time.Second, ifIdx)
+func forwardRawUDP(ctx context.Context, query []byte, upstream string, ifIdx uint32) ([]byte, error) {
+	if len(query) < 12 {
+		return nil, errors.New("short dns query")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	d := &net.Dialer{
+		Timeout: 2 * time.Second,
+		Control: netif.ControlBindPublicDial(ifIdx),
+	}
+	c, err := d.DialContext(dctx, "udp4", upstream)
 	if err != nil {
 		return nil, err
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if dl, ok := dctx.Deadline(); ok {
+		_ = c.SetDeadline(dl)
+	} else {
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	}
 	if _, err := c.Write(query); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 2048)
+	buf := make([]byte, 4096)
 	n, err := c.Read(buf)
 	if err != nil {
 		return nil, err
@@ -2949,11 +3707,22 @@ func forwardRawUDP(query []byte, upstream string, ifIdx uint32) ([]byte, error) 
 	if n < 12 {
 		return nil, errors.New("short dns reply")
 	}
-	return buf[:n], nil
+	resp := buf[:n]
+	if resp[0] != query[0] || resp[1] != query[1] {
+		return nil, errors.New("dns transaction id mismatch")
+	}
+	if resp[2]&0x80 == 0 {
+		return nil, errors.New("dns response missing QR bit")
+	}
+	return resp, nil
 }
 
 func parseQuestion(msg []byte) (string, uint16, bool) {
 	if len(msg) < 12 {
+		return "", 0, false
+	}
+	// Reject responses (QR!=0) and non-standard queries (OPCODE!=0).
+	if msg[2]&0x80 != 0 || msg[2]&0x78 != 0 {
 		return "", 0, false
 	}
 	qd := binary.BigEndian.Uint16(msg[4:6])
@@ -2961,6 +3730,7 @@ func parseQuestion(msg []byte) (string, uint16, bool) {
 		return "", 0, false
 	}
 	pos := 12
+	totalLen := 0
 	var labels []string
 	for pos < len(msg) {
 		l := int(msg[pos])
@@ -2968,24 +3738,168 @@ func parseQuestion(msg []byte) (string, uint16, bool) {
 			pos++
 			break
 		}
-		if l&0xC0 != 0 || pos+1+l > len(msg) {
+		if l&0xC0 != 0 || l > 63 || pos+1+l > len(msg) {
 			return "", 0, false
 		}
-		labels = append(labels, string(msg[pos+1:pos+1+l]))
+		totalLen += l + 1
+		if totalLen > 255 {
+			return "", 0, false
+		}
+		lbl := msg[pos+1 : pos+1+l]
+		for _, ch := range lbl {
+			if ch == '.' {
+				return "", 0, false
+			}
+		}
+		labels = append(labels, string(lbl))
 		pos += 1 + l
 	}
 	if pos+4 > len(msg) {
 		return "", 0, false
 	}
 	qtype := binary.BigEndian.Uint16(msg[pos : pos+2])
+	qclass := binary.BigEndian.Uint16(msg[pos+2 : pos+4])
+	if qclass != classIN {
+		return "", 0, false
+	}
 	return strings.ToLower(strings.Join(labels, ".")), qtype, true
 }
 
-func isRussianOrLocal(host string) bool {
-	if host == "" || !strings.Contains(host, ".") {
+func parseEDNS0PayloadSize(msg []byte) int {
+	const defaultSize = 512
+	if len(msg) < 12 {
+		return defaultSize
+	}
+	qdCount := int(binary.BigEndian.Uint16(msg[4:6]))
+	anCount := int(binary.BigEndian.Uint16(msg[6:8]))
+	nsCount := int(binary.BigEndian.Uint16(msg[8:10]))
+	arCount := int(binary.BigEndian.Uint16(msg[10:12]))
+	if arCount == 0 {
+		return defaultSize
+	}
+	pos := 12
+	var err error
+	for i := 0; i < qdCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+4 > len(msg) {
+			return defaultSize
+		}
+		pos += 4
+	}
+	for i := 0; i < anCount+nsCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+10 > len(msg) {
+			return defaultSize
+		}
+		rdLen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10 + rdLen
+		if pos > len(msg) {
+			return defaultSize
+		}
+	}
+	for i := 0; i < arCount; i++ {
+		pos, err = skipDNSName(msg, pos)
+		if err != nil || pos+10 > len(msg) {
+			return defaultSize
+		}
+		rrType := binary.BigEndian.Uint16(msg[pos : pos+2])
+		rrClass := int(binary.BigEndian.Uint16(msg[pos+2 : pos+4]))
+		rdLen := int(binary.BigEndian.Uint16(msg[pos+8 : pos+10]))
+		pos += 10 + rdLen
+		if pos > len(msg) {
+			return defaultSize
+		}
+		if rrType == typeOPT {
+			if rrClass < 512 {
+				return 512
+			}
+			if rrClass > 4096 {
+				return 4096
+			}
+			return rrClass
+		}
+	}
+	return defaultSize
+}
+
+func buildTruncatedReply(resp, query []byte) []byte {
+	base := query
+	if len(resp) >= 12 {
+		base = resp
+	}
+	if len(base) < 12 {
+		return nil
+	}
+	qd := binary.BigEndian.Uint16(base[4:6])
+	pos := 12
+	var err error
+	for i := uint16(0); i < qd; i++ {
+		pos, err = skipDNSName(base, pos)
+		if err != nil || pos+4 > len(base) {
+			pos = 12
+			qd = 0
+			break
+		}
+		pos += 4
+	}
+	out := make([]byte, pos)
+	copy(out, base[:pos])
+	if len(query) >= 2 {
+		out[0], out[1] = query[0], query[1]
+	}
+	out[2] = (out[2] | 0x82) // QR=1, TC=1
+	out[3] = (out[3] & 0x0F) | 0x80
+	binary.BigEndian.PutUint16(out[4:6], qd)
+	binary.BigEndian.PutUint16(out[6:8], 0)
+	binary.BigEndian.PutUint16(out[8:10], 0)
+	binary.BigEndian.PutUint16(out[10:12], 0)
+	return out
+}
+
+func isLocalOnly(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || !strings.Contains(h, ".") {
 		return true
 	}
-	for _, suf := range []string{".ru", ".su", ".xn--p1ai", ".local", ".lan", ".arpa", ".internal"} {
+	for _, suf := range []string{".local", ".lan", ".internal", ".home.arpa"} {
+		if strings.HasSuffix(h, suf) {
+			return true
+		}
+	}
+	if strings.HasSuffix(h, ".in-addr.arpa") {
+		if strings.HasSuffix(h, ".127.in-addr.arpa") ||
+			strings.HasSuffix(h, ".10.in-addr.arpa") ||
+			strings.HasSuffix(h, ".168.192.in-addr.arpa") ||
+			strings.HasSuffix(h, ".254.169.in-addr.arpa") ||
+			h == "127.in-addr.arpa" || h == "10.in-addr.arpa" {
+			return true
+		}
+		for b := 16; b <= 31; b++ {
+			suf := fmt.Sprintf(".%d.172.in-addr.arpa", b)
+			if strings.HasSuffix(h, suf) {
+				return true
+			}
+		}
+	}
+	if strings.HasSuffix(h, ".ip6.arpa") {
+		if strings.HasSuffix(h, ".1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa") ||
+			strings.HasSuffix(h, ".8.e.f.ip6.arpa") ||
+			strings.HasSuffix(h, ".9.e.f.ip6.arpa") ||
+			strings.HasSuffix(h, ".a.e.f.ip6.arpa") ||
+			strings.HasSuffix(h, ".b.e.f.ip6.arpa") ||
+			strings.HasSuffix(h, ".c.f.ip6.arpa") ||
+			strings.HasSuffix(h, ".d.f.ip6.arpa") {
+			return true
+		}
+	}
+	return false
+}
+
+func isRussianOrLocal(host string) bool {
+	if host == "" {
+		return false
+	}
+	for _, suf := range []string{".ru", ".su", ".xn--p1ai"} {
 		if strings.HasSuffix(host, suf) {
 			return true
 		}
@@ -3250,6 +4164,18 @@ func buildEmptyNOERROR(query []byte) []byte {
 	return resp
 }
 
+func allSinkholedOrInvalidPublicIPs(ips []net.IP) bool {
+	if len(ips) == 0 {
+		return true
+	}
+	for _, ip := range ips {
+		if !isSinkholedOrInvalidPublicIP(ip) {
+			return false
+		}
+	}
+	return true
+}
+
 func isValidSmartDoHReply(resp []byte, qtype uint16) ([]net.IP, bool) {
 	if len(resp) < 12 || resp[3]&0x0F != 0 {
 		return nil, false
@@ -3258,6 +4184,11 @@ func isValidSmartDoHReply(resp []byte, qtype uint16) ([]net.IP, bool) {
 		ips, _, err := decodeDNSResponse(resp)
 		if err != nil || len(ips) == 0 {
 			return nil, false
+		}
+		for _, ip := range ips {
+			if isSinkholedOrInvalidPublicIP(ip) {
+				return nil, false
+			}
 		}
 		return ips, true
 	}
@@ -3271,5 +4202,15 @@ func buildNXDOMAIN(query []byte) []byte {
 		return nil
 	}
 	resp[3] = 0x83 // RA=1, RCODE=3 (NXDOMAIN)
+	return resp
+}
+
+// buildSERVFAIL constructs a valid RFC 1035 SERVFAIL (RCODE=2, 0 answers) response matching query's question.
+func buildSERVFAIL(query []byte) []byte {
+	resp := buildEmptyNOERROR(query)
+	if resp == nil {
+		return nil
+	}
+	resp[3] = 0x82 // RA=1, RCODE=2 (SERVFAIL)
 	return resp
 }

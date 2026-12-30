@@ -3,14 +3,15 @@
 package tray
 
 type Callbacks struct {
-	OnOpenUI         func()
-	OnStart          func()
-	OnStop           func()
-	OnSynth          func()
-	OnAntiCheat      func()
-	OnExit           func()
-	OnSystemShutdown func()
-	OnSystemResume   func()
+	OnOpenUI          func()
+	OnStart           func()
+	OnStop            func()
+	OnSynth           func()
+	OnAntiCheat       func()
+	OnExit            func()
+	OnQueryEndSession func()
+	OnSystemShutdown  func()
+	OnSystemResume    func()
 }
 
 func RegisterConsoleCloseHandler(onClose func()) {}

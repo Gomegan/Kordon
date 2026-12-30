@@ -7,6 +7,7 @@ import "time"
 type Manager struct {
 	Title      string
 	URL        string
+	AuthToken  string
 	DataPath   string
 	OnFallback func()
 }

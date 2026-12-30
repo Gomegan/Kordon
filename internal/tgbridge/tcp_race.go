@@ -2,12 +2,35 @@ package tgbridge
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"time"
 
 	"kordon/internal/dns"
+	"kordon/internal/netif"
 )
+
+func isPublicUnicastIPv4(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil || v4.IsLoopback() || v4.IsPrivate() || v4.IsUnspecified() ||
+		v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsMulticast() {
+		return false
+	}
+	if v4[0] == 0 ||
+		(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+		(v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
+		(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+		(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+		(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) ||
+		v4[0] >= 240 {
+		return false
+	}
+	return true
+}
 
 const (
 	h2TCPDialRace         = 6
@@ -35,16 +58,28 @@ func dialFastestTCP(ctx context.Context, resolver *dns.Resolver, forceIP, host, 
 	}
 
 	var targets []string
+	isLoopbackTarget := false
 	if forceIP != "" {
-		targets = []string{forceIP}
+		parsedForce := net.ParseIP(strings.TrimSpace(forceIP))
+		if parsedForce == nil || (!parsedForce.IsLoopback() && !isPublicUnicastIPv4(parsedForce)) {
+			return nil, errors.New("tgbridge: refused non-public dial target IP")
+		}
+		targets = []string{parsedForce.String()}
+		isLoopbackTarget = parsedForce.IsLoopback()
 	} else if ip := net.ParseIP(host); ip != nil {
-		targets = []string{host}
 		if ip.IsLoopback() {
+			targets = []string{host}
 			attempts = 1
+			isLoopbackTarget = true
+		} else if isPublicUnicastIPv4(ip) {
+			targets = []string{ip.To4().String()}
+		} else {
+			return nil, errors.New("tgbridge: refused non-public literal IP")
 		}
 	} else if strings.EqualFold(host, "localhost") {
 		targets = []string{host}
 		attempts = 1
+		isLoopbackTarget = true
 	} else if resolver != nil {
 		resTimeout := dialTimeout
 		if resTimeout > 2500*time.Millisecond {
@@ -55,14 +90,27 @@ func dialFastestTCP(ctx context.Context, resolver *dns.Resolver, forceIP, host, 
 		resCancel()
 		if err == nil && len(res.IPs) > 0 {
 			for _, ip := range res.IPs {
-				if v4 := ip.To4(); v4 != nil {
-					targets = append(targets, v4.String())
+				if isPublicUnicastIPv4(ip) {
+					targets = append(targets, ip.To4().String())
 				}
 			}
 		}
-	}
-	if len(targets) == 0 {
-		targets = []string{host}
+		if len(targets) == 0 {
+			return nil, errors.New("tgbridge: no public IPv4 targets resolved")
+		}
+	} else {
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			if isPublicUnicastIPv4(a.IP) {
+				targets = append(targets, a.IP.To4().String())
+			}
+		}
+		if len(targets) == 0 {
+			return nil, errors.New("tgbridge: no public IPv4 targets resolved")
+		}
 	}
 
 	if attempts < 1 {
@@ -71,7 +119,15 @@ func dialFastestTCP(ctx context.Context, resolver *dns.Resolver, forceIP, host, 
 		attempts = 8
 	}
 
-	dialer := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	var boundIf uint32
+	if resolver != nil && !isLoopbackTarget {
+		boundIf = resolver.BoundIfIndex()
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   netif.ControlBindPublicDial(boundIf),
+	}
 	if attempts == 1 {
 		conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(targets[0], port))
 		if err == nil {

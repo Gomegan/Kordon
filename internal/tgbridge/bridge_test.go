@@ -613,22 +613,24 @@ func TestH2MediaOverdueHeaderHedgeReplay(t *testing.T) {
 }
 
 func TestH2MediaTransportErrorForwardedCleanly(t *testing.T) {
+	// AUD-102: HTTP 403/404/429/444 from Cloudflare /api MUST be treated as upstream failure
+	// (incrementing consecErrs and marking upstreamFailed=true for failover), NOT forwarded as
+	// a permanent MTProto -429 client error.
 	timing := defaultH2Timing()
-	client, _, enc, dec, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+	client, br, enc, _, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusTooManyRequests) // HTTP 429 -> must send MTProto int32(-429)
+		w.WriteHeader(http.StatusTooManyRequests)
 	})
 	defer cleanup()
 	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
 
 	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x1111222233334444, 0x30, 32))
-	got := readPaddedReply(t, client, dec)
-	if len(got) != 4 {
-		t.Fatalf("expected 4-byte transport error frame, got %d bytes", len(got))
+	var buf [16]byte
+	if _, err := client.Read(buf[:]); err == nil {
+		t.Fatalf("expected connection closed on upstream HTTP 429 failover instead of forwarding -429")
 	}
-	code := int32(binary.LittleEndian.Uint32(got))
-	if code != -429 {
-		t.Fatalf("expected MTProto transport error -429, got %d", code)
+	if br.h2.errCount.Load() < 1 {
+		t.Fatalf("expected h2.errCount >= 1 on HTTP 429 upstream failure")
 	}
 }
 

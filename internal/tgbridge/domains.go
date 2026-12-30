@@ -3,6 +3,7 @@ package tgbridge
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -85,6 +86,10 @@ func decodeCFDomain(s string) string {
 
 func isValidDomain(d string) bool {
 	if len(d) < 4 || len(d) > 253 || strings.HasPrefix(d, ".") || strings.HasSuffix(d, ".") {
+		return false
+	}
+	// Reject IP literals and local hostnames (SSRF defense).
+	if net.ParseIP(d) != nil || d == "localhost" || strings.HasSuffix(d, ".local") || strings.HasSuffix(d, ".lan") || strings.HasSuffix(d, ".internal") {
 		return false
 	}
 	parts := strings.Split(d, ".")
@@ -175,7 +180,13 @@ func (p *domainPool) RefreshFromGitHub(ctx context.Context) int {
 		return 0
 	}
 	req.Header.Set("User-Agent", "Kordon-TGBridge/1.1")
-	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0
 	}

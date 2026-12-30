@@ -216,7 +216,7 @@ func TestProbeMTProtoDCWithMockFakeTLSProxy(t *testing.T) {
 	// Happy path: Fake-TLS HMAC + Obfuscated2 + 2x req_pq_multi/resPQ with Padded Intermediate padding
 	host, port, cleanup := mockFakeTLSServer(t, key, "ok")
 	defer cleanup()
-	hsMs, dcMs, remoteIP, err := probeMTProtoDC(context.Background(), host, port, secret, 2)
+	hsMs, dcMs, remoteIP, err := probeMTProtoDCWithOpts(context.Background(), host, port, secret, 2, true)
 	if err != nil {
 		t.Fatalf("expected happy path success, got error: %v", err)
 	}
@@ -234,7 +234,7 @@ func TestProbeMTProtoDCWithMockFakeTLSProxy(t *testing.T) {
 		{"bad_nonce", "resPQ returns mismatched nonce"},
 	} {
 		h, p, cl := mockFakeTLSServer(t, key, tc.mode)
-		_, _, _, err := probeMTProtoDC(context.Background(), h, p, secret, 2)
+		_, _, _, err := probeMTProtoDCWithOpts(context.Background(), h, p, secret, 2, true)
 		cl()
 		if err == nil {
 			t.Errorf("mode %s (%s): expected error, got nil", tc.mode, tc.desc)

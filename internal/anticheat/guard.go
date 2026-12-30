@@ -2,11 +2,14 @@ package anticheat
 
 import (
 	"context"
+	"log"
 	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
+
+	"kordon/internal/winsys"
 )
 
 // Guard monitors Windows processes using zero-spawn Win32 snapshots for:
@@ -79,6 +82,10 @@ func NewGuard() *Guard {
 			"lethal company.exe":              "Lethal Company",
 			"arena_breakout_infinite.exe":     "Arena Breakout: Infinite",
 			"arcraiders-win64-shipping.exe":   "ARC Raiders",
+			"minecraft.windows.exe":           "Minecraft Bedrock",
+			"minecraft.exe":                   "Minecraft",
+			"windows10universal.exe":          "Roblox",
+			"csgo.exe":                        "Counter-Strike",
 		},
 	}
 }
@@ -117,7 +124,13 @@ func (g *Guard) ScanOnce() Status {
 	if runtime.GOOS != "windows" {
 		return Status{}
 	}
-	procs := listProcessNamesLower()
+	procs, err := listProcessNamesLower()
+	if err != nil {
+		// Fail-safe: on transient Win32 snapshot failure preserve previous status so we NEVER
+		// mistakenly resume WinDivert while a strict anti-cheat is still running.
+		log.Printf("[anticheat] предупреждение: сбой снимка процессов (%v) — сохраняем текущее состояние", err)
+		return g.Status()
+	}
 
 	ac := ""
 	for exe, name := range g.StrictProcesses {
@@ -279,7 +292,9 @@ func findMatchingVPNServices(prefix string) []string {
 	if !strings.HasSuffix(prefix, "$") {
 		return []string{prefix}
 	}
-	cmd := exec.Command("sc", "query", "type=", "service", "state=", "active")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, winsys.SystemBinary("sc.exe"), "query", "type=", "service", "state=", "active")
 	hideWindowCmd(cmd)
 	out, err := cmd.Output()
 	if err != nil {
@@ -300,19 +315,43 @@ func findMatchingVPNServices(prefix string) []string {
 	return matches
 }
 
+func isCoexistingVPNSpec(spec vpnSpec, coexApp string) bool {
+	if coexApp != "Ambi VPN" {
+		return false
+	}
+	switch spec.name {
+	case "Ambi VPN", "sing-box TUN", "Xray VPN":
+		return true
+	default:
+		return false
+	}
+}
+
 // StopConflictingVPNs gracefully stops running Windows services and terminates detected
 // competing VPN client processes (ONLY from knownVPNSpecs currently active in memory).
 func (g *Guard) StopConflictingVPNs() ([]string, error) {
+	return g.StopConflictingVPNsForCoexistence("")
+}
+
+// StopConflictingVPNsForCoexistence is like StopConflictingVPNs but skips processes and services
+// belonging to an actively coordinated coexistence VPN (e.g. Ambi VPN + sing-box + Xray bridge).
+func (g *Guard) StopConflictingVPNsForCoexistence(coexApp string) ([]string, error) {
 	if runtime.GOOS != "windows" {
 		return nil, nil
 	}
-	procs := listProcessNamesLower()
+	procs, err := listProcessNamesLower()
+	if err != nil {
+		return nil, err
+	}
 	var stoppedNames []string
 	seenName := make(map[string]bool)
 	seenSvc := make(map[string]bool)
 	seenExe := make(map[string]bool)
 
 	for _, spec := range knownVPNSpecs {
+		if isCoexistingVPNSpec(spec, coexApp) {
+			continue
+		}
 		if _, running := procs[spec.exe]; !running {
 			continue
 		}
@@ -326,16 +365,20 @@ func (g *Guard) StopConflictingVPNs() ([]string, error) {
 					continue
 				}
 				seenSvc[svc] = true
-				stopCmd := exec.Command("sc", "stop", svc)
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				stopCmd := exec.CommandContext(ctx, winsys.SystemBinary("sc.exe"), "stop", svc)
 				hideWindowCmd(stopCmd)
 				_ = stopCmd.Run()
+				cancel()
 			}
 		}
 		if !seenExe[spec.exe] {
 			seenExe[spec.exe] = true
-			killCmd := exec.Command("taskkill", "/F", "/IM", spec.exe)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			killCmd := exec.CommandContext(ctx, winsys.SystemBinary("taskkill.exe"), "/F", "/IM", spec.exe)
 			hideWindowCmd(killCmd)
 			_ = killCmd.Run()
+			cancel()
 		}
 	}
 
@@ -360,13 +403,17 @@ func (g *Guard) StopConflictingServices() ([]string, error) {
 	svcs := detectConflictingServices()
 	var stopped []string
 	for _, svc := range svcs {
-		stopCmd := exec.Command("sc", "stop", svc)
+		ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Second)
+		stopCmd := exec.CommandContext(ctx1, winsys.SystemBinary("sc.exe"), "stop", svc)
 		hideWindowCmd(stopCmd)
 		_ = stopCmd.Run()
+		cancel1()
 
-		cfgCmd := exec.Command("sc", "config", svc, "start=", "demand")
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
+		cfgCmd := exec.CommandContext(ctx2, winsys.SystemBinary("sc.exe"), "config", svc, "start=", "demand")
 		hideWindowCmd(cfgCmd)
 		_ = cfgCmd.Run()
+		cancel2()
 		stopped = append(stopped, svc)
 	}
 	if len(stopped) > 0 {

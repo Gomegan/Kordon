@@ -32,6 +32,8 @@ const (
 	primaryServerHelloTimeout = 2500 * time.Millisecond
 	backupServerHelloTimeout  = 3000 * time.Millisecond
 	backupWaitTimeout         = 1500 * time.Millisecond
+	idleRelayTimeout          = 2 * time.Minute
+	halfCloseRelayTimeout     = 30 * time.Second
 	ipCacheTTL                = 3 * time.Minute
 	copyBufSize               = 64 * 1024
 )
@@ -75,10 +77,12 @@ type dialResult struct {
 type Relay struct {
 	resolver       *dns.Resolver
 	boundIfIdx     atomic.Uint32
+	ifGen          atomic.Uint64
 	sem            chan struct{}
 	raceCandidates int
 
-	mu       sync.Mutex
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
 	running  bool
 	listen   string
 	hosts    []string
@@ -125,6 +129,7 @@ func (r *Relay) SetBoundIfIndex(ifIdx uint32) {
 		return
 	}
 	if prev := r.boundIfIdx.Swap(ifIdx); prev != ifIdx {
+		r.ifGen.Add(1)
 		r.ipMu.Lock()
 		clear(r.ipCache)
 		clear(r.lastWinnerIP)
@@ -135,7 +140,9 @@ func (r *Relay) SetBoundIfIndex(ifIdx uint32) {
 // Start binds listenAddr (e.g. "127.10.44.3:443") and begins accepting TLS-passthrough connections
 // strictly for the normalized allowlist of hosts. Returns the actual bound address.
 func (r *Relay) Start(listenAddr string, hosts []string) (string, error) {
-	r.Stop()
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.stopLocked()
 
 	normHosts := make([]string, 0, len(hosts))
 	allow := make(map[string]struct{}, len(hosts))
@@ -185,6 +192,12 @@ func (r *Relay) Stop() {
 	if r == nil {
 		return
 	}
+	r.lifecycleMu.Lock()
+	defer r.lifecycleMu.Unlock()
+	r.stopLocked()
+}
+
+func (r *Relay) stopLocked() {
 	r.mu.Lock()
 	if !r.running {
 		r.mu.Unlock()
@@ -284,6 +297,28 @@ func normalizeHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
+func isValidSNIHostname(s string) bool {
+	if s == "" || len(s) > 253 || s[0] == '.' || s[0] == '-' || s[len(s)-1] == '-' {
+		return false
+	}
+	prevDot := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if prevDot {
+				return false
+			}
+			prevDot = true
+			continue
+		}
+		prevDot = false
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 // ExtractTLSSNI parses a raw TLS ClientHello record and returns the lowercased SNI hostname.
 func ExtractTLSSNI(data []byte) (string, bool) {
 	if len(data) < 44 || data[0] != 0x16 || data[1] != 0x03 || data[5] != 0x01 {
@@ -350,7 +385,7 @@ func ExtractTLSSNI(data []byte) (string, bool) {
 				}
 				if nameType == 0x00 && nameLen > 0 {
 					sni := normalizeHost(string(data[lPos : lPos+nameLen]))
-					if sni != "" {
+					if isValidSNIHostname(sni) {
 						return sni, true
 					}
 				}
@@ -406,8 +441,12 @@ func filterPublicIPv4(raw []string) []string {
 			v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsMulticast() {
 			continue
 		}
-		if (v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+		if v4[0] == 0 ||
+			(v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127) ||
+			(v4[0] == 192 && v4[1] == 0 && v4[2] == 2) ||
 			(v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)) ||
+			(v4[0] == 198 && v4[1] == 51 && v4[2] == 100) ||
+			(v4[0] == 203 && v4[1] == 0 && v4[2] == 113) ||
 			v4[0] >= 240 {
 			continue
 		}
@@ -430,6 +469,7 @@ func (r *Relay) resolveUpstreamIPs(ctx context.Context, host string) ([]string, 
 		return append([]string(nil), ent.ips...), nil
 	}
 
+	gen := r.ifGen.Load()
 	var raw []string
 	var err error
 	if r.resolveHook != nil {
@@ -456,12 +496,16 @@ func (r *Relay) resolveUpstreamIPs(ctx context.Context, host string) ([]string, 
 		return nil, fmt.Errorf("no public IPv4 upstreams resolved for %s", host)
 	}
 
-	r.ipMu.Lock()
-	r.ipCache[host] = cachedIPs{
-		ips:       pub,
-		expiresAt: time.Now().Add(ipCacheTTL),
+	if r.ifGen.Load() == gen {
+		r.ipMu.Lock()
+		if r.ifGen.Load() == gen {
+			r.ipCache[host] = cachedIPs{
+				ips:       pub,
+				expiresAt: time.Now().Add(ipCacheTTL),
+			}
+		}
+		r.ipMu.Unlock()
 	}
-	r.ipMu.Unlock()
 	return append([]string(nil), pub...), nil
 }
 
@@ -560,6 +604,9 @@ func tryServerHello(dr dialResult, clientHello []byte, readTimeout time.Duration
 	}
 	if err != nil {
 		return nil, err
+	}
+	if n < 2 || buf[0] != 0x16 || buf[1] != 0x03 {
+		return nil, errors.New("upstream did not return TLS handshake record")
 	}
 	if err := dr.conn.SetReadDeadline(time.Time{}); err != nil {
 		return nil, err
@@ -730,27 +777,61 @@ func (r *Relay) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 
-	var pipeWG sync.WaitGroup
-	pipeWG.Add(1)
-	go func() {
-		defer pipeWG.Done()
+	copyDir := func(dst, src net.Conn, counter *atomic.Int64) {
 		buf := make([]byte, copyBufSize)
-		n, _ := io.CopyBuffer(winner.conn, client, buf)
-		if n > 0 {
-			r.bytesUp.Add(n)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(idleRelayTimeout))
+			nr, rerr := src.Read(buf)
+			if nr > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idleRelayTimeout))
+				nw, werr := dst.Write(buf[:nr])
+				if nw > 0 {
+					counter.Add(int64(nw))
+				}
+				if werr != nil {
+					break
+				}
+			}
+			if rerr != nil {
+				break
+			}
 		}
-		if tc, ok := winner.conn.(*net.TCPConn); ok {
+		if tc, ok := dst.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
-	}()
+	}
 
-	buf := make([]byte, copyBufSize)
-	n, _ := io.CopyBuffer(client, winner.conn, buf)
-	if n > 0 {
-		r.bytesDown.Add(n)
+	done := make(chan struct{}, 2)
+	go func() {
+		copyDir(winner.conn, client, &r.bytesUp)
+		done <- struct{}{}
+	}()
+	go func() {
+		copyDir(client, winner.conn, &r.bytesDown)
+		done <- struct{}{}
+	}()
+	completed := 0
+	select {
+	case <-ctx.Done():
+	case <-done:
+		completed++
+		timer := time.NewTimer(halfCloseRelayTimeout)
+		select {
+		case <-ctx.Done():
+		case <-done:
+			completed++
+		case <-timer.C:
+			_ = client.Close()
+			_ = winner.conn.Close()
+		}
+		timer.Stop()
 	}
-	if tc, ok := client.(*net.TCPConn); ok {
-		_ = tc.CloseWrite()
+	if completed < 2 {
+		_ = client.Close()
+		_ = winner.conn.Close()
+		for completed < 2 {
+			<-done
+			completed++
+		}
 	}
-	pipeWG.Wait()
 }

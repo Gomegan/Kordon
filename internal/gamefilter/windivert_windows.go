@@ -3,6 +3,9 @@
 package gamefilter
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -16,6 +19,10 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"kordon/internal/winsys"
 )
 
 const (
@@ -44,19 +51,19 @@ type wdAddress struct {
 }
 
 type wdAPI struct {
-	dll           *syscall.LazyDLL
-	open          *syscall.LazyProc
-	recv          *syscall.LazyProc
-	send          *syscall.LazyProc
-	shutdown      *syscall.LazyProc
-	close         *syscall.LazyProc
-	setParam      *syscall.LazyProc
-	compileFilter *syscall.LazyProc
-	calcChecksums *syscall.LazyProc
+	dll           *windows.LazyDLL
+	open          *windows.LazyProc
+	recv          *windows.LazyProc
+	send          *windows.LazyProc
+	shutdown      *windows.LazyProc
+	close         *windows.LazyProc
+	setParam      *windows.LazyProc
+	compileFilter *windows.LazyProc
+	calcChecksums *windows.LazyProc
 }
 
 func loadWinDivert(dllPath string) (*wdAPI, error) {
-	dll := syscall.NewLazyDLL(dllPath)
+	dll := windows.NewLazyDLL(dllPath)
 	if err := dll.Load(); err != nil {
 		return nil, fmt.Errorf("load WinDivert.dll (%s): %w", dllPath, err)
 	}
@@ -101,6 +108,9 @@ func CompileFilter(dllPath, filter string) error {
 
 // CalcChecksumsWithDLL invokes WinDivertHelperCalcChecksums (used in unit tests to cross-check our pure-Go checksums).
 func CalcChecksumsWithDLL(dllPath string, pkt []byte) error {
+	if len(pkt) == 0 {
+		return errors.New("empty packet")
+	}
 	api, err := loadWinDivert(dllPath)
 	if err != nil {
 		return err
@@ -169,7 +179,9 @@ func isRetryableWinDivertOpenErr(err error) (retryable bool, isDisabled bool) {
 }
 
 func ensureWinDivertServiceDemandStart() {
-	cmd := exec.Command("sc", "config", "WinDivert", "start=", "demand")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, winsys.SystemBinary("sc.exe"), "config", "WinDivert", "start=", "demand")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
@@ -204,6 +216,9 @@ func openWinDivertWithRetry(openFn func() (syscall.Handle, error), repairDisable
 }
 
 func (a *wdAPI) recvPacket(h syscall.Handle, buf []byte, addr *wdAddress) (int, bool) {
+	if a == nil || a.recv == nil || len(buf) == 0 || addr == nil {
+		return 0, false
+	}
 	var recvLen uint32
 	r1, _, _ := a.recv.Call(
 		uintptr(h),
@@ -216,6 +231,9 @@ func (a *wdAPI) recvPacket(h syscall.Handle, buf []byte, addr *wdAddress) (int, 
 }
 
 func (a *wdAPI) sendPacket(h syscall.Handle, pkt []byte, addr *wdAddress) bool {
+	if a == nil || a.send == nil || len(pkt) == 0 || addr == nil {
+		return false
+	}
 	var sendLen uint32
 	r1, _, _ := a.send.Call(
 		uintptr(h),
@@ -241,13 +259,13 @@ func (a *wdAPI) calcPacketChecksums(pkt []byte, addr *wdAddress) bool {
 }
 
 func (a *wdAPI) shutdownHandle(h syscall.Handle, how uintptr) {
-	if h != 0 && h != syscall.InvalidHandle {
+	if a != nil && a.shutdown != nil && h != 0 && h != syscall.InvalidHandle {
 		_, _, _ = a.shutdown.Call(uintptr(h), how)
 	}
 }
 
 func (a *wdAPI) closeHandle(h syscall.Handle) {
-	if h != 0 && h != syscall.InvalidHandle {
+	if a != nil && a.close != nil && h != 0 && h != syscall.InvalidHandle {
 		_, _, _ = a.close.Call(uintptr(h))
 	}
 }
@@ -258,8 +276,84 @@ type establishedEntry struct {
 }
 
 type flowState struct {
-	count    int
-	lastSeen time.Time
+	count     int
+	lastSeen  time.Time
+	pingFaked bool
+	firstLen  uint16
+	firstHead [4]byte
+	firstHLen uint8
+	sawFrag   bool
+}
+
+type engineSession struct {
+	api          *wdAPI
+	handleRW     sync.RWMutex
+	handle       syscall.Handle
+	ecmp         *ecmpManager
+	stopping     atomic.Bool
+	loopDone     chan struct{}
+	dscpMu       sync.Mutex
+	dscpStopCh   chan struct{}
+	dscpGen      uint64
+	dscpWG       sync.WaitGroup
+	teardownOnce sync.Once
+	onStopECMP   func() // optional test hook for fault-injection tests
+}
+
+func (s *engineSession) cancelDSCPProbe() {
+	if s == nil {
+		return
+	}
+	s.dscpMu.Lock()
+	if s.dscpStopCh != nil {
+		close(s.dscpStopCh)
+		s.dscpStopCh = nil
+	}
+	s.dscpGen++
+	s.dscpMu.Unlock()
+}
+
+func (s *engineSession) resetDSCPProbe() (chan struct{}, uint64) {
+	if s == nil {
+		return nil, 0
+	}
+	s.dscpMu.Lock()
+	defer s.dscpMu.Unlock()
+	if s.stopping.Load() {
+		return nil, 0
+	}
+	if s.dscpStopCh != nil {
+		close(s.dscpStopCh)
+	}
+	ch := make(chan struct{})
+	s.dscpStopCh = ch
+	s.dscpGen++
+	return ch, s.dscpGen
+}
+
+func (s *engineSession) isCurrentDSCPGen(gen uint64) bool {
+	if s == nil {
+		return false
+	}
+	s.dscpMu.Lock()
+	defer s.dscpMu.Unlock()
+	return !s.stopping.Load() && s.dscpGen == gen
+}
+
+func (s *engineSession) stopSignalsAndECMP() {
+	if s == nil {
+		return
+	}
+	s.teardownOnce.Do(func() {
+		s.stopping.Store(true)
+		s.cancelDSCPProbe()
+		if s.onStopECMP != nil {
+			s.onStopECMP()
+		}
+		if s.ecmp != nil {
+			s.ecmp.Stop()
+		}
+	})
 }
 
 // Engine runs Kordon's 5-Tuple Handshake-Only Dynamic GameFilter:
@@ -272,14 +366,11 @@ type flowState struct {
 //     5-tuple right in the Windows kernel (+0.0ms ping, 0% upload loss for the entire match!).
 type Engine struct {
 	mu            sync.Mutex
-	handleRW      sync.RWMutex
-	api           *wdAPI
-	handle        syscall.Handle
+	session       *engineSession
 	ecmp          *ecmpManager
 	lastOpts      Options
 	running       bool
 	stopping      atomic.Bool
-	loopDone      chan struct{}
 	lastError     string
 	established   []establishedEntry
 	fakesSent     atomic.Uint64
@@ -293,8 +384,6 @@ type Engine struct {
 	dscpStatus    string
 	dscpProbed    bool
 	dscpProbing   bool
-	dscpStopCh    chan struct{}
-	dscpWG        sync.WaitGroup
 	excludedIPs   atomic.Pointer[map[string]struct{}]
 }
 
@@ -352,11 +441,15 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 		ecmpMgr = newECMPManager(api, opts)
 	}
 
+	sess := &engineSession{
+		api:      api,
+		handle:   h,
+		ecmp:     ecmpMgr,
+		loopDone: make(chan struct{}),
+	}
+
 	e.mu.Lock()
-	e.api = api
-	e.handleRW.Lock()
-	e.handle = h
-	e.handleRW.Unlock()
+	e.session = sess
 	e.ecmp = ecmpMgr
 	e.lastOpts = opts
 	e.SetExcludedServerIPs(opts.ExcludedServerIPs)
@@ -371,21 +464,18 @@ func (e *Engine) StartWithOptions(engineDir string, opts Options) error {
 	e.dscpProbed = false
 	e.dscpProbing = false
 	e.dscpWanted.Store(opts.DSCPQoS)
-	e.dscpStopCh = make(chan struct{})
 	if opts.DSCPQoS {
 		e.dscpStatus = "probing"
 	} else {
 		e.dscpStatus = "disabled"
 	}
-	done := make(chan struct{})
-	e.loopDone = done
 	e.mu.Unlock()
 
 	log.Printf("[gamefilter] 5-Tuple Handshake-Only запущен (games=%v | discord_0ms=%v | ecmp_discord=%v | ecmp_game=%v | dscp_qos=%v | ifIdx=%d | cutoff в ядре после %d пакетов)",
 		opts.IncludeGames, opts.IncludeDiscordVoice, ecmpMgr != nil && opts.IncludeDiscordVoice && opts.DiscordECMPPinning, ecmpMgr != nil && opts.IncludeGames && opts.GameECMPPinning, opts.DSCPQoS, opts.BoundIfIndex, CutoffAfterPackets)
-	go e.runLoop(api, h, ecmpMgr, opts, gameBlob, discordBlob, quicBlob, done)
+	go e.runLoop(sess, h, opts, gameBlob, discordBlob, quicBlob)
 	if opts.DSCPQoS {
-		e.startDSCPProbeAsync(opts)
+		e.startDSCPProbeAsync(sess, opts)
 	}
 	return nil
 }
@@ -421,65 +511,35 @@ func (e *Engine) SetDSCPQoS(enabled bool) {
 		e.dscpVoice.Store(0)
 		e.dscpGame.Store(0)
 		e.dscpStatus = "disabled"
+		e.dscpProbing = false
+		sess := e.session
 		e.mu.Unlock()
+		if sess != nil {
+			sess.cancelDSCPProbe()
+		}
 		return
 	}
-	shouldProbe := e.running && !e.stopping.Load() && !e.dscpProbing
+	sess := e.session
+	shouldProbe := e.running && sess != nil && !sess.stopping.Load()
 	opts := e.lastOpts
 	e.mu.Unlock()
 	if shouldProbe {
-		e.startDSCPProbeAsync(opts)
+		e.startDSCPProbeAsync(sess, opts)
 	}
 }
 
 // Stop shuts down and closes the active WinDivert handle cleanly so WinDivert64.sys can unload.
+// Always tears down any active or self-exited session so ECMP handles and DSCP goroutines never leak.
 func (e *Engine) Stop() {
 	e.mu.Lock()
-	if !e.running {
+	sess := e.session
+	if sess == nil && !e.running {
 		e.mu.Unlock()
 		return
 	}
 	e.stopping.Store(true)
-	api := e.api
-	ecmpMgr := e.ecmp
-	done := e.loopDone
-	var dscpStop chan struct{}
-	if e.dscpStopCh != nil {
-		dscpStop = e.dscpStopCh
-		e.dscpStopCh = nil
-	}
-	e.mu.Unlock()
-
-	if dscpStop != nil {
-		close(dscpStop)
-	}
-
-	// Tear down ECMP inbound NAT handle & reserved sockets first so no goroutines inject on outH
-	if ecmpMgr != nil {
-		ecmpMgr.Stop()
-	}
-
-	// Hold handleRW.RLock across WinDivertShutdown so runLoop cannot WinDivertClose the handle mid-call.
-	if api != nil {
-		e.handleRW.RLock()
-		if e.handle != 0 && e.handle != syscall.InvalidHandle {
-			api.shutdownHandle(e.handle, wdShutdownBoth)
-		}
-		e.handleRW.RUnlock()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-time.After(1500 * time.Millisecond):
-		}
-	}
-	e.dscpWG.Wait()
-
-	e.mu.Lock()
+	e.session = nil
 	e.running = false
-	e.handleRW.Lock()
-	e.handle = syscall.InvalidHandle
-	e.handleRW.Unlock()
 	e.ecmp = nil
 	e.established = nil
 	e.dscpVoice.Store(0)
@@ -488,6 +548,29 @@ func (e *Engine) Stop() {
 	e.dscpProbeVal.Store(0)
 	e.dscpProbing = false
 	e.mu.Unlock()
+
+	if sess == nil {
+		return
+	}
+
+	// Tear down DSCP probes and ECMP inbound NAT handle first so no goroutines inject on outH.
+	sess.stopSignalsAndECMP()
+
+	// Hold sess.handleRW.RLock across WinDivertShutdown so runLoop cannot WinDivertClose mid-call.
+	if sess.api != nil {
+		sess.handleRW.RLock()
+		if sess.handle != 0 && sess.handle != syscall.InvalidHandle {
+			sess.api.shutdownHandle(sess.handle, wdShutdownBoth)
+		}
+		sess.handleRW.RUnlock()
+	}
+	if sess.loopDone != nil {
+		select {
+		case <-sess.loopDone:
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
+	sess.dscpWG.Wait()
 }
 
 // Stats returns a thread-safe snapshot of active dynamic game flow bypasses.
@@ -565,35 +648,46 @@ func (e *Engine) injectGameFakes(api *wdAPI, h syscall.Handle, pkt []byte, addr 
 	}
 }
 
-func (e *Engine) sendFromAsyncProbe(api *wdAPI, pkt []byte, addr wdAddress, gameBlob, discordBlob, quicBlob []byte, isGame bool, fakeRepeats int) {
-	if e.stopping.Load() {
+func (e *Engine) sendFromAsyncProbe(sess *engineSession, pkt []byte, addr wdAddress, gameBlob, discordBlob, quicBlob []byte, isGame bool, fakeRepeats int) {
+	if sess == nil || sess.stopping.Load() || sess.api == nil {
 		return
 	}
-	e.handleRW.RLock()
-	h := e.handle
+	sess.handleRW.RLock()
+	h := sess.handle
 	if h != 0 && h != syscall.InvalidHandle {
 		if fakeRepeats > 0 {
 			if isGame {
-				e.injectGameFakes(api, h, pkt, addr, gameBlob, fakeRepeats)
+				e.injectGameFakes(sess.api, h, pkt, addr, gameBlob, fakeRepeats)
 			} else {
-				e.injectDiscordFakes(api, h, pkt, addr, discordBlob, quicBlob, fakeRepeats)
+				e.injectDiscordFakes(sess.api, h, pkt, addr, discordBlob, quicBlob, fakeRepeats)
 			}
 		}
-		api.sendPacket(h, pkt, &addr)
+		sess.api.sendPacket(h, pkt, &addr)
 	}
-	e.handleRW.RUnlock()
+	sess.handleRW.RUnlock()
 }
 
-func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, opts Options, gameBlob, discordBlob, quicBlob []byte, done chan struct{}) {
+func (e *Engine) runLoop(sess *engineSession, curH syscall.Handle, opts Options, gameBlob, discordBlob, quicBlob []byte) {
+	api := sess.api
+	ecmpMgr := sess.ecmp
 	defer func() {
-		e.handleRW.Lock()
-		api.closeHandle(curH)
-		e.handle = syscall.InvalidHandle
-		e.handleRW.Unlock()
+		// Always tear down DSCP probe signal & ECMP inbound handle even on abnormal recv-error exit.
+		sess.stopSignalsAndECMP()
+		sess.handleRW.Lock()
+		if api != nil {
+			api.closeHandle(curH)
+		}
+		sess.handle = syscall.InvalidHandle
+		sess.handleRW.Unlock()
 		e.mu.Lock()
-		e.running = false
+		if e.session == sess {
+			e.running = false
+			e.ecmp = nil
+			e.dscpVoice.Store(0)
+			e.dscpGame.Store(0)
+		}
 		e.mu.Unlock()
-		close(done)
+		close(sess.loopDone)
 	}()
 
 	buf := make([]byte, 65536)
@@ -610,14 +704,14 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 	consecutiveRecvErrs := 0
 
 	asyncSender := func(pkt []byte, addr wdAddress, isGame bool, fakeRepeats int) {
-		e.sendFromAsyncProbe(api, pkt, addr, gameBlob, discordBlob, quicBlob, isGame, fakeRepeats)
+		e.sendFromAsyncProbe(sess, pkt, addr, gameBlob, discordBlob, quicBlob, isGame, fakeRepeats)
 	}
 
-	for !e.stopping.Load() {
+	for !sess.stopping.Load() {
 		var addr wdAddress
 		n, ok := api.recvPacket(curH, buf, &addr)
 		if !ok || n <= 0 {
-			if e.stopping.Load() {
+			if sess.stopping.Load() {
 				return
 			}
 			consecutiveRecvErrs++
@@ -630,11 +724,23 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		}
 		consecutiveRecvErrs = 0
 
-		pkt := buf[:n]
+		origPkt := buf[:n]
+		pkt := origPkt
+		wasNormalizedFrag := false
 		_, dstIP, srcPort, dstPort, _, valid := ParseIPv4UDP(pkt)
 		if !valid {
-			api.sendPacket(curH, pkt, &addr)
-			continue
+			if norm, ok := NormalizeFragmentedRakNetOCR1(origPkt, e.nextIPID()); ok {
+				if _, dIP, sP, dP, _, nValid := ParseIPv4UDP(norm); nValid {
+					pkt = norm
+					dstIP, srcPort, dstPort = dIP, sP, dP
+					valid = true
+					wasNormalizedFrag = true
+				}
+			}
+			if !valid {
+				api.sendPacket(curH, origPkt, &addr)
+				continue
+			}
 		}
 
 		// 0. Kordon's single-socket interleaved DSCP QoS self-check probes (0/CS4/EF).
@@ -649,10 +755,18 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 
 		// 1. Kordon's own ECMP Smart-Port probes: inject TSPU fakes on packet #1
 		// (using a 2s window per port so Probe #2 measures pure wire RTT with zero fakes).
+		// Exempt RakNet 0x05 OCR1 fallback packets so they still get TSPU fakes after a 0x01 miss.
 		if ecmpMgr != nil {
 			if pKind := ecmpMgr.ProbePortKind(srcPort); pKind != probeKindNone {
+				isRakNetOCR1 := false
+				if pKind == probeKindGame {
+					ihl := int(pkt[0]&0x0F) * 4
+					if ihl >= 20 && len(pkt) >= ihl+8+18 && pkt[ihl+8] == 0x05 && bytes.Equal(pkt[ihl+9:ihl+25], rakNetMagic) {
+						isRakNetOCR1 = true
+					}
+				}
 				nowProbe := time.Now()
-				if nowProbe.Sub(probeLastFake[srcPort]) > 2*time.Second {
+				if isRakNetOCR1 || nowProbe.Sub(probeLastFake[srcPort]) > 2*time.Second {
 					probeLastFake[srcPort] = nowProbe
 					if pKind == probeKindGame {
 						e.injectGameFakes(api, curH, pkt, addr, gameBlob, FakesPerHandshakePacket)
@@ -668,7 +782,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		dstIPStr := dstIP.String()
 		if excl := e.excludedIPs.Load(); excl != nil {
 			if _, skip := (*excl)[dstIPStr]; skip {
-				api.sendPacket(curH, pkt, &addr)
+				api.sendPacket(curH, origPkt, &addr)
 				continue
 			}
 		}
@@ -709,13 +823,13 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 					e.injectDiscordFakes(api, curH, pkt, addr, discordBlob, quicBlob, 3)
 					if repunchAttempt == 1 {
 						log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — сброс DSCP в 0, перепрогрев standby и повторный пробой ТСПУ (#%d/%d)",
-							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts+1)
 					} else if didRotate {
 						log.Printf("[gamefilter] Discord Voice/Stream %s:%d: порт :%d не ответил за %dс — аварийное переключение на свежий порт :%d (%d мс, DSCP=0, #%d/%d)",
-							entry.flow.DstIP, entry.flow.DstPort, rotatedOldPort, silentSec, entry.mappedPort, entry.probeRTTMs, repunchAttempt, discordRepunchMaxAttempts)
+							entry.flow.DstIP, entry.flow.DstPort, rotatedOldPort, silentSec, entry.mappedPort, entry.probeRTTMs, repunchAttempt, discordRepunchMaxAttempts+1)
 					} else {
 						log.Printf("[gamefilter] Discord Voice/Stream %s:%d (порт :%d): входящие UDP пропали на %dс при активном выходе — повторный пробой ТСПУ (#%d/%d)",
-							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts)
+							entry.flow.DstIP, entry.flow.DstPort, entry.mappedPort, silentSec, repunchAttempt, discordRepunchMaxAttempts+1)
 					}
 				}
 				api.sendPacket(curH, pkt, &addr)
@@ -729,7 +843,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// Never touch forwarded copies of Kordon's own "KOR\0" Discord IP Discovery probe packets
 		// (prevents recursive ECMP Smart-Port amplification when a TUN VPN is active).
 		if IsOwnDiscordProbePacket(pkt) {
-			api.sendPacket(curH, pkt, &addr)
+			api.sendPacket(curH, origPkt, &addr)
 			continue
 		}
 
@@ -741,7 +855,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		}
 		isDiscord := ClassifyDiscordUDPFlow(ownerExe, dstPort, opts.IncludeDiscordVoice && (ownerExe != "" || !ownerRes.HasData()))
 		if isDiscord && !opts.IncludeDiscordVoice {
-			api.sendPacket(curH, pkt, &addr)
+			api.sendPacket(curH, origPkt, &addr)
 			continue
 		}
 
@@ -770,7 +884,7 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// on browsers, torrent clients, video calls, VPNs, or Windows system services!
 		// Discord is tracked separately so its long-lived streams also get 0ms kernel cutoff!
 		if !isDiscord && (!opts.IncludeGames || IsExcludedNonGameProcess(ownerExe)) {
-			api.sendPacket(curH, pkt, &addr)
+			api.sendPacket(curH, origPkt, &addr)
 			continue
 		}
 
@@ -781,9 +895,12 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 		// Skips the first 3s after GameFilter startup so mid-match sockets live before restart are untouched.
 		now := time.Now()
 		if !isDiscord && opts.IncludeGames && opts.GameECMPPinning && ecmpMgr != nil && ecmpMgr.Available() &&
-			(flows[key] == nil || flows[key].count <= 4) && now.Sub(engineStartedAt) > 3*time.Second && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
+			now.Sub(engineStartedAt) > 3*time.Second && !ecmpMgr.IsServerFallback(dstIPStr, dstPort) {
 			if flows[key] == nil {
 				if proto, payload := DetectGameStatelessHandshake(pkt, ownerExe); proto != ProtoNone {
+					if wasNormalizedFrag {
+						api.calcPacketChecksums(pkt, &addr)
+					}
 					if ecmpMgr.StartGameProbeAndBind(key, ownerExe, proto, payload, pkt, addr, asyncSender) {
 						e.handshakes.Add(1)
 						continue
@@ -804,7 +921,10 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 					}
 				}
 			} else if proto, payload := DetectGameStatelessHandshake(pkt, ownerExe); proto == ProtoRakNet {
-				// Minecraft Bedrock may send 1-4 UnconnectedPing (0x01) packets on the same socket before OCR1 (0x05).
+				if wasNormalizedFrag {
+					api.calcPacketChecksums(pkt, &addr)
+				}
+				// Minecraft Bedrock may send 0x01/0x02 UnconnectedPing packets on the same socket before OCR1 (0x05).
 				if ecmpMgr.StartGameProbeAndBind(key, ownerExe, proto, payload, pkt, addr, asyncSender) {
 					e.handshakes.Add(1)
 					continue
@@ -814,11 +934,55 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 
 		st := flows[key]
 		if st == nil || now.Sub(st.lastSeen) > 30*time.Second {
+			if st == nil && len(flows) >= 4096 {
+				var oldestK FlowTuple
+				var oldestT time.Time
+				first := true
+				for fk, fv := range flows {
+					if first || fv.lastSeen.Before(oldestT) {
+						oldestK = fk
+						oldestT = fv.lastSeen
+						first = false
+					}
+				}
+				if !first {
+					delete(flows, oldestK)
+				}
+			}
 			st = &flowState{}
 			flows[key] = st
 		}
 		st.lastSeen = now
+		if !isDiscord && opts.IncludeGames && IsRakNetUnconnectedPing(pkt) {
+			if !st.pingFaked {
+				st.pingFaked = true
+				e.injectGameFakes(api, curH, pkt, addr, gameBlob, QoSFakesPerHandshakePacket)
+			}
+			api.sendPacket(curH, pkt, &addr)
+			continue
+		}
 		st.count++
+		if st.count == 1 {
+			ihl := int(pkt[0]&0x0F) * 4
+			end := len(pkt)
+			if ipTotal := int(binary.BigEndian.Uint16(pkt[2:4])); ipTotal >= ihl+8 && ipTotal <= len(pkt) {
+				end = ipTotal
+			}
+			if udpLen := int(binary.BigEndian.Uint16(pkt[ihl+4 : ihl+6])); udpLen >= 8 && ihl+udpLen <= end {
+				end = ihl + udpLen
+			}
+			p := pkt[ihl+8 : end]
+			if len(p) > 0xFFFF {
+				st.firstLen = 0xFFFF
+			} else {
+				st.firstLen = uint16(len(p))
+			}
+			st.firstHLen = uint8(min(4, len(p)))
+			copy(st.firstHead[:], p[:st.firstHLen])
+		}
+		if wasNormalizedFrag {
+			st.sawFrag = true
+		}
 
 		if isDiscord && opts.IncludeDiscordVoice {
 			if st.count <= HandshakePacketsPerFlow {
@@ -839,6 +1003,9 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			}
 		}
 
+		if wasNormalizedFrag {
+			api.calcPacketChecksums(pkt, &addr)
+		}
 		// Always re-inject the real packet immediately!
 		api.sendPacket(curH, pkt, &addr)
 
@@ -878,9 +1045,51 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 						break
 					}
 					dpkt := drainBuf[:dn]
-					if ecmpMgr != nil {
-						if _, dDstIP, dSrcP, dDstP, _, dValid := ParseIPv4UDP(dpkt); dValid {
-							if entry := ecmpMgr.LookupOutbound(FlowTuple{SrcPort: dSrcP, DstIP: dDstIP.String(), DstPort: dDstP}); entry != nil {
+					_, dDstIP, dSrcP, dDstP, _, dValid := ParseIPv4UDP(dpkt)
+					if !dValid && ecmpMgr != nil {
+						if norm, ok := NormalizeFragmentedRakNetOCR1(dpkt, e.nextIPID()); ok {
+							if _, nDstIP, nSrcP, nDstP, _, nValid := ParseIPv4UDP(norm); nValid {
+								nDstIPStr := nDstIP.String()
+								skipExcl := false
+								if excl := e.excludedIPs.Load(); excl != nil {
+									_, skipExcl = (*excl)[nDstIPStr]
+								}
+								if !skipExcl {
+									nKey := FlowTuple{SrcPort: nSrcP, DstIP: nDstIPStr, DstPort: nDstP}
+									if entry := ecmpMgr.LookupOutbound(nKey); entry != nil {
+										dpkt = norm
+										dDstIP, dSrcP, dDstP = nDstIP, nSrcP, nDstP
+										dValid = true
+									} else if ecmpMgr.BufferIfPending(nKey, norm, dAddr) {
+										continue
+									}
+								}
+							}
+						}
+					}
+					if dValid {
+						if pp := e.dscpProbePort.Load(); pp != 0 && uint32(dSrcP) == pp {
+							if dscpVal := uint8(e.dscpProbeVal.Load()); dscpVal > 0 {
+								SetIPv4DSCP(dpkt, dscpVal)
+								api.calcPacketChecksums(dpkt, &dAddr)
+							}
+							api.sendPacket(newH, dpkt, &dAddr)
+							continue
+						}
+						if ecmpMgr != nil && ecmpMgr.ProbePortKind(dSrcP) != probeKindNone {
+							api.sendPacket(newH, dpkt, &dAddr)
+							continue
+						}
+						dDstIPStr := dDstIP.String()
+						if excl := e.excludedIPs.Load(); excl != nil {
+							if _, skip := (*excl)[dDstIPStr]; skip {
+								api.sendPacket(newH, dpkt, &dAddr)
+								continue
+							}
+						}
+						dKey := FlowTuple{SrcPort: dSrcP, DstIP: dDstIPStr, DstPort: dDstP}
+						if ecmpMgr != nil {
+							if entry := ecmpMgr.LookupOutbound(dKey); entry != nil {
 								RewriteUDPSrcPort(dpkt, entry.mappedPort)
 								if e.dscpWanted.Load() && !entry.dscpDisabled.Load() {
 									var dscp uint8
@@ -894,23 +1103,28 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 									}
 								}
 								api.calcPacketChecksums(dpkt, &dAddr)
+							} else if ecmpMgr.BufferIfPending(dKey, dpkt, dAddr) {
+								continue
 							}
 						}
 					}
 					api.sendPacket(newH, dpkt, &dAddr)
 				}
-				e.handleRW.Lock()
-				if e.stopping.Load() {
+				sess.handleRW.Lock()
+				if sess.stopping.Load() {
 					api.closeHandle(newH)
-					e.handleRW.Unlock()
+					sess.handleRW.Unlock()
 					return
 				}
 				api.closeHandle(curH)
 				curH = newH
 				curPrio = nextPrio
-				e.handle = curH
-				e.handleRW.Unlock()
+				sess.handle = curH
+				sess.handleRW.Unlock()
 
+				firstLen := st.firstLen
+				firstHead := st.firstHead[:st.firstHLen]
+				sawFrag := st.sawFrag
 				delete(flows, key)
 				procTag := ""
 				if ownerExe != "" {
@@ -927,11 +1141,16 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 				}
 				if shouldLog {
 					kind := "матч-поток"
+					diag := ""
 					if isDiscord {
 						kind = "голос/стрим"
+					} else if sawFrag {
+						diag = fmt.Sprintf(" | p1=%dB [%x],frag", firstLen, firstHead)
+					} else {
+						diag = fmt.Sprintf(" | p1=%dB [%x]", firstLen, firstHead)
 					}
-					log.Printf("[gamefilter] %s %s%s подтверждён (%d пак.) и выведен из WinDivert — далее 0 мс / 0%% потерь (активно потоков: %d)",
-						kind, procTag, key, CutoffAfterPackets, len(newExcluded))
+					log.Printf("[gamefilter] %s %s%s подтверждён (%d пак.) и выведен из WinDivert — далее 0 мс / 0%% потерь (активно потоков: %d%s)",
+						kind, procTag, key, CutoffAfterPackets, len(newExcluded), diag)
 				}
 			}
 		}
@@ -942,6 +1161,11 @@ func (e *Engine) runLoop(api *wdAPI, curH syscall.Handle, ecmpMgr *ecmpManager, 
 			for k, v := range flows {
 				if now.Sub(v.lastSeen) > 45*time.Second {
 					delete(flows, k)
+				}
+			}
+			for dk, dt := range loggedDiscordDst {
+				if now.Sub(dt) > 35*time.Minute {
+					delete(loggedDiscordDst, dk)
 				}
 			}
 			if len(probeLastFake) > 64 {

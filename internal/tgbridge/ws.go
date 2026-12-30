@@ -22,14 +22,16 @@ import (
 )
 
 const (
-	wsGUID       = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	wsOpCont     = 0x0
-	wsOpText     = 0x1
-	wsOpBinary   = 0x2
-	wsOpClose    = 0x8
-	wsOpPing     = 0x9
-	wsOpPong     = 0xA
-	wsMaxPayload = 16 * 1024 * 1024
+	wsGUID        = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	wsOpCont      = 0x0
+	wsOpText      = 0x1
+	wsOpBinary    = 0x2
+	wsOpClose     = 0x8
+	wsOpPing      = 0x9
+	wsOpPong      = 0xA
+	wsMaxPayload  = 4 * 1024 * 1024
+	wsReadChunk   = 64 * 1024
+	wsReadTimeout = 75 * time.Second
 )
 
 // wsConn is a minimal, zero-dependency RFC 6455 binary WebSocket client built on stdlib net/tls.
@@ -131,6 +133,8 @@ func dialWebSocketTarget(ctx context.Context, resolver *dns.Resolver, forceIP, h
 	)
 
 	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stopUpgradeCancel := context.AfterFunc(dialCtx, func() { _ = conn.Close() })
+	defer stopUpgradeCancel()
 	if _, err := io.WriteString(conn, req); err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -152,6 +156,7 @@ func dialWebSocketTarget(ctx context.Context, resolver *dns.Resolver, forceIP, h
 		_ = conn.Close()
 		return nil, fmt.Errorf("ws bad Sec-WebSocket-Accept")
 	}
+	stopUpgradeCancel()
 	_ = conn.SetDeadline(time.Time{})
 
 	return &wsConn{conn: conn, br: br}, nil
@@ -216,29 +221,51 @@ func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
 
 func (w *wsConn) RecvBinary() ([]byte, error) {
 	var fragBuf []byte
+	inFrag := false
 	for {
+		_ = w.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
 		var h2 [2]byte
 		if _, err := io.ReadFull(w.br, h2[:]); err != nil {
 			return nil, err
 		}
 		fin := (h2[0] & 0x80) != 0
+		rsv := h2[0] & 0x70
 		op := h2[0] & 0x0F
 		masked := (h2[1] & 0x80) != 0
 		plen := uint64(h2[1] & 0x7F)
 
+		if rsv != 0 {
+			return nil, errors.New("ws non-zero RSV bits")
+		}
+		isControl := op >= 0x8
+		switch op {
+		case wsOpCont, wsOpText, wsOpBinary, wsOpClose, wsOpPing, wsOpPong:
+		default:
+			return nil, fmt.Errorf("ws unknown opcode 0x%x", op)
+		}
+
 		switch plen {
 		case 126:
+			if isControl {
+				return nil, errors.New("ws control frame exceeds 125 bytes")
+			}
 			var ext [2]byte
 			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
 				return nil, err
 			}
 			plen = uint64(binary.BigEndian.Uint16(ext[:]))
 		case 127:
+			if isControl {
+				return nil, errors.New("ws control frame exceeds 125 bytes")
+			}
 			var ext [8]byte
 			if _, err := io.ReadFull(w.br, ext[:]); err != nil {
 				return nil, err
 			}
 			plen = binary.BigEndian.Uint64(ext[:])
+		}
+		if isControl && (!fin || plen > 125) {
+			return nil, errors.New("ws invalid control frame")
 		}
 		if plen > wsMaxPayload {
 			return nil, errors.New("ws frame exceeds max payload")
@@ -251,14 +278,36 @@ func (w *wsConn) RecvBinary() ([]byte, error) {
 			}
 		}
 
-		payload := make([]byte, plen)
+		// Read payload incrementally in 64 KiB chunks instead of upfront allocation on untrusted plen.
+		var payload []byte
 		if plen > 0 {
-			if _, err := io.ReadFull(w.br, payload); err != nil {
-				return nil, err
+			rem := int(plen)
+			var chunk [wsReadChunk]byte
+			initCap := rem
+			if initCap > wsReadChunk {
+				initCap = wsReadChunk
 			}
-			if masked {
-				for i := range payload {
-					payload[i] ^= mask[i&3]
+			payload = make([]byte, 0, initCap)
+			maskOff := 0
+			for rem > 0 {
+				want := rem
+				if want > len(chunk) {
+					want = len(chunk)
+				}
+				_ = w.conn.SetReadDeadline(time.Now().Add(wsReadTimeout))
+				n, rerr := io.ReadFull(w.br, chunk[:want])
+				if n > 0 {
+					if masked {
+						for i := 0; i < n; i++ {
+							chunk[i] ^= mask[(maskOff+i)&3]
+						}
+						maskOff += n
+					}
+					payload = append(payload, chunk[:n]...)
+					rem -= n
+				}
+				if rerr != nil {
+					return nil, rerr
 				}
 			}
 		}
@@ -272,23 +321,24 @@ func (w *wsConn) RecvBinary() ([]byte, error) {
 		case wsOpClose:
 			return nil, io.EOF
 		case wsOpBinary, wsOpText:
-			if fin && len(fragBuf) == 0 {
+			if inFrag {
+				return nil, errors.New("ws unexpected data frame during fragmentation")
+			}
+			if fin {
 				return payload, nil
 			}
+			inFrag = true
 			fragBuf = append(fragBuf[:0], payload...)
-			if fin {
-				out := append([]byte(nil), fragBuf...)
-				fragBuf = fragBuf[:0]
-				return out, nil
-			}
 		case wsOpCont:
+			if !inFrag {
+				return nil, errors.New("ws unexpected continuation frame")
+			}
 			if uint64(len(fragBuf))+uint64(len(payload)) > wsMaxPayload {
 				return nil, errors.New("ws fragmented message exceeds max payload")
 			}
 			fragBuf = append(fragBuf, payload...)
 			if fin {
 				out := append([]byte(nil), fragBuf...)
-				fragBuf = fragBuf[:0]
 				return out, nil
 			}
 		}

@@ -2,9 +2,11 @@ package l3engine
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
-	"path/filepath"
 	"time"
+
+	"kordon/internal/winsys"
 )
 
 const (
@@ -12,6 +14,7 @@ const (
 	NetThrottleDefaultValue uint32 = 10
 	// NetThrottleDisabledValue disables Windows multimedia network throttling (0xFFFFFFFF).
 	NetThrottleDisabledValue uint32 = 0xFFFFFFFF
+	maxNetThrottleBackupBytes int64 = 64 << 10
 )
 
 // NetThrottleBackup persists the user's pre-Kordon NetworkThrottlingIndex value for safe rollback.
@@ -42,7 +45,7 @@ func loadNetThrottleBackup(path string) (*NetThrottleBackup, error) {
 	if path == "" {
 		return nil, os.ErrNotExist
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := winsys.ReadFileBoundedNoReparse(path, maxNetThrottleBackupBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -57,39 +60,11 @@ func saveNetThrottleBackup(path string, b NetThrottleBackup) error {
 	if path == "" {
 		return nil
 	}
-	dir := filepath.Dir(path)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir, "kordon-netthrottle-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := tmpFile.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return winsys.AtomicWriteDurable(path, data, 0o600)
 }
 
 func queryNetThrottleStatus(store netThrottleStore, backupPath string) NetThrottleStatus {
@@ -119,7 +94,9 @@ func setNetThrottle(store netThrottleStore, backupPath string, disableThrottle b
 		}
 		alreadyDisabled := hasCur && curVal == NetThrottleDisabledValue
 		var backup NetThrottleBackup
+		hadExisting := false
 		if existing, berr := loadNetThrottleBackup(backupPath); berr == nil && existing != nil {
+			hadExisting = true
 			backup = *existing
 			if !alreadyDisabled {
 				backup.AppliedAt = now
@@ -135,6 +112,9 @@ func setNetThrottle(store netThrottleStore, backupPath string, disableThrottle b
 			return queryNetThrottleStatus(store, backupPath), err
 		}
 		if err := store.Write(NetThrottleDisabledValue); err != nil {
+			if !hadExisting && backupPath != "" {
+				_ = os.Remove(backupPath)
+			}
 			return queryNetThrottleStatus(store, backupPath), err
 		}
 		return queryNetThrottleStatus(store, backupPath), nil
@@ -150,7 +130,9 @@ func setNetThrottle(store netThrottleStore, backupPath string, disableThrottle b
 				return queryNetThrottleStatus(store, backupPath), err
 			}
 		}
-		_ = os.Remove(backupPath)
+		if rerr := os.Remove(backupPath); rerr != nil && !os.IsNotExist(rerr) {
+			return queryNetThrottleStatus(store, backupPath), fmt.Errorf("remove netthrottle backup: %w", rerr)
+		}
 		return queryNetThrottleStatus(store, backupPath), nil
 	}
 
@@ -175,6 +157,8 @@ func restoreNetThrottleIfManaged(store netThrottleStore, backupPath string) erro
 			return derr
 		}
 	}
-	_ = os.Remove(backupPath)
+	if rerr := os.Remove(backupPath); rerr != nil && !os.IsNotExist(rerr) {
+		return fmt.Errorf("remove netthrottle backup: %w", rerr)
+	}
 	return nil
 }

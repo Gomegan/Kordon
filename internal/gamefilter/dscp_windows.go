@@ -3,11 +3,13 @@
 package gamefilter
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"log"
 	"net"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -99,12 +101,15 @@ func selectCleanSTUNSocket(remote *net.UDPAddr, boundIfIndex uint32, stopCh <-ch
 			var totalMs int64
 			gotCnt := 0
 			for gotCnt < dscpCleanPortProbes {
-				n, _, err := conn.ReadFromUDP(buf)
+				n, fromAddr, err := conn.ReadFromUDP(buf)
 				if err != nil {
 					if isUDPMsgSizeErr(err) {
 						continue
 					}
 					break
+				}
+				if fromAddr == nil || !fromAddr.IP.Equal(remote.IP) {
+					continue
 				}
 				now := time.Now()
 				reply := buf[:n]
@@ -250,7 +255,7 @@ func runDSCPProbeAgainstAddr(conn *net.UDPConn, remote *net.UDPAddr, stopCh <-ch
 			deadline := t0.Add(dscpProbeReadTimeout)
 			for {
 				_ = conn.SetReadDeadline(deadline)
-				n, _, err := conn.ReadFromUDP(buf)
+				n, fromAddr, err := conn.ReadFromUDP(buf)
 				if err != nil {
 					if isUDPMsgSizeErr(err) {
 						continue
@@ -261,6 +266,9 @@ func runDSCPProbeAgainstAddr(conn *net.UDPConn, remote *net.UDPAddr, stopCh <-ch
 					default:
 					}
 					break
+				}
+				if fromAddr == nil || !fromAddr.IP.Equal(remote.IP) {
+					continue
 				}
 				if !ValidateGameStatelessReply(ProtoSTUN, req, buf[:n]) {
 					continue
@@ -283,27 +291,32 @@ func runDSCPProbeAgainstAddr(conn *net.UDPConn, remote *net.UDPAddr, stopCh <-ch
 // startDSCPProbeAsync verifies on ONE single UDP socket (eliminating ECMP port noise) whether
 // real wire-level IPv4 DSCP bits stamped via WinDivert (CS4=32, EF=46) pass cleanly through
 // the user's router and ISP without packet loss or latency inflation.
-func (e *Engine) startDSCPProbeAsync(opts Options) {
+func (e *Engine) startDSCPProbeAsync(sess *engineSession, opts Options) {
+	if sess == nil {
+		return
+	}
+	stopCh, gen := sess.resetDSCPProbe()
+	if stopCh == nil {
+		return
+	}
 	e.mu.Lock()
-	if !e.running || e.stopping.Load() || !e.dscpWanted.Load() || e.dscpProbing {
+	if !e.running || e.session != sess || sess.stopping.Load() || !e.dscpWanted.Load() || !sess.isCurrentDSCPGen(gen) {
 		e.mu.Unlock()
 		return
 	}
-	if e.dscpStopCh == nil {
-		e.dscpStopCh = make(chan struct{})
-	}
-	stopCh := e.dscpStopCh
 	e.dscpProbing = true
 	e.dscpStatus = "probing"
-	e.dscpWG.Add(1)
+	sess.dscpWG.Add(1)
 	e.mu.Unlock()
 
 	go func() {
 		defer func() {
 			e.mu.Lock()
-			e.dscpProbing = false
+			if e.session == sess && sess.isCurrentDSCPGen(gen) {
+				e.dscpProbing = false
+			}
 			e.mu.Unlock()
-			e.dscpWG.Done()
+			sess.dscpWG.Done()
 		}()
 
 		targets := []string{"stun.l.google.com:19302", "stun1.l.google.com:19302"}
@@ -315,9 +328,47 @@ func (e *Engine) startDSCPProbeAsync(opts Options) {
 		var bestBase, bestCS4, bestEF dscpProbeStats
 		var bestTarget string
 
+		resolveUDPAddrCancellable := func(target string) *net.UDPAddr {
+			host, portStr, err := net.SplitHostPort(target)
+			if err != nil {
+				return nil
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil || port <= 0 || port > 65535 {
+				return nil
+			}
+			if ip := net.ParseIP(host); ip != nil {
+				if v4 := ip.To4(); v4 != nil {
+					return &net.UDPAddr{IP: v4, Port: port}
+				}
+				return nil
+			}
+			rCtx, rCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			stopWait := make(chan struct{})
+			defer close(stopWait)
+			go func() {
+				select {
+				case <-stopCh:
+					rCancel()
+				case <-stopWait:
+				}
+			}()
+			ips, err := net.DefaultResolver.LookupIPAddr(rCtx, host)
+			rCancel()
+			if err != nil {
+				return nil
+			}
+			for _, ipa := range ips {
+				if v4 := ipa.IP.To4(); v4 != nil {
+					return &net.UDPAddr{IP: v4, Port: port}
+				}
+			}
+			return nil
+		}
+
 		probeTarget := func(target string) (dscpVerdict, dscpProbeStats, dscpProbeStats, dscpProbeStats, bool) {
-			remote, rerr := net.ResolveUDPAddr("udp4", target)
-			if rerr != nil || remote == nil {
+			remote := resolveUDPAddrCancellable(target)
+			if remote == nil {
 				return dscpVerdict{status: "unverified"}, dscpProbeStats{}, dscpProbeStats{}, dscpProbeStats{}, false
 			}
 			conn, _ := selectCleanSTUNSocket(remote, opts.BoundIfIndex, stopCh)
@@ -333,10 +384,11 @@ func (e *Engine) startDSCPProbeAsync(opts Options) {
 				}
 			}()
 			defer func() {
-				close(doneCh)
-				_ = conn.Close()
+				// Clear probe port BEFORE closing conn so a recycled ephemeral port never gets DSCP-tagged.
 				e.dscpProbePort.Store(0)
 				e.dscpProbeVal.Store(0)
+				close(doneCh)
+				_ = conn.Close()
 			}()
 
 			srcPort := uint16(conn.LocalAddr().(*net.UDPAddr).Port)
@@ -369,18 +421,18 @@ func (e *Engine) startDSCPProbeAsync(opts Options) {
 			}
 		}
 
-		e.applyDSCPVerdict(stopCh, bestVerdict, bestBase, bestCS4, bestEF, bestTarget)
+		e.applyDSCPVerdict(sess, stopCh, gen, bestVerdict, bestBase, bestCS4, bestEF, bestTarget)
 	}()
 }
 
-func (e *Engine) applyDSCPVerdict(stopCh <-chan struct{}, v dscpVerdict, base, cs4, ef dscpProbeStats, target string) {
+func (e *Engine) applyDSCPVerdict(sess *engineSession, stopCh <-chan struct{}, gen uint64, v dscpVerdict, base, cs4, ef dscpProbeStats, target string) {
 	select {
 	case <-stopCh:
 		return
 	default:
 	}
 	e.mu.Lock()
-	if e.stopping.Load() || !e.dscpWanted.Load() {
+	if e.session != sess || (sess != nil && !sess.isCurrentDSCPGen(gen)) || !e.dscpWanted.Load() {
 		e.mu.Unlock()
 		return
 	}
