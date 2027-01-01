@@ -756,16 +756,25 @@ func (h *h2MediaClient) postPacket(ctx context.Context, host string, body []byte
 		if resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 429 || resp.StatusCode == 444 {
 			ray := sanitizeCFRay(resp.Header.Get("cf-ray"))
 			status := resp.StatusCode
+			cfMitigated := strings.TrimSpace(resp.Header.Get("cf-mitigated")) != ""
 			_ = resp.Body.Close()
 			attemptCancel()
-			if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
-				slot.consecErrs.Add(1)
+			if cfMitigated {
+				// Genuine Cloudflare WAF/bot challenge on this edge/domain: fail over to another slot/domain
+				// instead of poisoning the MTProto client with a fake transport error.
+				if slot != nil && ctx.Err() == nil && !errors.Is(reqCtx.Err(), context.Canceled) {
+					slot.consecErrs.Add(1)
+				}
+				if attempt == 0 && !isUnenc && ctx.Err() == nil && reqCtx.Err() == nil {
+					switchToBackupSlot(cl)
+					continue
+				}
+				return nil, slotIdx, fmt.Errorf("CF /api WAF challenge HTTP %d (ray=%s)", status, ray)
 			}
-			if attempt == 0 && !isUnenc && ctx.Err() == nil && reqCtx.Err() == nil {
-				switchToBackupSlot(cl)
-				continue
-			}
-			return nil, slotIdx, fmt.Errorf("CF /api upstream HTTP %d (ray=%s)", status, ray)
+			// Telegram MTProto-over-HTTP transport error (-404 AUTH_KEY_NOT_FOUND on 24h PFS temp key expiry,
+			// -429 flood, -403/-444): forward immediately as 4-byte little-endian int32 without retrying,
+			// without penalizing the healthy H2 slot, and without cooling down the Cloudflare domain.
+			return nil, slotIdx, h2TransportError{code: -int32(status)}
 		}
 		if resp.StatusCode != http.StatusOK {
 			ray := sanitizeCFRay(resp.Header.Get("cf-ray"))
@@ -1447,7 +1456,6 @@ func (ch *h2Channel) runRequest(reqCtx context.Context, inf *h2InFlight, body []
 		}
 		var te h2TransportError
 		if errors.As(err, &te) {
-			ch.h2.errCount.Add(1)
 			ch.mu.Lock()
 			ch.failLocked(te.code, true, false)
 			ch.mu.Unlock()
@@ -1716,6 +1724,13 @@ func (b *Bridge) bridgeH2Media(ctx context.Context, client net.Conn, host, base 
 		var codeBuf [4]byte
 		binary.LittleEndian.PutUint32(codeBuf[:], uint32(transCode))
 		_ = ch.writeClientFrame(codeBuf[:])
+		if tc, ok := client.(*net.TCPConn); ok {
+			// Send clean TCP FIN after the 4-byte MTProto error and drain unread pipelined bytes
+			// so Windows Winsock never sends TCP RST that could wipe -404 before Telegram reads it.
+			_ = tc.CloseWrite()
+			_ = tc.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+			_, _ = io.Copy(io.Discard, io.LimitReader(tc, 64*1024))
+		}
 	}
 	_ = client.Close()
 	ch.wg.Wait()

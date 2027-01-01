@@ -837,6 +837,22 @@ func strategyMechanismFamily(id string) string {
 	}
 }
 
+// generalStrategyTier prefers hop-independent TCP-layer fooling strategies on ClassGeneral
+// Passed ties so nearby 3-5 hop CDN edges (e.g. Akamai 2.16.21.x) never depend on AutoTTL
+// and consumer routers never drop badsum/fake-RST packets.
+func generalStrategyTier(id string) int {
+	switch id {
+	case "fake_sochi_disorder", "fake_seqack_disorder", "fake_ts_up", "fake_ts_sferum",
+		"fake_tcpseg_md5", "fake_clone_md5", "fakeddisorder_ts", "fakedsplit_clean",
+		"seqovl_clean", "hostfakesplit_ts":
+		return 0
+	case "fake_badsum_disorder", "fake_rst_disorder":
+		return 2
+	default:
+		return 1
+	}
+}
+
 func classPriorityTier(cls ServiceClass, sc ClassScore) int {
 	if sc.Passed <= 0 {
 		return 99
@@ -865,6 +881,8 @@ func classPriorityTier(cls ServiceClass, sc ClassScore) int {
 		default:
 			return 3
 		}
+	case ClassGeneral:
+		return generalStrategyTier(sc.StrategyID)
 	default:
 		return 0
 	}
@@ -895,6 +913,7 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 	preferFake := cls == ClassDiscord || cls == ClassCloudflare
 	preferDirect := cls == ClassGames
 	preferHopIndependentYT := cls == ClassYouTube
+	preferHopIndependentGeneral := cls == ClassGeneral
 
 	sort.SliceStable(ranked, func(i, j int) bool {
 		a, b := ranked[i], ranked[j]
@@ -903,6 +922,12 @@ func pickTopForClass(cls ServiceClass, scores []ClassScore, fallback string, max
 		}
 		if a.Passed > 0 && preferHopIndependentYT {
 			at, bt := ytStrategyTier(a.StrategyID), ytStrategyTier(b.StrategyID)
+			if at != bt {
+				return at < bt
+			}
+		}
+		if a.Passed > 0 && preferHopIndependentGeneral {
+			at, bt := generalStrategyTier(a.StrategyID), generalStrategyTier(b.StrategyID)
 			if at != bt {
 				return at < bt
 			}

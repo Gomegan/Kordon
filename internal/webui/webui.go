@@ -406,6 +406,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		incoming.TGBridgeWorker = cur.TGBridgeWorker
 		incoming.TGBridgeLAN = cur.TGBridgeLAN
 		incoming.DiscordBadsumMigrated = cur.DiscordBadsumMigrated
+		incoming.GeneralAutoTTLMigrated = cur.GeneralAutoTTLMigrated
 		incoming.SynthVersion = cur.SynthVersion
 		incoming.LastSynthesized = cur.LastSynthesized
 		*cur = incoming

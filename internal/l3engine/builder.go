@@ -145,6 +145,7 @@ type Profile struct {
 	DisableAntiDropECH      bool      `json:"disable_anti_drop_ech,omitempty"`      // opt-out: spoofed RST drop + circular + DNS ECH/H3 strip enabled by default
 	DisableNoDriverFallback bool      `json:"disable_nodriver_fallback,omitempty"` // opt-out: zero-driver ByeDPI-grade proxy during FACEIT/Vanguard anti-cheat pause
 	DiscordBadsumMigrated   bool      `json:"discord_badsum_migrated,omitempty"`   // one-time migration guard promoting a verified clean fallback ahead of fake_badsum_disorder
+	GeneralAutoTTLMigrated  bool      `json:"general_autottl_migrated,omitempty"`  // one-time migration guard promoting a hop-independent fallback ahead of AutoTTL
 	TGBridgeDisabled        bool      `json:"tg_bridge_disabled,omitempty"`        // opt-out: built-in MTProto -> CF WebSocket bridge enabled by default (0 CPU when idle)
 	TGBridgePort            int       `json:"tg_bridge_port,omitempty"`
 	TGBridgeSecret          string    `json:"tg_bridge_secret,omitempty"`
@@ -181,8 +182,9 @@ func DefaultProfile() Profile {
 		AntiCheatAuto:       true,
 		SynthOnStartup:        true,
 		AIUnlockEnabled:       true,
-		TwitchUnlockEnabled:   true,
-		DiscordBadsumMigrated: true,
+		TwitchUnlockEnabled:    true,
+		DiscordBadsumMigrated:  true,
+		GeneralAutoTTLMigrated: true,
 	}
 }
 
@@ -220,17 +222,51 @@ func promoteCleanDiscordFallback(cur string, fallbacks []string) (string, []stri
 	return chosen, next, true
 }
 
+// promoteHopIndependentGeneralFallback promotes the first verified hop-independent Tier-0
+// fake strategy from fallbacks ahead of fake_autottl_disorder / fake_clone_autottl.
+func promoteHopIndependentGeneralFallback(cur string, fallbacks []string) (string, []string, bool) {
+	if cur != "fake_autottl_disorder" && cur != "fake_clone_autottl" {
+		return cur, fallbacks, false
+	}
+	chosen := ""
+	for _, cand := range fallbacks {
+		if cand == "" || cand == cur || generalStrategyTier(cand) != 0 || !isFakeStrategy(cand) {
+			continue
+		}
+		if FindStrategy(cand).ID == cand {
+			chosen = cand
+			break
+		}
+	}
+	if chosen == "" {
+		return cur, fallbacks, false
+	}
+	next := make([]string, 0, len(fallbacks)+1)
+	seen := make(map[string]bool, len(fallbacks)+1)
+	next = append(next, chosen)
+	seen[chosen] = true
+	for _, cand := range fallbacks {
+		if cand == "" || cand == cur || seen[cand] {
+			continue
+		}
+		seen[cand] = true
+		next = append(next, cand)
+	}
+	next = append(next, cur)
+	return chosen, next, true
+}
+
 // LoadProfile reads a saved profile or returns DefaultProfile.
 func LoadProfile(path string) Profile {
 	p, _, _ := loadProfileWithMigration(path)
 	return p
 }
 
-func loadProfileWithMigration(path string) (Profile, string, bool) {
+func loadProfileWithMigration(path string) (Profile, []string, bool) {
 	def := DefaultProfile()
 	raw, err := winsys.ReadFileBoundedNoReparse(path, 512<<10)
 	if err != nil {
-		return def, "", false
+		return def, nil, false
 	}
 	var p Profile
 	if err := json.Unmarshal(raw, &p); err != nil {
@@ -240,7 +276,7 @@ func loadProfileWithMigration(path string) (Profile, string, bool) {
 				_ = winsys.AtomicWriteDurable(corruptPath, raw, 0o600)
 			}
 		}
-		return def, "", false
+		return def, nil, false
 	}
 	if p.YouTubeStrategy == "" {
 		p.YouTubeStrategy = def.YouTubeStrategy
@@ -279,7 +315,7 @@ func loadProfileWithMigration(path string) (Profile, string, bool) {
 	if p.CoverageMode == "" {
 		p.CoverageMode = "all_foreign"
 	}
-	var promotedTo string
+	var notes []string
 	var migrated bool
 	if !p.DiscordBadsumMigrated {
 		if nextDC, nextFB, changed := promoteCleanDiscordFallback(p.DiscordStrategy, p.FallbackStrategies[ClassDiscord]); changed {
@@ -288,14 +324,29 @@ func loadProfileWithMigration(path string) (Profile, string, bool) {
 				p.FallbackStrategies = make(map[ServiceClass][]string)
 			}
 			p.FallbackStrategies[ClassDiscord] = nextFB
-			promotedTo = nextDC
+			notes = append(notes, "Discord: fake_badsum_disorder -> "+nextDC)
 			migrated = true
 			p.DiscordBadsumMigrated = true
 		} else if p.DiscordStrategy != "fake_badsum_disorder" {
 			p.DiscordBadsumMigrated = true
 		}
 	}
-	return p, promotedTo, migrated
+	if !p.GeneralAutoTTLMigrated {
+		oldGen := p.GeneralStrategy
+		if nextGen, nextFB, changed := promoteHopIndependentGeneralFallback(oldGen, p.FallbackStrategies[ClassGeneral]); changed {
+			p.GeneralStrategy = nextGen
+			if p.FallbackStrategies == nil {
+				p.FallbackStrategies = make(map[ServiceClass][]string)
+			}
+			p.FallbackStrategies[ClassGeneral] = nextFB
+			notes = append(notes, fmt.Sprintf("General: %s -> %s", oldGen, nextGen))
+			migrated = true
+			p.GeneralAutoTTLMigrated = true
+		} else if oldGen != "fake_autottl_disorder" && oldGen != "fake_clone_autottl" {
+			p.GeneralAutoTTLMigrated = true
+		}
+	}
+	return p, notes, migrated
 }
 
 var saveProfileMu sync.Mutex
@@ -844,6 +895,10 @@ func EnsureUserLists(engineDir string, p Profile) error {
 		"audio-ak-spotify-com.akamaized.net",
 		"heads-ak-spotify-com.akamaized.net",
 		"heads-fa.spotify.com",
+		// Pinterest web & media CDNs (unblocked in RF; served from 10ms local Akamai 2.16.21.x & Fastly edges)
+		"pinterest.com",
+		"pinimg.com",
+		"pinterest.net",
 	}
 	if p.GamesStrategy == "direct_none" {
 		exclBase = append(exclBase,

@@ -164,7 +164,7 @@ func TestStage2AutoTTLFakedSplitQUICUpgradeAndYTQuicDrop(t *testing.T) {
 	mustContain := []string{
 		"quic-upgrade.lua",
 		"--lua-desync=quic_upgrade",
-		"ip_autottl=-2,3-20",
+		"ip_autottl=-2,1-20",
 		"fakedsplit:pos=1,sld+1,midsld+1:tcp_ts=-600000:ip6_hopbyhop:nofake4:ip_id=zero:repeats=5",
 		"googlevideo.com",
 		"youtube.com,ytimg.com,youtu.be",
@@ -458,7 +458,7 @@ func TestStage1BrainCircularCloudflareProbeAndTop3(t *testing.T) {
 		":kstrat=1",
 		"tls_client_hello_clone:blob=kclone",
 		"tcp_md5",
-		"ip_ttl=6",
+		"ip_ttl=2",
 		"ip6_hopbyhop",
 		"fakeddisorder:",
 		"rst:tcp_md5",
@@ -1062,11 +1062,11 @@ func TestRobloxAkamaiExclusionAndSafeCDNChain(t *testing.T) {
 		if !strings.Contains(rbxBlock, "--payload=http_req") {
 			t.Errorf("%s: RobloxCDN filters port 80 and must emit --payload=http_req: %s", hostile, rbxBlock)
 		}
-		for _, badTok := range []string{"seqovl=661", "fakedsplit:", "fakeddisorder:", "syndata:", "tls_sochi_park", "hostfakesplit:", "ip_autottl=-2,3-20"} {
-			if strings.Contains(rbxBlock, badTok) && badTok != "ip_autottl=-2,3-20" {
+		for _, badTok := range []string{"seqovl=661", "fakedsplit:", "fakeddisorder:", "syndata:", "tls_sochi_park", "hostfakesplit:", "ip_autottl=-2,1-20"} {
+			if strings.Contains(rbxBlock, badTok) && badTok != "ip_autottl=-2,1-20" {
 				t.Errorf("%s: RobloxCDN leaked Akamai-hostile token %q: %s", hostile, badTok, rbxBlock)
 			}
-			if badTok == "ip_autottl=-2,3-20" && strings.Contains(rbxBlock, "blob=stun2:ip_autottl=-2,3-20") {
+			if badTok == "ip_autottl=-2,1-20" && strings.Contains(rbxBlock, "blob=stun2:ip_autottl=-2,1-20") {
 				t.Errorf("%s: RobloxCDN leaked fake_autottl_disorder token %q: %s", hostile, badTok, rbxBlock)
 			}
 		}
@@ -1800,11 +1800,11 @@ func TestPickTopForClassOrthogonalDiversity(t *testing.T) {
 		{StrategyID: "fake_ts_up", Passed: 4, Total: 4, AvgLatencyMs: 80},
 		{StrategyID: "fake_ts_sferum", Passed: 4, Total: 4, AvgLatencyMs: 90},
 		{StrategyID: "fakeddisorder_ts", Passed: 4, Total: 4, AvgLatencyMs: 95},
-		{StrategyID: "fake_clone_autottl", Passed: 4, Total: 4, AvgLatencyMs: 110},
+		{StrategyID: "fake_clone_md5", Passed: 4, Total: 4, AvgLatencyMs: 110},
 		{StrategyID: "fake_tcpseg_md5", Passed: 4, Total: 4, AvgLatencyMs: 120},
 	}
 	got1 := pickTopForClass(ClassGeneral, tied, "fake_ts_up", 3)
-	want1 := []string{"fake_ts_up", "fake_clone_autottl", "fake_tcpseg_md5"}
+	want1 := []string{"fake_ts_up", "fake_clone_md5", "fake_tcpseg_md5"}
 	if strings.Join(got1, ",") != strings.Join(want1, ",") {
 		t.Fatalf("Case 1 got %v, want %v", got1, want1)
 	}
@@ -1833,5 +1833,144 @@ func TestPickTopForClassOrthogonalDiversity(t *testing.T) {
 	want3 := []string{"fake_ts_up", "fake_ts_sferum", "fakeddisorder_ts"}
 	if strings.Join(got3, ",") != strings.Join(want3, ",") {
 		t.Fatalf("Case 3 got %v, want %v", got3, want3)
+	}
+}
+
+func TestGeneralHopIndependentTierAutoTTLAndPinterestExclude(t *testing.T) {
+	// 1. No catalog strategy may use unsafe ip_ttl=6/ip6_ttl=6 or ip_autottl=-2,3-20;
+	// AutoTTL strategies must use ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2.
+	foundAutoTTL := 0
+	for _, spec := range Catalog {
+		allArgs := strings.Join(append(append(append([]string{}, spec.PreArgs...), spec.TLSArgs...), append(spec.HTTPArgs, spec.YTArgs...)...), " ")
+		for _, bad := range []string{":ip_ttl=6", ":ip6_ttl=6", "ip_autottl=-2,3-20"} {
+			if strings.Contains(allArgs, bad) {
+				t.Errorf("strategy %s contains unsafe TTL token %q", spec.ID, bad)
+			}
+		}
+		if spec.ID == "fake_autottl_disorder" || spec.ID == "fake_clone_autottl" {
+			foundAutoTTL++
+			want := "ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2"
+			if !strings.Contains(strings.Join(spec.TLSArgs, " "), want) ||
+				!strings.Contains(strings.Join(spec.HTTPArgs, " "), want) ||
+				!strings.Contains(strings.Join(spec.YTArgs, " "), want) {
+				t.Errorf("strategy %s missing safe TTL floor %q", spec.ID, want)
+			}
+		}
+	}
+	if foundAutoTTL != 2 {
+		t.Fatalf("expected 2 AutoTTL strategies verified, got %d", foundAutoTTL)
+	}
+
+	// 2. ClassGeneral ranks Tier-0 hop-independent strategies ahead of AutoTTL (Tier 1) and badsum/rst (Tier 2) on ties,
+	// while strictly higher Passed still wins #1 unconditionally.
+	tied := []ClassScore{
+		{StrategyID: "fake_autottl_disorder", Passed: 5, Total: 5, AvgLatencyMs: 60},
+		{StrategyID: "fake_clone_autottl", Passed: 5, Total: 5, AvgLatencyMs: 65},
+		{StrategyID: "fake_badsum_disorder", Passed: 5, Total: 5, AvgLatencyMs: 40},
+		{StrategyID: "fake_rst_disorder", Passed: 5, Total: 5, AvgLatencyMs: 45},
+		{StrategyID: "fake_sochi_disorder", Passed: 5, Total: 5, AvgLatencyMs: 120},
+		{StrategyID: "fake_ts_up", Passed: 5, Total: 5, AvgLatencyMs: 140},
+	}
+	gotTie := pickTopForClass(ClassGeneral, tied, "fake_ts_up", 3)
+	if len(gotTie) != 3 || gotTie[0] != "fake_sochi_disorder" || gotTie[1] != "fake_ts_up" || gotTie[2] != "fake_autottl_disorder" {
+		t.Fatalf("unexpected ClassGeneral tie ranking: got %v, want [fake_sochi_disorder fake_ts_up fake_autottl_disorder]", gotTie)
+	}
+	higherAuto := []ClassScore{
+		{StrategyID: "fake_sochi_disorder", Passed: 4, Total: 5, AvgLatencyMs: 80},
+		{StrategyID: "fake_autottl_disorder", Passed: 5, Total: 5, AvgLatencyMs: 150},
+	}
+	if got := pickWinnerForClass(ClassGeneral, higherAuto, "fake_ts_up"); got != "fake_autottl_disorder" {
+		t.Fatalf("expected strictly higher Passed (fake_autottl_disorder 5/5) to win #1, got %s", got)
+	}
+
+	// 3. LoadProfile + NewManager auto-migrate saved fake_autottl_disorder to verified Tier-0 fallback and persist flag.
+	tmpDir := t.TempDir()
+	profPath := filepath.Join(tmpDir, "kordon-profile.json")
+	raw := `{"general_strategy":"fake_autottl_disorder","fallback_strategies":{"general":["fake_autottl_disorder","fake_sochi_disorder","fake_ts_up"]}}`
+	if err := os.WriteFile(profPath, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	loaded := LoadProfile(profPath)
+	if loaded.GeneralStrategy != "fake_sochi_disorder" || !loaded.GeneralAutoTTLMigrated {
+		t.Fatalf("expected LoadProfile migration to fake_sochi_disorder with flag=true, got strat=%q flag=%v", loaded.GeneralStrategy, loaded.GeneralAutoTTLMigrated)
+	}
+	if strings.Join(loaded.FallbackStrategies[ClassGeneral], ",") != "fake_sochi_disorder,fake_ts_up,fake_autottl_disorder" {
+		t.Fatalf("unexpected migrated general fallbacks: %v", loaded.FallbackStrategies[ClassGeneral])
+	}
+	mgr := NewManager(tmpDir, profPath)
+	persisted := LoadProfile(profPath)
+	if mgr.Profile().GeneralStrategy != "fake_sochi_disorder" || persisted.GeneralStrategy != "fake_sochi_disorder" || !persisted.GeneralAutoTTLMigrated {
+		t.Fatalf("expected NewManager to persist migrated general strategy, got mgr=%q persisted=%q flag=%v",
+			mgr.Profile().GeneralStrategy, persisted.GeneralStrategy, persisted.GeneralAutoTTLMigrated)
+	}
+
+	// Sole fake_autottl_disorder without Tier-0 fake fallback must stay untouched and NOT mark migrated.
+	solePath := filepath.Join(tmpDir, "sole.json")
+	if err := os.WriteFile(solePath, []byte(`{"general_strategy":"fake_autottl_disorder","fallback_strategies":{"general":["fake_autottl_disorder","seqovl_clean","fake_badsum_disorder"]}}`), 0o644); err != nil {
+		t.Fatalf("write sole profile: %v", err)
+	}
+	sole := LoadProfile(solePath)
+	if sole.GeneralStrategy != "fake_autottl_disorder" || sole.GeneralAutoTTLMigrated {
+		t.Fatalf("expected sole fake_autottl_disorder untouched with flag=false, got strat=%q flag=%v", sole.GeneralStrategy, sole.GeneralAutoTTLMigrated)
+	}
+
+	// Explicit user choice after GeneralAutoTTLMigrated=true must be respected.
+	manualPath := filepath.Join(tmpDir, "manual.json")
+	if err := os.WriteFile(manualPath, []byte(`{"general_strategy":"fake_autottl_disorder","general_autottl_migrated":true,"fallback_strategies":{"general":["fake_autottl_disorder","fake_sochi_disorder"]}}`), 0o644); err != nil {
+		t.Fatalf("write manual profile: %v", err)
+	}
+	manual := LoadProfile(manualPath)
+	if manual.GeneralStrategy != "fake_autottl_disorder" || !manual.GeneralAutoTTLMigrated {
+		t.Fatalf("expected explicit user choice respected after migration flag, got strat=%q flag=%v", manual.GeneralStrategy, manual.GeneralAutoTTLMigrated)
+	}
+
+	// 4. ISPProfileStore.Lookup migrates cached fake_autottl_disorder cleanly.
+	storePath := filepath.Join(tmpDir, "isp.json")
+	store := NewISPProfileStore(storePath)
+	pISP := DefaultProfile()
+	pISP.GeneralStrategy = "fake_autottl_disorder"
+	pISP.FallbackStrategies[ClassGeneral] = []string{"fake_autottl_disorder", "fake_sochi_disorder", "fake_ts_up"}
+	if err := store.Save(NetworkSignature{Key: "eth-test", InterfaceName: "Ethernet"}, pISP); err != nil {
+		t.Fatalf("save ISP store: %v", err)
+	}
+	ent, ok := store.Lookup("eth-test")
+	if !ok || ent.GeneralStrategy != "fake_sochi_disorder" {
+		t.Fatalf("expected ISPProfileStore.Lookup migration to fake_sochi_disorder, got ok=%v strat=%q", ok, ent.GeneralStrategy)
+	}
+
+	// 5. EnsureUserLists excludes unblocked Pinterest Akamai/Fastly domains.
+	engDir := t.TempDir()
+	if err := EnsureUserLists(engDir, DefaultProfile()); err != nil {
+		t.Fatalf("EnsureUserLists: %v", err)
+	}
+	ruExcl, err := os.ReadFile(filepath.Join(engDir, "lists", "kordon-ru-exclude.txt"))
+	if err != nil {
+		t.Fatalf("read kordon-ru-exclude.txt: %v", err)
+	}
+	ruText := string(ruExcl)
+	for _, dom := range []string{"pinterest.com", "pinimg.com", "pinterest.net"} {
+		if !strings.Contains(ruText, "\n"+dom+"\n") {
+			t.Errorf("kordon-ru-exclude.txt missing %q", dom)
+		}
+	}
+
+	// 6. kordon-brain.lua handles incoming TH_RST BEFORE orchestrate(ctx, desync) and stores kcirc.max_strat = max_strat.
+	luaBytes, err := os.ReadFile(filepath.Join("..", "..", "engine", "lua", "kordon-brain.lua"))
+	if err != nil {
+		t.Fatalf("read kordon-brain.lua: %v", err)
+	}
+	luaText := string(luaBytes)
+	circStart := strings.Index(luaText, "function kordon_circular(")
+	if circStart < 0 {
+		t.Fatalf("kordon_circular not found in kordon-brain.lua")
+	}
+	circBody := luaText[circStart:]
+	rstIdx := strings.Index(circBody, "kcirc.max_strat")
+	orchIdx := strings.Index(circBody, "orchestrate(ctx, desync)")
+	if rstIdx < 0 || orchIdx < 0 || rstIdx >= orchIdx {
+		t.Fatalf("expected incoming TH_RST handler referencing kcirc.max_strat BEFORE orchestrate(ctx, desync) (rst=%d orch=%d)", rstIdx, orchIdx)
+	}
+	if !strings.Contains(circBody, "kcirc.max_strat = max_strat") {
+		t.Fatalf("expected kordon_circular to persist kcirc.max_strat = max_strat")
 	}
 }

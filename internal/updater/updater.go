@@ -29,7 +29,7 @@ import (
 )
 
 // CurrentVersion is the semantic version of this Kordon binary.
-const CurrentVersion = "1.5.3"
+const CurrentVersion = "1.5.4"
 
 // ReleaseRepo is the GitHub "owner/repo" slug queried for updates (override at build time with:
 // -ldflags "-X kordon/internal/updater.ReleaseRepo=owner/repo"). Empty disables network checks cleanly.

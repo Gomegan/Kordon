@@ -197,6 +197,25 @@ function kordon_circular(ctx, desync)
 				end
 				return VERDICT_PASS
 			end
+			-- Incoming TCP RST: count early handshake reset directly before orchestrate(),
+			-- because strategy instances match tls_client_hello/http_req (plan is empty on RST).
+			local tstate = desync.track and desync.track.lua_state
+			local kcirc = tstate and tstate.kcirc
+			if kcirc and kcirc.host_key and (not kcirc.fail_counted) and (kcirc.max_strat or 0) > 1 then
+				local client_seq_pos = pos_get(desync, "s", true) or 0
+				if client_seq_pos <= max_seq then
+					kcirc.fail_counted = true
+					local now = os.time()
+					local fails_limit = tonumber(oarg.fails) or 2
+					local window_sec = tonumber(oarg.window) or 45
+					local hrec = kordon_circ_get_host(kcirc.host_key, now)
+					kordon_circ_record_fail(hrec, kcirc.host_key, kcirc.max_strat, fails_limit, window_sec, now)
+				end
+			end
+			if ctx then
+				execution_plan_cancel(ctx)
+			end
+			return VERDICT_PASS
 		end
 	end
 
@@ -229,7 +248,7 @@ function kordon_circular(ctx, desync)
 	if tstate then
 		kcirc = tstate.kcirc
 		if not kcirc then
-			kcirc = { chosen = nil, host_key = nil, retrans = 0, fail_counted = false }
+			kcirc = { chosen = nil, host_key = nil, max_strat = 0, retrans = 0, fail_counted = false }
 			tstate.kcirc = kcirc
 		end
 	end
@@ -238,6 +257,7 @@ function kordon_circular(ctx, desync)
 	if desync.dis and desync.dis.tcp then
 		if desync.outgoing and #(desync.reasm_data or desync.dis.payload or "") > 0 then
 			if kcirc then
+				kcirc.max_strat = max_strat
 				if kcirc.chosen == nil then
 					local host = desync.track and desync.track.hostname
 					if type(host) == "string" and host ~= "" and (not is_raw_ip(host)) then
@@ -263,18 +283,6 @@ function kordon_circular(ctx, desync)
 					end
 				end
 			end
-		elseif (not desync.outgoing) and kcirc and kcirc.host_key then
-			local flags = desync.dis.tcp.th_flags or 0
-			if bitand(flags, TH_RST) ~= 0 and (not kcirc.fail_counted) then
-				-- reverse=true reads the client's outgoing rseq while processing an incoming RST packet
-				local client_seq_pos = pos_get(desync, "s", true) or 0
-				if client_seq_pos <= max_seq then
-					kcirc.fail_counted = true
-					local hrec = kordon_circ_get_host(kcirc.host_key, now)
-					kordon_circ_record_fail(hrec, kcirc.host_key, max_strat, fails_limit, window_sec, now)
-				end
-			end
-			return VERDICT_PASS
 		end
 	end
 

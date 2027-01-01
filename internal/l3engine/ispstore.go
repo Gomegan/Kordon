@@ -124,6 +124,24 @@ func (s *ISPProfileStore) Lookup(networkKey string) (ISPProfileEntry, bool) {
 			s.mu.Unlock()
 		}
 	}
+	if ent.GeneralStrategy == "fake_autottl_disorder" || ent.GeneralStrategy == "fake_clone_autottl" {
+		oldGen := ent.GeneralStrategy
+		if nextGen, nextFB, changed := promoteHopIndependentGeneralFallback(oldGen, ent.FallbackStrategies[ClassGeneral]); changed {
+			ent.GeneralStrategy = nextGen
+			if ent.FallbackStrategies == nil {
+				ent.FallbackStrategies = make(map[ServiceClass][]string)
+			}
+			ent.FallbackStrategies[ClassGeneral] = nextFB
+			s.mu.Lock()
+			if cur, exists := s.data[networkKey]; exists && cur.GeneralStrategy == oldGen {
+				cur.GeneralStrategy = nextGen
+				cur.FallbackStrategies = cloneFallbackMap(ent.FallbackStrategies)
+				s.data[networkKey] = cur
+				_ = s.saveLocked()
+			}
+			s.mu.Unlock()
+		}
+	}
 	return ent, true
 }
 

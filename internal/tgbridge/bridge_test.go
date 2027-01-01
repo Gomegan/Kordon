@@ -382,6 +382,75 @@ func TestLiveH2MediaAndWSPoolThroughBridgeOptional(t *testing.T) {
 	stMedia := br.Status()
 	t.Logf("LIVE H2 MEDIA DC-4 (4 padded packets): total=%dms route=%q", time.Since(mediaStart).Milliseconds(), stMedia.ActiveRoute)
 
+	// 1b. MEDIA DC-2 unknown auth_key_id MUST forward exact MTProto -404 + clean EOF without cooling down
+	// the healthy Cloudflare domain, and a fresh DC-2 req_pq_multi immediately after MUST succeed over H2.
+	cUnk, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial media DC-2 unknown key: %v", err)
+	}
+	_ = cUnk.SetDeadline(time.Now().Add(10 * time.Second))
+	unkInit, unkEnc, unkDec := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, -2)
+	if _, err := cUnk.Write(unkInit); err != nil {
+		cUnk.Close()
+		t.Fatalf("write DC-2 unknown init: %v", err)
+	}
+	unkPkt := make([]byte, 56)
+	_, _ = rand.Read(unkPkt)
+	unkPkt[0] = 0x11
+	unkPkt[1] = 0x22
+	writePaddedFrame(t, cUnk, unkEnc, unkPkt)
+	errReply := readPaddedReply(t, cUnk, unkDec)
+	if len(errReply) != 4 || int32(binary.LittleEndian.Uint32(errReply)) != -404 {
+		cUnk.Close()
+		t.Fatalf("expected DC-2 unknown auth_key_id reply -404, got %x", errReply)
+	}
+	var eofBuf [16]byte
+	if n, err := cUnk.Read(eofBuf[:]); err != io.EOF || n != 0 {
+		cUnk.Close()
+		t.Fatalf("expected clean EOF after DC-2 -404, got n=%d err=%v", n, err)
+	}
+	cUnk.Close()
+
+	cDC2, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial media DC-2 req_pq_multi: %v", err)
+	}
+	_ = cDC2.SetDeadline(time.Now().Add(10 * time.Second))
+	dc2Init, dc2Enc, dc2Dec := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, -2)
+	_, _ = cDC2.Write(dc2Init)
+	var nonceDC2 [16]byte
+	_, _ = rand.Read(nonceDC2[:])
+	reqDC2 := make([]byte, 4+40+4)
+	binary.LittleEndian.PutUint32(reqDC2[0:4], 44)
+	binary.LittleEndian.PutUint64(reqDC2[12:20], (uint64(time.Now().Unix())<<32)&^3)
+	binary.LittleEndian.PutUint32(reqDC2[20:24], 20)
+	binary.LittleEndian.PutUint32(reqDC2[24:28], 0xbe7e8ef1)
+	copy(reqDC2[28:44], nonceDC2[:])
+	_, _ = rand.Read(reqDC2[44:])
+	encDC2 := make([]byte, len(reqDC2))
+	dc2Enc.XORKeyStream(encDC2, reqDC2)
+	if _, err := cDC2.Write(encDC2); err != nil {
+		cDC2.Close()
+		t.Fatalf("write DC-2 req_pq_multi: %v", err)
+	}
+	drDC2 := &cipher.StreamReader{S: dc2Dec, R: cDC2}
+	var lbDC2 [4]byte
+	if _, err := io.ReadFull(drDC2, lbDC2[:]); err != nil {
+		cDC2.Close()
+		t.Fatalf("read DC-2 resPQ len: %v", err)
+	}
+	bodyDC2 := make([]byte, binary.LittleEndian.Uint32(lbDC2[:]))
+	if _, err := io.ReadFull(drDC2, bodyDC2); err != nil {
+		cDC2.Close()
+		t.Fatalf("read DC-2 resPQ body: %v", err)
+	}
+	cDC2.Close()
+	if ctor := binary.LittleEndian.Uint32(bodyDC2[20:24]); ctor != 0x05162463 || !bytes.Equal(bodyDC2[24:40], nonceDC2[:]) {
+		t.Fatalf("DC-2 H2 req_pq_multi after -404 failed: ctor=0x%08x", ctor)
+	}
+	stDC2 := br.Status()
+	t.Logf("LIVE H2 MEDIA DC-2 (-404 forwarded + fresh req_pq_multi resPQ OK): errCount=%d route=%q", stDC2.H2Errors, stDC2.ActiveRoute)
+
 	// 2. CHAT DC+2: 1st conn warms WS pool, wait 1.5s, 2nd conn gets instant pre-warmed WS hit!
 	runChat := func() int64 {
 		t0 := time.Now()
@@ -613,25 +682,159 @@ func TestH2MediaOverdueHeaderHedgeReplay(t *testing.T) {
 }
 
 func TestH2MediaTransportErrorForwardedCleanly(t *testing.T) {
-	// AUD-102: HTTP 403/404/429/444 from Cloudflare /api MUST be treated as upstream failure
-	// (incrementing consecErrs and marking upstreamFailed=true for failover), NOT forwarded as
-	// a permanent MTProto -429 client error.
-	timing := defaultH2Timing()
-	client, br, enc, _, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.ReadAll(r.Body)
-		w.WriteHeader(http.StatusTooManyRequests)
-	})
-	defer cleanup()
-	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	t.Run("mtproto_http_status_forwarded", func(t *testing.T) {
+		for _, status := range []int{403, 404, 429, 444} {
+			var hits atomic.Int32
+			timing := defaultH2Timing()
+			client, br, enc, dec, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte("<html>error</html>"))
+			})
+			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
 
-	writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x1111222233334444, 0x30, 32))
-	var buf [16]byte
-	if _, err := client.Read(buf[:]); err == nil {
-		t.Fatalf("expected connection closed on upstream HTTP 429 failover instead of forwarding -429")
+			writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x1111222233334444, 0x30, 32))
+			got := readPaddedReply(t, client, dec)
+			want := int32(-status)
+			if len(got) != 4 || int32(binary.LittleEndian.Uint32(got)) != want {
+				cleanup()
+				t.Fatalf("status %d: expected MTProto transport error %d, got %x", status, want, got)
+			}
+			var eofBuf [16]byte
+			if n, err := client.Read(eofBuf[:]); err != io.EOF || n != 0 {
+				cleanup()
+				t.Fatalf("status %d: expected clean EOF after %d, got n=%d err=%v", status, want, n, err)
+			}
+			cleanup()
+			if hits.Load() != 1 {
+				t.Fatalf("status %d: expected 1 HTTP request without retry, got %d", status, hits.Load())
+			}
+			if br.h2.errCount.Load() != 0 {
+				t.Fatalf("status %d: expected h2.errCount == 0 for MTProto transport error, got %d", status, br.h2.errCount.Load())
+			}
+			br.h2.mu.RLock()
+			for host, st := range br.h2.preflight {
+				if !st.ok {
+					br.h2.mu.RUnlock()
+					t.Fatalf("status %d: healthy host %s unexpectedly marked preflight ok=false", status, host)
+				}
+			}
+			br.h2.mu.RUnlock()
+			br.pool.mu.RLock()
+			cd := br.pool.cooldowns["mock.test"]
+			br.pool.mu.RUnlock()
+			if !cd.IsZero() {
+				t.Fatalf("status %d: healthy domain mock.test unexpectedly cooled down until %v", status, cd)
+			}
+		}
+	})
+
+	t.Run("cf_mitigated_waf_failover", func(t *testing.T) {
+		timing := defaultH2Timing()
+		client, br, enc, _, cleanup := startMockH2MediaBridge(t, timing, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.ReadAll(r.Body)
+			w.Header().Set("cf-mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+		})
+		_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+
+		writePaddedFrame(t, client, enc, makeEncryptedMTProtoPacket(0x1111222233334444, 0x31, 32))
+		var buf [16]byte
+		if n, err := client.Read(buf[:]); err == nil || n > 0 {
+			cleanup()
+			t.Fatalf("expected connection closed without forwarding -403 on cf-mitigated challenge, got n=%d err=%v", n, err)
+		}
+		cleanup()
+		if br.h2.errCount.Load() < 1 {
+			t.Fatalf("expected h2.errCount >= 1 on cf-mitigated WAF challenge")
+		}
+		br.pool.mu.RLock()
+		cd := br.pool.cooldowns["mock.test"]
+		br.pool.mu.RUnlock()
+		if !cd.After(time.Now()) {
+			t.Fatalf("expected mock.test cooled down on cf-mitigated WAF challenge, got %v", cd)
+		}
+	})
+}
+
+func TestH2MediaTransportErrorGracefulTCPCloseWithPipelinedBytes(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("<html>not found</html>"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
 	}
-	if br.h2.errCount.Load() < 1 {
-		t.Fatalf("expected h2.errCount >= 1 on HTTP 429 upstream failure")
+	defer ln.Close()
+
+	br := New(nil)
+	br.h2.client = srv.Client()
+	br.h2.timing = defaultH2Timing()
+
+	sec16, _, _ := ParseSecret(GenerateSecret())
+	wireInit, cltEnc, cltDec := makeClientTestInit(sec16, [4]byte{0xdd, 0xdd, 0xdd, 0xdd}, -2)
+	parsed, ok := parseClientHandshake(wireInit, sec16)
+	if !ok {
+		t.Fatalf("parseClientHandshake failed")
 	}
+	relayInit, err := generateRelayInit(parsed.ProtoTag, -2)
+	if err != nil {
+		t.Fatalf("generateRelayInit: %v", err)
+	}
+	cctx, err := buildCryptoCtx(parsed.ClientPreIV, sec16, relayInit)
+	if err != nil {
+		t.Fatalf("buildCryptoCtx: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	host := strings.TrimPrefix(srv.URL, "https://")
+	go func() {
+		defer close(done)
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		var discard [handshakeLen]byte
+		_, _ = io.ReadFull(conn, discard[:])
+		br.bridgeH2Media(ctx, conn, host, "mock.test", cctx, parsed.ProtoTagUint)
+	}()
+
+	clt, err := net.DialTimeout("tcp4", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial loopback: %v", err)
+	}
+	defer clt.Close()
+	_ = clt.SetDeadline(time.Now().Add(4 * time.Second))
+
+	if _, err := clt.Write(wireInit); err != nil {
+		t.Fatalf("write init: %v", err)
+	}
+	// Pipeline 3 encrypted MTProto frames back-to-back without closing write side so unread bytes
+	// sit in the server TCP receive buffer when bridgeH2Media sends -404 and shuts down.
+	for i := byte(1); i <= 3; i++ {
+		writePaddedFrame(t, clt, cltEnc, makeEncryptedMTProtoPacket(0x2233445566778899, i, 64))
+	}
+
+	got := readPaddedReply(t, clt, cltDec)
+	if len(got) != 4 || int32(binary.LittleEndian.Uint32(got)) != -404 {
+		t.Fatalf("expected -404 over real TCP socket, got %x", got)
+	}
+	var eofBuf [16]byte
+	if n, err := clt.Read(eofBuf[:]); err != io.EOF || n != 0 {
+		t.Fatalf("expected clean io.EOF (no TCP RST) after -404 with pipelined bytes, got n=%d err=%v", n, err)
+	}
+	<-done
 }
 
 func TestTLSConfigsPinClassicX25519(t *testing.T) {

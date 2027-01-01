@@ -159,20 +159,20 @@ var Catalog = []StrategySpec{
 	{
 		ID:          "fake_autottl_disorder",
 		Name:        "AutoTTL (-2) + MultiDisorder",
-		Description: "Физический TTL-fooling с резервом ip_ttl=6 и IPv6 HopLimit (фейк умирает между ТСПУ и сервером)",
+		Description: "Физический TTL-fooling с резервом ip_ttl=2 и IPv6 HopLimit (фейк умирает между ТСПУ и сервером)",
 		NeedsTS:     false,
 		TLSArgs: []string{
-			"--lua-desync=fake:blob=stun2:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=4",
-			"--lua-desync=fake:blob=tls_google:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=6",
+			"--lua-desync=fake:blob=stun2:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=4",
+			"--lua-desync=fake:blob=tls_google:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=6",
 			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
 		},
 		HTTPArgs: []string{
-			"--lua-desync=fake:blob=tls_sferum:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=6",
+			"--lua-desync=fake:blob=tls_sferum:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=6",
 			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
 		},
 		YTArgs: []string{
-			"--lua-desync=fake:blob=zero4:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=8",
-			"--lua-desync=fake:blob=tls_google2:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=6",
+			"--lua-desync=fake:blob=zero4:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=8",
+			"--lua-desync=fake:blob=tls_google2:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=6",
 			"--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
 		},
 	},
@@ -198,17 +198,17 @@ var Catalog = []StrategySpec{
 		NeedsTS:     false,
 		TLSArgs: []string{
 			"--lua-desync=tls_client_hello_clone:blob=kclone:fallback=tls_sferum:sni_del:sni_first=gosuslugi.ru",
-			"--lua-desync=fake:blob=kclone:tls_mod=rnd,dupsid:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=6",
+			"--lua-desync=fake:blob=kclone:tls_mod=rnd,dupsid:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=6",
 			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
 		},
 		HTTPArgs: []string{
-			"--lua-desync=fake:blob=tls_sferum:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=6",
+			"--lua-desync=fake:blob=tls_sferum:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=6",
 			"--lua-desync=multidisorder:pos=1,midsld:ip_id=zero",
 		},
 		YTArgs: []string{
 			"--lua-desync=tls_client_hello_clone:blob=kclone:fallback=tls_google2:sni_del:sni_first=www.google.com",
-			"--lua-desync=fake:blob=zero4:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=8",
-			"--lua-desync=fake:blob=kclone:tls_mod=rnd,dupsid:ip_autottl=-2,3-20:ip_ttl=6:ip6_autottl=-2,3-20:ip6_ttl=6:ip_id=zero:repeats=6",
+			"--lua-desync=fake:blob=zero4:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=8",
+			"--lua-desync=fake:blob=kclone:tls_mod=rnd,dupsid:ip_autottl=-2,1-20:ip_ttl=2:ip6_autottl=-2,1-20:ip6_ttl=2:ip_id=zero:repeats=6",
 			"--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero",
 		},
 	},
